@@ -35,6 +35,17 @@ The local collector sends real requests to the payment service and writes one JS
 
 For a repeatable campaign, run `python scripts/run_telemetry_campaign.py --windows-per-phase 10 --requests 10 --interval 0.1`. It records 10 normal, 10 degraded (500 ms latency and 50% configured errors), and 10 recovery windows in one JSONL file; request count and interval are configurable. It checks both services, appends through the shared collector, and resets injected faults to zero in a `finally` block. It prints a dataset inventory and refuses to append to a non-empty output file. Add `--payment-url`, `--anomaly-url`, or `--output` to select endpoints or the output path.
 
+For normal-load signal qualification, verify the payment fault config is `0` latency and `0%` errors, then collect repeated windows into separate profile files. The existing collector supports `--windows`:
+
+```bash
+python scripts/collect_telemetry.py --phase normal --requests 20 --interval 0.20 --windows 8 --output data/telemetry/normal-load-low.jsonl
+python scripts/collect_telemetry.py --phase normal --requests 20 --interval 0.10 --windows 8 --output data/telemetry/normal-load-medium.jsonl
+python scripts/collect_telemetry.py --phase normal --requests 20 --interval 0.05 --windows 8 --output data/telemetry/normal-load-high.jsonl
+python scripts/analyze_telemetry.py data/telemetry/normal-load-low.jsonl data/telemetry/normal-load-medium.jsonl data/telemetry/normal-load-high.jsonl
+```
+
+Those intervals are requested settings, not achieved rates. Analysis derives actual requests/sec from each measured window and groups by the `low`, `medium`, or `high` token in each separate filename. Check the configured faults remain zero during collection and reset them to zero afterward. The normal-load report describes latency, errors, successful/error request latency, collector-host CPU, and request-rate relationships; it does not change or evaluate the detector contract.
+
 Replay an existing dataset with `python scripts/replay_telemetry.py data/telemetry/<run>.jsonl`. Add `--evaluate` to submit recorded observations with complete, valid four-metric inputs to the current anomaly endpoint. Replay reads recorded metric values without changing them. Malformed rows are reported and skipped.
 
 Analyze one or more recorded datasets with `python scripts/analyze_telemetry.py data/telemetry/<run>.jsonl` (a directory argument discovers its top-level JSONL files). Explicit `experiment_phase` labels take precedence; legacy rows without them retain fault-metadata/row-order inference. The deterministic Markdown report includes derived `request_rate_rps = request_count / window_seconds`, phase-level request rate, latency, observed error rate, and host CPU. The report is written under `data/telemetry/analysis/`; analysis outputs and datasets are ignored by Git.

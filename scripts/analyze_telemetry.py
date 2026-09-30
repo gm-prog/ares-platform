@@ -37,10 +37,13 @@ RELATIONSHIPS = (
     ("avg_latency_ms", "error_rate_pct"),
     ("avg_latency_ms", "cpu_usage_pct"),
     ("error_rate_pct", "cpu_usage_pct"),
+    ("request_rate_rps", "avg_latency_ms"),
+    ("request_rate_rps", "error_rate_pct"),
     ("avg_latency_ms", "packet_loss_pct"),
     ("error_rate_pct", "packet_loss_pct"),
 )
 PHASES = ("normal", "degraded", "recovery")
+LOAD_LEVELS = ("low", "medium", "high")
 
 
 @dataclass(frozen=True)
@@ -213,6 +216,20 @@ def metric_value(observation: TelemetryObservation, field: str) -> float | None:
     return getattr(observation, field)
 
 
+def load_level_for(source: str) -> str | None:
+    """Recognize low/medium/high groups from explicit dataset filenames."""
+    tokens = Path(source).stem.lower().replace("_", "-").split("-")
+    return next((level for level in LOAD_LEVELS if level in tokens), None)
+
+
+def load_group_summary(
+    records: list[ObservationRecord], level: str, field: str
+) -> dict[str, Any]:
+    return numeric_summary(
+        [record for record in records if load_level_for(record.source) == level], field
+    )
+
+
 def numeric_summary(records: list[ObservationRecord], field: str) -> dict[str, Any]:
     values = values_for(records, field)
     return {
@@ -248,14 +265,17 @@ def iqr_outliers(
 def correlation(
     records: list[ObservationRecord], left: str, right: str
 ) -> tuple[int, float | None, str]:
-    paired = [
-        (float(getattr(record.observation, left)), float(getattr(record.observation, right)))
-        for record in records
-        if getattr(record.observation, left) is not None
-        and getattr(record.observation, right) is not None
-        and math.isfinite(float(getattr(record.observation, left)))
-        and math.isfinite(float(getattr(record.observation, right)))
-    ]
+    paired = []
+    for record in records:
+        x = metric_value(record.observation, left)
+        y = metric_value(record.observation, right)
+        if (
+            x is not None
+            and y is not None
+            and math.isfinite(float(x))
+            and math.isfinite(float(y))
+        ):
+            paired.append((float(x), float(y)))
     if len(paired) < 3:
         return len(paired), None, "not computed (fewer than 3 pairs)"
     xs, ys = zip(*paired, strict=True)
@@ -459,10 +479,107 @@ def render_report(analysis: Analysis) -> str:
             "",
             _table(["Phase", "n", "Mean / SD request rate rps", "Mean / SD latency ms", "Mean / SD observed error %", "Mean / SD host CPU %"], phase_rows),
             "",
-            "Configured injection and measured response are separate:",
-            "",
         ]
     )
+    load_groups = {
+        level: [record for record in records if load_level_for(record.source) == level]
+        for level in LOAD_LEVELS
+    }
+    load_groups = {level: subset for level, subset in load_groups.items() if subset}
+    load_rows = []
+    for level, subset in load_groups.items():
+        rps = numeric_summary(subset, "request_rate_rps")
+        latency_stats = numeric_summary(subset, "avg_latency_ms")
+        error_stats = numeric_summary(subset, "error_rate_pct")
+        success_latency = numeric_summary(subset, "avg_success_latency_ms")
+        error_latency = numeric_summary(subset, "avg_error_latency_ms")
+        cpu_stats = numeric_summary(subset, "cpu_usage_pct")
+
+        def distribution(stats: dict[str, Any]) -> str:
+            return " / ".join(
+                fmt(stats[key])
+                for key in ("mean", "median", "stdev", "min", "max")
+            )
+
+        faults_zero = all(
+            record.observation.fault_latency_ms == 0
+            and record.observation.fault_error_rate_pct == 0
+            for record in subset
+        )
+        load_rows.append(
+            [
+                level,
+                str(len(subset)),
+                distribution(rps),
+                distribution(latency_stats),
+                distribution(error_stats),
+                distribution(success_latency),
+                distribution(error_latency),
+                distribution(cpu_stats),
+                "yes" if faults_zero else "NO",
+            ]
+        )
+    if load_rows:
+        sections.extend(
+            [
+                "## Normal-load profile comparison",
+                "",
+                "Load groups come from separate JSONL filenames containing `low`, `medium`, or `high`; observations remain unchanged and all rate values are derived from request_count / window_seconds. Each cell gives mean / median / sample SD / min / max. CPU is system-wide collector-host CPU, not payment-service CPU.",
+                "",
+                _table(
+                    ["Load group", "n", "Request rate rps mean / median / SD / min / max", "Latency ms mean / median / SD / min / max", "Error rate % mean / median / SD / min / max", "Success latency ms mean / median / SD / min / max", "Error latency ms mean / median / SD / min / max", "Host CPU % mean / median / SD / min / max", "Faults zero throughout"],
+                    load_rows,
+                ),
+                "",
+            ]
+        )
+        low_rps = load_group_summary(records, "low", "request_rate_rps")
+        medium_rps = load_group_summary(records, "medium", "request_rate_rps")
+        high_rps = load_group_summary(records, "high", "request_rate_rps")
+        low_latency = load_group_summary(records, "low", "avg_latency_ms")
+        medium_latency = load_group_summary(records, "medium", "avg_latency_ms")
+        high_latency = load_group_summary(records, "high", "avg_latency_ms")
+        low_cpu = load_group_summary(records, "low", "cpu_usage_pct")
+        medium_cpu = load_group_summary(records, "medium", "cpu_usage_pct")
+        high_cpu = load_group_summary(records, "high", "cpu_usage_pct")
+        observed_errors = sum(record.observation.error_count for record in records)
+        interpretation = []
+        if all(stats["n"] for stats in (low_rps, medium_rps, high_rps)):
+            interpretation.append(
+                "Measured mean request rates increase by profile: "
+                f"{fmt(low_rps['mean'])}, {fmt(medium_rps['mean'])}, {fmt(high_rps['mean'])} rps (low/medium/high)."
+            )
+        if all(stats["n"] for stats in (low_latency, medium_latency, high_latency)):
+            latency_values = [low_latency["mean"], medium_latency["mean"], high_latency["mean"]]
+            monotonic = all(a <= b for a, b in zip(latency_values, latency_values[1:])) or all(
+                a >= b for a, b in zip(latency_values, latency_values[1:])
+            )
+            interpretation.append(
+                "Mean latency "
+                + ("changes monotonically" if monotonic else "does not change monotonically")
+                + f" across these levels: {fmt(low_latency['mean'])}, {fmt(medium_latency['mean'])}, {fmt(high_latency['mean'])} ms."
+            )
+        interpretation.append(
+            f"Observed errors: {observed_errors} across {valid} windows; this sample had "
+            + ("zero errors at every level." if observed_errors == 0 else "one or more errors; compare the per-level distributions above.")
+        )
+        if all(stats["n"] for stats in (low_cpu, medium_cpu, high_cpu)):
+            interpretation.append(
+                "Mean collector-host CPU (not payment-service CPU) by level: "
+                f"{fmt(low_cpu['mean'])}%, {fmt(medium_cpu['mean'])}%, {fmt(high_cpu['mean'])}%; this is host-wide context, not service saturation."
+            )
+        sections.extend(["", " ".join(interpretation), ""])
+    else:
+        sections.extend(
+            [
+                "## Normal-load profile comparison",
+                "",
+                "No load groups were inferred. For grouped analysis, keep load profiles in separate files named with a `low`, `medium`, or `high` token, such as `normal-load-low.jsonl`.",
+                "",
+            ]
+        )
+
+    sections.extend(["Configured injection and measured response are separate:", ""])
     configured_rows = []
     for phase in PHASES:
         subset = [record for record in records if record.phase == phase]
@@ -482,25 +599,30 @@ def render_report(analysis: Analysis) -> str:
     degraded_median = phase_metric_summary(records, "degraded", "avg_latency_ms")["median"]
     absolute_difference = abs(degraded_mean - normal_mean) if normal_mean is not None and degraded_mean is not None else None
     relative_difference = 100.0 * absolute_difference / abs(normal_mean) if absolute_difference is not None and normal_mean else None
-    sections.extend(
-        [
-            "",
-            f"Normal vs degraded latency: mean {fmt(normal_mean)} vs {fmt(degraded_mean)} ms; median {fmt(normal_median)} vs {fmt(degraded_median)} ms; absolute mean difference {fmt(absolute_difference)} ms; relative mean difference {fmt(relative_difference)}%. These are descriptive phase samples, not a statistical test.",
-            "",
-            "Normal/degraded feature comparison:",
-            "",
-        ]
-    )
-    separation_rows = []
-    for field in ("request_rate_rps", "avg_latency_ms", "error_rate_pct", "cpu_usage_pct", "packet_loss_pct"):
-        normal = phase_metric_summary(records, "normal", field)
-        degraded = phase_metric_summary(records, "degraded", field)
-        separation_rows.append(
-            [field, str(normal["n"]), fmt(normal["mean"]), fmt(normal["median"]), str(degraded["n"]), fmt(degraded["mean"]), fmt(degraded["median"])]
+    if phase_counts["degraded"]:
+        sections.extend(
+            [
+                "",
+                f"Normal vs degraded latency: mean {fmt(normal_mean)} vs {fmt(degraded_mean)} ms; median {fmt(normal_median)} vs {fmt(degraded_median)} ms; absolute mean difference {fmt(absolute_difference)} ms; relative mean difference {fmt(relative_difference)}%. These are descriptive phase samples, not a statistical test.",
+                "",
+                "Normal/degraded feature comparison:",
+                "",
+            ]
         )
+        separation_rows = []
+        for field in ("request_rate_rps", "avg_latency_ms", "error_rate_pct", "cpu_usage_pct", "packet_loss_pct"):
+            normal = phase_metric_summary(records, "normal", field)
+            degraded = phase_metric_summary(records, "degraded", field)
+            separation_rows.append(
+                [field, str(normal["n"]), fmt(normal["mean"]), fmt(normal["median"]), str(degraded["n"]), fmt(degraded["mean"]), fmt(degraded["median"])]
+            )
+        sections.append(
+            _table(["Feature", "Normal n", "Normal mean", "Normal median", "Degraded n", "Degraded mean", "Degraded median"], separation_rows)
+        )
+    else:
+        sections.extend(["", "No degraded phase observations are present; phase contrast was not computed."])
     sections.extend(
         [
-            _table(["Feature", "Normal n", "Normal mean", "Normal median", "Degraded n", "Degraded mean", "Degraded median"], separation_rows),
             "",
             "## Variability and outliers",
             "",
@@ -551,11 +673,11 @@ def render_report(analysis: Analysis) -> str:
         [
             _table(["Feature", "n", "IQR outliers", "Flagged values"], outlier_rows),
             "",
-            "Phase-level spread is shown by phase means/medians above; with fewer than two rows per phase, within-phase variability cannot be estimated.",
+            "Phase-level means and SDs are shown above; an n/a SD means fewer than two usable values.",
             "",
             "## Cross-metric relationships",
             "",
-            "Pearson correlations are descriptive only and do not imply causation. Fewer than 10 paired observations are explicitly treated as small-sample information.",
+            "Pearson correlations are descriptive only and do not imply causation. Request-rate relationships may reflect the deliberately separated load groups. Fewer than 10 paired observations are explicitly treated as small-sample information.",
             "",
         ]
     )
@@ -578,12 +700,12 @@ def render_report(analysis: Analysis) -> str:
         ]
     )
     readiness = [
-        ["Quantity", f"{valid} valid observations from {len(analysis.sources)} file(s).", "Insufficient for representative analysis.", "Collect repeated windows across runs and ordinary operating variation."],
-        ["Coverage", "; ".join(f"{phase}: {phase_counts[phase]}" for phase in PHASES) or "No classifiable rows.", "Campaign phase counts are explicit; representativeness still depends on repeated runs.", "Repeat across runs and ordinary operating conditions."],
-        ["Signal", f"Normal/degraded mean latency difference: {fmt(absolute_difference)} ms; observed error-rate means are reported separately from configured injection.", "Latency, errors, and request rate separate in this controlled run; not validated across campaigns.", "Repeat under varied realistic traffic and across separate runs."],
-        ["Missingness", f"packet_loss_pct missing {missingness(analysis, 'packet_loss_pct')['missing']}/{total}; CPU is collector-host CPU, not payment-service CPU.", "No complete four-feature detector inputs.", "Obtain trustworthy packet-loss telemetry and service-specific CPU if those are required features."],
+        ["Quantity", f"{valid} valid observations from {len(analysis.sources)} file(s).", "This is a local controlled sample, not representative operational coverage.", "Repeat across runs and ordinary operating conditions."],
+        ["Coverage", "; ".join(f"{level}: {len(subset)}" for level, subset in load_groups.items()) or "No named load groups.", "Normal-load settings are grouped by separate low/medium/high filenames.", "Repeat profiles across separate runs and vary ordinary request patterns."],
+        ["Signal", "Load-level means, ranges, and within-level SDs appear above.", "Descriptive normal-load evidence only; no model performance or causal conclusion.", "Use this evidence to review candidate inputs, then replicate before training."],
+        ["Missingness", f"packet_loss_pct missing {missingness(analysis, 'packet_loss_pct')['missing']}/{total}; cpu_usage_pct is collector-host CPU, not payment-service CPU.", "No complete four-feature detector inputs; host CPU is not service CPU.", "Review the required detector feature contract separately; do not substitute host CPU or an unavailable packet-loss estimate."],
         ["Variability", f"Normal observations: {phase_counts['normal']}; phase-level sample SDs are shown above.", "Within-campaign variation is measurable, but routine normal behavior is not represented broadly.", "Collect normal windows across routine operating conditions and separate runs."],
-        ["Labels / ground truth", "Explicit phase labels are used when present; legacy data falls back to fault metadata and row order.", "Controlled experiment labels, without independent anomaly ground truth.", "Retain controlled labels and add independently verified events before supervised evaluation."],
+        ["Labels / ground truth", "All observations should carry experiment_phase=normal; file names distinguish load settings.", "Controlled load conditions, not independent anomaly ground truth.", "Keep workload conditions separate from anomaly labels."],
         ["Replayability", f"{valid} schema-valid rows load from JSONL; {analysis.malformed_rows} malformed rows.", "Recorded metrics are replayable; detector output reproducibility depends on model and baseline state.", "Keep source observations immutable and capture model/state versions if output-level replay is needed."],
     ]
     sections.append(
@@ -594,9 +716,56 @@ def render_report(analysis: Analysis) -> str:
             "",
             "### Most important next data requirement",
             "",
-            "Make an explicit later-phase decision about whether packet loss remains a required detector feature or whether the detector contract should change; it is missing from all 30 real rows, so none can be evaluated. This campaign establishes clear latency/error/request-rate separation under the configured faults, but one run is not training evidence; collect more campaigns with broader routine traffic before training.",
+            "Use the normal-load profile evidence in the qualification table below to make a later detector-contract decision. Packet loss remains missing, so none of these rows can reach the current four-feature detector. Do not train until this contract question is resolved and ordinary behavior has been replicated across further runs.",
             "",
             "The autoencoder remains untrained. No model training or accuracy claim is made.",
+            "",
+        ]
+    )
+
+    def qualified_behavior(field: str) -> str:
+        group_values = [
+            f"{level} mean {fmt(numeric_summary(subset, field)['mean'])}"
+            for level, subset in load_groups.items()
+        ]
+        return "; ".join(group_values) if group_values else "No load-group comparison available"
+
+    qualification_rows = []
+    candidate_specs = (
+        ("avg_latency_ms", "Latency is measured from each payment request", "study as a candidate"),
+        ("error_rate_pct", "Observed failed requests / requests", "study as a candidate"),
+        ("request_rate_rps", "Derived from request_count / window_seconds", "study as a workload/context candidate"),
+        ("cpu_usage_pct", "System-wide collector-host CPU, not payment-service CPU", "do not use as service saturation; investigate separately"),
+        ("packet_loss_pct", "Unavailable; null is preserved", "not currently measurable"),
+    )
+    for field, semantics, candidate in candidate_specs:
+        summary = numeric_summary(records, field)
+        n = summary["n"]
+        stabilities = [
+            f"{level} SD {fmt(numeric_summary(subset, field)['stdev'])} (n={numeric_summary(subset, field)['n']})"
+            for level, subset in load_groups.items()
+        ]
+        qualification_rows.append(
+            [
+                field,
+                f"{n}/{valid} values",
+                "; ".join(stabilities) if stabilities else "no grouped estimate",
+                qualified_behavior(field),
+                f"{semantics}; {candidate}",
+            ]
+        )
+    sections.extend(
+        [
+            "## Signal qualification and next-phase decision",
+            "",
+            "This is descriptive evidence from a local controlled experiment. Repeated windows permit within-level SD estimates, but do not establish production stability or statistical significance. CPU is system-wide collector-host CPU, not payment-service CPU.",
+            "",
+            _table(
+                ["Candidate", "Measured", "Within-load variability", "Load-level means", "Qualification"],
+                qualification_rows,
+            ),
+            "",
+            "Recommendation for the next phase: review whether the detector should use the currently measurable latency, observed error rate, and workload context, while keeping packet loss unavailable and host CPU explicitly host-scoped. Make no contract or model change in this phase; replicate these normal-load profiles before training or claiming detector readiness.",
             "",
         ]
     )
