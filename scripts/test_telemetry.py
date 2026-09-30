@@ -27,7 +27,7 @@ def make_observation(**overrides):
         "fault_error_rate_pct": 0.0,
         "detector_evaluated": False,
         "detector_result": None,
-        "detector_skip_reason": "Missing required detector metrics: packet_loss_pct",
+        "detector_skip_reason": "Detector evaluation pending",
     }
     values.update(overrides)
     return TelemetryObservation(**values)
@@ -127,7 +127,7 @@ def test_collection_aggregates_real_request_results(monkeypatch):
     assert observation.avg_error_latency_ms == pytest.approx(20.0)
 
 
-def test_unavailable_packet_loss_is_null_and_skips_detector():
+def test_unavailable_packet_loss_remains_null_and_is_not_a_detector_input():
     requester = FakeRequester(payment_statuses=(200,))
 
     observation = collect_observation(
@@ -139,10 +139,13 @@ def test_unavailable_packet_loss_is_null_and_skips_detector():
     )
 
     assert observation.packet_loss_pct is None
-    assert observation.detector_evaluated is False
-    assert observation.detector_result is None
-    assert "packet_loss_pct" in observation.detector_skip_reason
-    assert not any(url.endswith("/api/v1/detect") for _, url, _ in requester.calls)
+    assert observation.detector_evaluated is True
+    detector_calls = [call for call in requester.calls if call[1].endswith("/api/v1/detect")]
+    assert len(detector_calls) == 1
+    assert detector_calls[0][2]["json"] == {
+        "avg_latency_ms": observation.avg_latency_ms,
+        "error_rate_pct": observation.error_rate_pct,
+    }
 
 
 def test_payment_http_failure_is_not_reported_as_packet_loss():
@@ -159,11 +162,11 @@ def test_payment_http_failure_is_not_reported_as_packet_loss():
     assert observation.error_count == 1
     assert observation.error_rate_pct == 100.0
     assert observation.packet_loss_pct is None
-    assert observation.detector_evaluated is False
+    assert observation.detector_evaluated is True
 
 
-def test_valid_packet_loss_is_preserved_and_complete_observation_is_sent():
-    requester = FakeRequester(detector_body={"is_anomaly": True, "root_cause": "latency_ms"})
+def test_packet_loss_is_preserved_but_excluded_from_detector_payload():
+    requester = FakeRequester(detector_body={"is_anomaly": True, "root_cause": "avg_latency_ms"})
     observation = make_observation(packet_loss_pct=0.25)
 
     result = evaluate_detector(observation, requester=requester)
@@ -171,17 +174,16 @@ def test_valid_packet_loss_is_preserved_and_complete_observation_is_sent():
     detector_calls = [call for call in requester.calls if call[1].endswith("/api/v1/detect")]
     assert len(detector_calls) == 1
     assert detector_calls[0][2]["json"] == {
-        "cpu_usage_pct": 17.5,
-        "latency_ms": 24.0,
+        "avg_latency_ms": 24.0,
         "error_rate_pct": 50.0,
-        "packet_loss_pct": 0.25,
     }
     assert result.detector_evaluated is True
     assert result.detector_result["is_anomaly"] is True
     assert result.packet_loss_pct == 0.25
+    assert result.cpu_usage_pct == 17.5
 
 
-def test_recorded_observation_can_be_replayed(tmp_path):
+def test_recorded_raw_telemetry_remains_compatible_and_replayable(tmp_path):
     path = tmp_path / "replay.jsonl"
     complete = make_observation(
         packet_loss_pct=0.25,
@@ -199,11 +201,18 @@ def test_recorded_observation_can_be_replayed(tmp_path):
     )
 
     assert not errors
-    assert replayed == 1
-    assert len(replay_errors) == 1
-    assert "packet_loss_pct" in replay_errors[0]
+    assert replayed == 2
+    assert not replay_errors
+    assert loaded[0].packet_loss_pct is None
     assert loaded[1].packet_loss_pct == 0.25
-    assert sum(url.endswith("/api/v1/detect") for _, url, _ in requester.calls) == 1
+    assert loaded[1].cpu_usage_pct == 17.5
+    assert loaded[1].avg_success_latency_ms is None
+    assert sum(url.endswith("/api/v1/detect") for _, url, _ in requester.calls) == 2
+    assert all(
+        set(kwargs["json"]) == {"avg_latency_ms", "error_rate_pct"}
+        for _, url, kwargs in requester.calls
+        if url.endswith("/api/v1/detect")
+    )
 
 
 def test_malformed_jsonl_rows_are_skipped_safely(tmp_path):

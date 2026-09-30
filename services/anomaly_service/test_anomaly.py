@@ -1,29 +1,33 @@
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from services.anomaly_service import main as anomaly_main
-from services.anomaly_service.model import AnomalyDetector
+from services.anomaly_service.model import (
+    AnomalyDetector,
+    DetectorNotReadyError,
+)
 from services.anomaly_service.schemas import FEATURE_ORDER, MetricVectorPayload
 
 
 @pytest.fixture
 def detector():
-    return AnomalyDetector()
+    # Unit tests exercise inference math with a deterministic stand-in readiness
+    # state; the service singleton remains unready without trained weights.
+    instance = AnomalyDetector()
+    instance.is_ready = True
+    return instance
 
 
 @pytest.fixture
 def client():
     anomaly_main.detector.reset_baseline()
+    anomaly_main.detector.is_ready = False
     return TestClient(anomaly_main.app)
 
 
 def payload(**overrides):
-    values = {
-        "cpu_usage_pct": 15.0,
-        "latency_ms": 45.0,
-        "error_rate_pct": 0.01,
-        "packet_loss_pct": 0.0,
-    }
+    values = {"avg_latency_ms": 45.0, "error_rate_pct": 0.01}
     values.update(overrides)
     return values
 
@@ -41,47 +45,55 @@ def test_anomaly_healthz(client):
     assert response.json()["service"] == "anomaly_service"
 
 
-def test_nominal_detection_and_response_contract(client):
-    response = client.post("/api/v1/detect", json=payload())
+def test_detector_schema_accepts_exactly_two_selected_features():
+    metric_payload = MetricVectorPayload(**payload())
 
-    assert response.status_code == 200
-    data = response.json()
-    assert set(data) == {
-        "reconstruction_loss",
-        "threshold",
-        "anomaly_score",
-        "is_anomaly",
-        "root_cause",
-        "feature_losses",
-    }
-    assert set(data["feature_losses"]) == set(FEATURE_ORDER)
+    assert metric_payload.to_vector() == [45.0, 0.01]
+    assert FEATURE_ORDER == ("avg_latency_ms", "error_rate_pct")
 
 
-def test_metric_normalization_uses_canonical_feature_order():
-    metric_payload = MetricVectorPayload(
-        cpu_usage_pct=50.0,
-        latency_ms=250.0,
-        error_rate_pct=10.0,
-        packet_loss_pct=3.0,
-    )
+@pytest.mark.parametrize("missing", ["avg_latency_ms", "error_rate_pct"])
+def test_detector_schema_rejects_missing_selected_feature(missing):
+    values = payload()
+    values.pop(missing)
 
-    assert metric_payload.to_vector() == [0.5, 0.25, 0.1, 0.03]
+    with pytest.raises(ValidationError):
+        MetricVectorPayload(**values)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"packet_loss_pct": 0.0},
+        {"cpu_usage_pct": 15.0},
+        {"request_rate_rps": 4.0},
+        {"unrelated": 1.0},
+    ],
+)
+def test_detector_schema_rejects_non_contract_fields(extra):
+    with pytest.raises(ValidationError):
+        MetricVectorPayload(**(payload() | extra))
 
 
 @pytest.mark.parametrize(
     "invalid_values",
     [
-        {"cpu_usage_pct": 150.0},
-        {"packet_loss_pct": -1.0},
+        {"avg_latency_ms": -1.0},
+        {"error_rate_pct": 100.1},
     ],
 )
-def test_invalid_metric_input_returns_422(client, invalid_values):
-    response = client.post("/api/v1/detect", json=payload(**invalid_values))
-    assert response.status_code == 422
+def test_detector_schema_rejects_out_of_domain_values(invalid_values):
+    with pytest.raises(ValidationError):
+        MetricVectorPayload(**payload(**invalid_values))
+
+
+def test_model_dimensions_match_frozen_contract(detector):
+    assert detector.model.encoder[0].in_features == 2
+    assert detector.model.decoder[-1].out_features == 2
 
 
 @pytest.mark.parametrize("dominant_feature", FEATURE_ORDER)
-def test_each_feature_can_be_the_root_cause(
+def test_each_detector_feature_can_be_the_root_cause(
     detector, monkeypatch, dominant_feature
 ):
     offsets = [1.0 if feature == dominant_feature else 0.0 for feature in FEATURE_ORDER]
@@ -90,28 +102,24 @@ def test_each_feature_can_be_the_root_cause(
     result = detector.detect(MetricVectorPayload(**payload()))
 
     assert result.root_cause == dominant_feature
+    assert set(result.feature_losses.model_dump()) == set(FEATURE_ORDER)
     assert result.feature_losses.model_dump()[dominant_feature] == pytest.approx(1.0)
 
 
-def test_packet_loss_can_be_the_root_cause(detector, monkeypatch):
-    set_reconstruction_offsets(detector, monkeypatch, [0.0, 0.0, 0.0, 1.0])
+def test_untrained_api_returns_machine_readable_not_ready(client, monkeypatch):
+    def unexpected_inference(_payload):
+        pytest.fail("untrained detector must not run inference")
 
-    result = detector.detect(MetricVectorPayload(**payload()))
-
-    assert result.root_cause == "packet_loss_pct"
-
-
-def test_api_uses_the_canonical_detector(detector, monkeypatch, client):
-    set_reconstruction_offsets(detector, monkeypatch, [0.0, 0.0, 0.0, 1.0])
-    metric_payload = MetricVectorPayload(**payload())
-    expected = detector.detect(metric_payload).model_dump()
-    detector.reset_baseline()
-    monkeypatch.setattr(anomaly_main, "detector", detector)
-
+    monkeypatch.setattr(anomaly_main.detector, "detect", unexpected_inference)
     response = client.post("/api/v1/detect", json=payload())
 
-    assert response.status_code == 200
-    assert response.json() == expected
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "detector_not_ready"
+
+
+def test_direct_untrained_inference_is_rejected():
+    with pytest.raises(DetectorNotReadyError):
+        AnomalyDetector().detect(MetricVectorPayload(**payload()))
 
 
 def test_warmup_uses_fallback_without_mutating_baseline(detector):
@@ -122,9 +130,7 @@ def test_warmup_uses_fallback_without_mutating_baseline(detector):
     assert list(detector.baseline_losses) == before
 
 
-def test_normal_observation_enters_baseline_during_warmup(
-    detector, monkeypatch
-):
+def test_normal_observation_enters_baseline_during_warmup(detector, monkeypatch):
     set_reconstruction_offsets(detector, monkeypatch, [0.0] * len(FEATURE_ORDER))
     detector.baseline_losses.extend([0.1] * (detector.WARMUP_SAMPLES - 1))
 
@@ -136,7 +142,7 @@ def test_normal_observation_enters_baseline_during_warmup(
 
 
 def test_anomaly_does_not_contaminate_baseline(detector, monkeypatch):
-    set_reconstruction_offsets(detector, monkeypatch, [2.0, 0.0, 0.0, 0.0])
+    set_reconstruction_offsets(detector, monkeypatch, [2.0, 0.0])
     detector.baseline_losses.extend([0.01] * detector.WARMUP_SAMPLES)
     before = list(detector.baseline_losses)
 
@@ -152,24 +158,18 @@ def test_threshold_is_reproducible_without_mutating_baseline(detector):
     )
     before = list(detector.baseline_losses)
 
-    first = detector.calculate_dynamic_threshold()
-    second = detector.calculate_dynamic_threshold()
-
-    assert first == second
+    assert detector.calculate_dynamic_threshold() == detector.calculate_dynamic_threshold()
     assert list(detector.baseline_losses) == before
 
 
 def test_repeated_inference_is_deterministic_when_state_is_unchanged(
     detector, monkeypatch
 ):
-    set_reconstruction_offsets(detector, monkeypatch, [2.0, 0.0, 0.0, 0.0])
+    set_reconstruction_offsets(detector, monkeypatch, [2.0, 0.0])
     detector.baseline_losses.extend([0.01] * detector.WARMUP_SAMPLES)
     metric_payload = MetricVectorPayload(**payload())
 
-    first = detector.detect(metric_payload)
-    second = detector.detect(metric_payload)
-
-    assert first == second
+    assert detector.detect(metric_payload) == detector.detect(metric_payload)
 
 
 def test_baseline_starts_empty_and_reset_restores_warmup(detector):

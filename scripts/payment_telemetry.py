@@ -93,10 +93,8 @@ def detector_metrics(
     observation: TelemetryObservation,
 ) -> tuple[MetricVectorPayload | None, str | None]:
     values = {
-        "cpu_usage_pct": observation.cpu_usage_pct,
-        "latency_ms": observation.avg_latency_ms,
+        "avg_latency_ms": observation.avg_latency_ms,
         "error_rate_pct": observation.error_rate_pct,
-        "packet_loss_pct": observation.packet_loss_pct,
     }
     missing = [name for name, value in values.items() if value is None]
     if missing:

@@ -1,6 +1,6 @@
 # ARES Detector Input Contract
 
-**Status:** Decision for Phase 0.8 implementation. This document freezes feature semantics; the running four-input API and untrained model are unchanged in this phase.
+**Status:** Implemented in Phase 0.8. The runtime payload, extraction order, feature-loss output, and autoencoder dimensions now match the frozen two-feature contract. Inference is blocked until trained weights are available.
 
 ## 1. Decision
 
@@ -51,7 +51,7 @@ The payment target exposes `/healthz`, fault configuration, and payment handling
 
 ## 6. Training and serving rule
 
-The future extraction path must be identical for training and inference:
+The implemented extraction path, which future training must reuse, is:
 
 ```text
 raw completed payment observation
@@ -64,15 +64,16 @@ raw completed payment observation
 - `error_rate_pct` is derived from observed error and request counts for that same window; configured fault values are not used.
 - `request_rate_rps` is exactly `request_count / window_seconds`. If `window_seconds <= 0`, mark this context unavailable. Do not invent a fallback. The two selected detector inputs can still be extracted only if their own raw values are valid.
 - Missing, non-finite, or out-of-domain selected detector inputs must cause extraction/inference to fail or be marked unavailable. Do not impute from packet loss, CPU, configured faults, or another field.
-- The selected feature order is `avg_latency_ms`, then `error_rate_pct`. Phase 0.8 must make training and serving use this same order and extraction semantics.
-- No normalization constants are chosen here. The current four-input normalization is not automatically carried into the new contract. The training phase must choose transformations from its real training data and apply those exact stored parameters at serving time; no arbitrary RPS cap is part of this contract.
+- The selected feature order is `avg_latency_ms`, then `error_rate_pct`. Runtime extraction uses that named order directly and currently applies no scaling or normalization.
+- No normalization constants are chosen here. The old four-input scaling was removed. Training must fit transformation parameters from real training data, persist them with the model, and serving must apply those same parameters. No arbitrary RPS cap is part of this contract.
 
 ## 7. Limitations and deferred decisions
 
-- The current autoencoder is untrained and its current four-input runtime contract remains unchanged until a deliberate implementation phase. No accuracy or performance claim exists.
+- The autoencoder remains untrained and has no weights. The runtime refuses `/api/v1/detect` with HTTP 503 and machine-readable code `detector_not_ready`; no anomaly result is returned. No accuracy or performance claim exists.
 - The local sample is small: Phase 0.3 had 3 rows, Phase 0.5 had 30 controlled windows, and Phase 0.6 had 24 normal-load windows in one local run. It does not represent production behavior.
 - Phase 0.6 normal errors were all zero, so rare normal error behavior remains unknown. Normal latency varied across load profiles and did not move monotonically.
 - Packet loss remains unavailable; host CPU remains collector-host scope.
-- Deferred to training/evaluation: normalization parameters, model architecture/hyperparameters for two inputs, chronological/data split strategy, and the amount and coverage of real training data.
+- Implemented now: two-feature payload and feature ordering, two-dimensional autoencoder input/output, and readiness rejection before inference. The model's existing hidden/latent architecture and threshold logic are otherwise unchanged.
+- Deferred: real training, trained-weight loading details, normalization parameters, threshold calibration, chronological split strategy, and backtesting. The current dataset remains too small for training, normal-load behavior has only been observed locally, and no accuracy claim exists.
 
-This phase changes documentation only. It does not change the detector schema, model, weights, threshold, or runtime behavior.
+Raw telemetry remains backward-compatible and retains nullable packet loss, collector-host CPU, request context derivation, success/error latency, and fault metadata. These fields are not detector inputs. No model was trained and no weights were created.

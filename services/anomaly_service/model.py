@@ -11,8 +11,12 @@ from services.anomaly_service.schemas import (
     MetricVectorPayload,
 )
 
+class DetectorNotReadyError(RuntimeError):
+    """Raised when inference is requested before trained weights are available."""
+
+
 class MetricAutoencoder(nn.Module):
-    def __init__(self, input_dim: int = 4, latent_dim: int = 2):
+    def __init__(self, input_dim: int = 2, latent_dim: int = 2):
         super().__init__()
         self.encoder = nn.Sequential(
             nn.Linear(input_dim, 8),
@@ -37,6 +41,8 @@ class AnomalyDetector:
     def __init__(self, input_dim: int = len(FEATURE_ORDER)):
         self.model = MetricAutoencoder(input_dim=input_dim)
         self.model.eval()
+        # No trained weights are available in this prototype baseline.
+        self.is_ready = False
         self.criterion = nn.MSELoss(reduction='none')
         # Prototype state is process-local and resets when this process restarts.
         self.baseline_losses: Deque[float] = deque(maxlen=1000)
@@ -55,6 +61,9 @@ class AnomalyDetector:
         self.baseline_losses.clear()
 
     def detect(self, payload: MetricVectorPayload) -> AnomalyResponse:
+        if not self.is_ready:
+            raise DetectorNotReadyError("detector has no trained weights")
+
         vector = payload.to_vector()
         tensor_in = torch.tensor([vector], dtype=torch.float32)
         with torch.no_grad():
