@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
+import math
 from pathlib import Path
 import sys
 import time
@@ -52,6 +54,24 @@ class TelemetryObservation(BaseModel):
         if not self.detector_evaluated and not self.detector_skip_reason:
             raise ValueError("skipped detector observations require a skip reason")
         return self
+
+
+@dataclass(frozen=True)
+class TelemetryLoadIssue:
+    line_number: int
+    details: str
+    missing_fields: tuple[str, ...] = ()
+    invalid_numeric_fields: tuple[str, ...] = ()
+    non_finite_numeric_fields: tuple[str, ...] = ()
+
+    def __str__(self) -> str:
+        return f"line {self.line_number}: {self.details}"
+
+
+@dataclass(frozen=True)
+class LoadedTelemetryRow:
+    line_number: int
+    observation: TelemetryObservation
 
 
 def new_run_path(directory: str | Path = "data/telemetry") -> Path:
@@ -214,21 +234,71 @@ def append_observation(path: str | Path, observation: TelemetryObservation) -> N
         output.write(observation.model_dump_json() + "\n")
 
 
-def load_observations(
+def load_observations_detailed(
     path: str | Path,
-) -> tuple[list[TelemetryObservation], list[str]]:
-    """Load valid JSONL rows and collect line-specific validation errors."""
-    observations = []
-    errors = []
+) -> tuple[list[LoadedTelemetryRow], list[TelemetryLoadIssue], int]:
+    """Load schema-valid JSONL rows with structured row issues and blank-line count."""
+    rows = []
+    issues = []
+    blank_lines = 0
+    numeric_fields = {
+        "window_seconds",
+        "request_count",
+        "error_count",
+        "error_rate_pct",
+        "avg_latency_ms",
+        "cpu_usage_pct",
+        "packet_loss_pct",
+        "fault_latency_ms",
+        "fault_error_rate_pct",
+    }
     with Path(path).open("r", encoding="utf-8") as source:
         for line_number, line in enumerate(source, start=1):
             if not line.strip():
+                blank_lines += 1
                 continue
             try:
-                observations.append(TelemetryObservation.model_validate_json(line))
+                observation = TelemetryObservation.model_validate_json(line)
+                rows.append(LoadedTelemetryRow(line_number, observation))
             except ValidationError as exc:
-                errors.append(f"line {line_number}: {exc.errors()[0]['msg']}")
-    return observations, errors
+                errors = exc.errors()
+                details = []
+                missing_fields = set()
+                invalid_numeric_fields = set()
+                non_finite_numeric_fields = set()
+                for error in errors:
+                    location = ".".join(str(part) for part in error["loc"])
+                    field_name = str(error["loc"][0]) if error["loc"] else ""
+                    details.append(f"{location or '<row>'}: {error['msg']}")
+                    if error["type"] == "missing" and field_name:
+                        missing_fields.add(field_name)
+                    if field_name in numeric_fields and error["type"] != "missing":
+                        input_value = error.get("input")
+                        invalid_numeric_fields.add(field_name)
+                        if (
+                            isinstance(input_value, (int, float))
+                            and not isinstance(input_value, bool)
+                            and not math.isfinite(float(input_value))
+                        ):
+                            non_finite_numeric_fields.add(field_name)
+                issues.append(
+                    TelemetryLoadIssue(
+                        line_number=line_number,
+                        details="; ".join(details),
+                        missing_fields=tuple(sorted(missing_fields)),
+                        invalid_numeric_fields=tuple(sorted(invalid_numeric_fields)),
+                        non_finite_numeric_fields=tuple(sorted(non_finite_numeric_fields)),
+                    )
+                )
+    return rows, issues, blank_lines
+
+
+def load_observations(
+    path: str | Path,
+) -> tuple[list[TelemetryObservation], list[str]]:
+    """Load valid JSONL observations and human-readable line-specific errors."""
+    rows, issues, _blank_lines = load_observations_detailed(path)
+    return [row.observation for row in rows], [str(issue) for issue in issues]
 
 
 def replay_observations(

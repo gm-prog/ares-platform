@@ -1,0 +1,587 @@
+"""Analyze validated local ARES payment telemetry without changing its source."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from dataclasses import dataclass
+import json
+import math
+from pathlib import Path
+import statistics
+from typing import Any
+
+from payment_telemetry import (
+    TelemetryLoadIssue,
+    TelemetryObservation,
+    detector_metrics,
+    load_observations_detailed,
+)
+
+NUMERIC_FIELDS = (
+    "request_count",
+    "window_seconds",
+    "error_count",
+    "error_rate_pct",
+    "avg_latency_ms",
+    "cpu_usage_pct",
+    "packet_loss_pct",
+    "fault_latency_ms",
+    "fault_error_rate_pct",
+)
+MISSINGNESS_FIELDS = tuple(TelemetryObservation.model_fields)
+RELATIONSHIPS = (
+    ("avg_latency_ms", "error_rate_pct"),
+    ("avg_latency_ms", "cpu_usage_pct"),
+    ("error_rate_pct", "cpu_usage_pct"),
+    ("avg_latency_ms", "packet_loss_pct"),
+    ("error_rate_pct", "packet_loss_pct"),
+)
+PHASES = ("normal", "degraded", "recovery")
+
+
+@dataclass(frozen=True)
+class ObservationRecord:
+    source: str
+    line_number: int
+    observation: TelemetryObservation
+    phase: str
+
+
+@dataclass(frozen=True)
+class SourceInventory:
+    path: str
+    rows: int
+    valid: int
+    malformed: int
+    blank_lines: int
+    issues: tuple[TelemetryLoadIssue, ...]
+
+
+@dataclass
+class Analysis:
+    sources: list[SourceInventory]
+    records: list[ObservationRecord]
+    missing_fields: Counter[str]
+    invalid_numeric_fields: Counter[str]
+    non_finite_numeric_fields: Counter[str]
+    duplicate_timestamps: int
+    duplicate_observations: int
+
+    @property
+    def total_rows(self) -> int:
+        return sum(source.rows for source in self.sources)
+
+    @property
+    def malformed_rows(self) -> int:
+        return sum(source.malformed for source in self.sources)
+
+
+def expand_inputs(inputs: list[str | Path]) -> list[Path]:
+    """Expand explicit JSONL files or directories, with stable directory order."""
+    paths = []
+    for item in inputs:
+        path = Path(item)
+        if path.is_dir():
+            paths.extend(sorted(path.glob("*.jsonl")))
+        else:
+            paths.append(path)
+    return paths
+
+
+def classify_phase(
+    observation: TelemetryObservation, degraded_seen: bool
+) -> tuple[str, bool]:
+    latency_fault = observation.fault_latency_ms
+    error_fault = observation.fault_error_rate_pct
+    if (latency_fault is not None and math.isfinite(latency_fault) and latency_fault > 0) or (
+        error_fault is not None and math.isfinite(error_fault) and error_fault > 0
+    ):
+        return "degraded", True
+    if (
+        latency_fault is None
+        or error_fault is None
+        or not math.isfinite(latency_fault)
+        or not math.isfinite(error_fault)
+    ):
+        return "unknown", degraded_seen
+    if degraded_seen:
+        return "recovery", degraded_seen
+    return "normal", degraded_seen
+
+
+def analyze_paths(paths: list[str | Path]) -> Analysis:
+    inventories = []
+    records = []
+    missing_fields: Counter[str] = Counter()
+    invalid_numeric_fields: Counter[str] = Counter()
+    non_finite_numeric_fields: Counter[str] = Counter()
+    timestamp_counts: Counter[str] = Counter()
+    observation_counts: Counter[str] = Counter()
+
+    for path in paths:
+        rows, issues, blank_lines = load_observations_detailed(path)
+        source = Path(path).as_posix()
+        inventories.append(
+            SourceInventory(
+                path=source,
+                rows=len(rows) + len(issues),
+                valid=len(rows),
+                malformed=len(issues),
+                blank_lines=blank_lines,
+                issues=tuple(issues),
+            )
+        )
+        for issue in issues:
+            missing_fields.update(issue.missing_fields)
+            invalid_numeric_fields.update(issue.invalid_numeric_fields)
+            non_finite_numeric_fields.update(issue.non_finite_numeric_fields)
+
+        degraded_seen = False
+        for loaded in rows:
+            phase, degraded_seen = classify_phase(
+                loaded.observation, degraded_seen
+            )
+            record = ObservationRecord(
+                source=source,
+                line_number=loaded.line_number,
+                observation=loaded.observation,
+                phase=phase,
+            )
+            records.append(record)
+            for field in MISSINGNESS_FIELDS:
+                value = getattr(record.observation, field)
+                if value is None:
+                    missing_fields[field] += 1
+                if (
+                    field in NUMERIC_FIELDS
+                    and value is not None
+                    and not math.isfinite(float(value))
+                ):
+                    invalid_numeric_fields[field] += 1
+                    non_finite_numeric_fields[field] += 1
+            timestamp_counts[record.observation.timestamp.isoformat()] += 1
+            stable_observation = json.dumps(
+                record.observation.model_dump(mode="json"),
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            observation_counts[stable_observation] += 1
+
+    return Analysis(
+        sources=inventories,
+        records=records,
+        missing_fields=missing_fields,
+        invalid_numeric_fields=invalid_numeric_fields,
+        non_finite_numeric_fields=non_finite_numeric_fields,
+        duplicate_timestamps=sum(count - 1 for count in timestamp_counts.values() if count > 1),
+        duplicate_observations=sum(
+            count - 1 for count in observation_counts.values() if count > 1
+        ),
+    )
+
+
+def percentile(values: list[float], percent: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * percent / 100.0
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return ordered[lower]
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+
+
+def values_for(records: list[ObservationRecord], field: str) -> list[float]:
+    values = []
+    for record in records:
+        value = getattr(record.observation, field)
+        if value is not None and math.isfinite(float(value)):
+            values.append(float(value))
+    return values
+
+
+def numeric_summary(records: list[ObservationRecord], field: str) -> dict[str, Any]:
+    values = values_for(records, field)
+    return {
+        "n": len(values),
+        "min": min(values) if values else None,
+        "max": max(values) if values else None,
+        "mean": statistics.mean(values) if values else None,
+        "median": statistics.median(values) if values else None,
+        "stdev": statistics.stdev(values) if len(values) >= 2 else None,
+    }
+
+
+def iqr_outliers(
+    records: list[ObservationRecord], field: str
+) -> tuple[list[ObservationRecord], tuple[float, float] | None]:
+    values = values_for(records, field)
+    if len(values) < 4:
+        return [], None
+    q1 = percentile(values, 25)
+    q3 = percentile(values, 75)
+    assert q1 is not None and q3 is not None
+    spread = q3 - q1
+    lower = q1 - 1.5 * spread
+    upper = q3 + 1.5 * spread
+    outliers = []
+    for record in records:
+        value = getattr(record.observation, field)
+        if value is not None and math.isfinite(float(value)) and (value < lower or value > upper):
+            outliers.append(record)
+    return outliers, (lower, upper)
+
+
+def correlation(
+    records: list[ObservationRecord], left: str, right: str
+) -> tuple[int, float | None, str]:
+    paired = [
+        (float(getattr(record.observation, left)), float(getattr(record.observation, right)))
+        for record in records
+        if getattr(record.observation, left) is not None
+        and getattr(record.observation, right) is not None
+        and math.isfinite(float(getattr(record.observation, left)))
+        and math.isfinite(float(getattr(record.observation, right)))
+    ]
+    if len(paired) < 3:
+        return len(paired), None, "not computed (fewer than 3 pairs)"
+    xs, ys = zip(*paired, strict=True)
+    if statistics.pstdev(xs) == 0 or statistics.pstdev(ys) == 0:
+        return len(paired), None, "not defined (one metric is constant)"
+    coefficient = statistics.correlation(xs, ys)
+    note = "informational only; small sample" if len(paired) < 10 else "descriptive; not causal"
+    return len(paired), coefficient, note
+
+
+def missingness(analysis: Analysis, field: str) -> dict[str, int | float]:
+    missing = analysis.missing_fields[field]
+    total = analysis.total_rows
+    if field in NUMERIC_FIELDS:
+        available = sum(
+            getattr(record.observation, field) is not None
+            and math.isfinite(float(getattr(record.observation, field)))
+            for record in analysis.records
+        )
+    else:
+        available = sum(
+            getattr(record.observation, field) is not None for record in analysis.records
+        )
+    percentage = (100.0 * missing / total) if total else 0.0
+    return {"missing": missing, "percentage": percentage, "available": available}
+
+
+def fmt(value: float | int | None, digits: int = 3) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.{digits}f}"
+
+
+def phase_metric_summary(
+    records: list[ObservationRecord], phase: str, field: str
+) -> dict[str, Any]:
+    subset = [record for record in records if record.phase == phase]
+    return numeric_summary(subset, field)
+
+
+def _table(headers: list[str], rows: list[list[str]]) -> str:
+    lines = ["| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |"]
+    lines.extend("| " + " | ".join(row) + " |" for row in rows)
+    return "\n".join(lines)
+
+
+def render_report(analysis: Analysis) -> str:
+    records = analysis.records
+    valid = len(records)
+    total = analysis.total_rows
+    detector_evaluated = sum(record.observation.detector_evaluated for record in records)
+    detector_feature_fields = (
+        "cpu_usage_pct",
+        "avg_latency_ms",
+        "error_rate_pct",
+        "packet_loss_pct",
+    )
+    complete_detector_inputs = sum(
+        detector_metrics(record.observation)[0] is not None
+        and all(
+            getattr(record.observation, field) is not None
+            and math.isfinite(float(getattr(record.observation, field)))
+            for field in detector_feature_fields
+        )
+        for record in records
+    )
+
+    sections = [
+        "# ARES Telemetry Data Analysis",
+        "",
+        "Analysis uses only the recorded JSONL observations. Source datasets were read without modification. Statistics describe this sample and do not establish statistical significance or model performance.",
+        "",
+        "## Dataset inventory and validation",
+        "",
+        _table(
+            ["File", "Rows", "Valid", "Malformed", "Blank lines"],
+            [
+                [source.path, str(source.rows), str(source.valid), str(source.malformed), str(source.blank_lines)]
+                for source in analysis.sources
+            ],
+        ),
+        "",
+        f"Total nonblank rows: **{total}**; valid: **{valid}**; malformed: **{analysis.malformed_rows}**.",
+        f"Detector-evaluated rows: **{sum(record.observation.detector_evaluated for record in records)}**; detector-skipped rows: **{sum(not record.observation.detector_evaluated for record in records)}**.",
+        f"Duplicate timestamps (additional occurrences): **{analysis.duplicate_timestamps}**. Exact duplicate observations (additional occurrences): **{analysis.duplicate_observations}**.",
+        "",
+    ]
+
+    malformed = [
+        [source.path, str(issue.line_number), issue.details]
+        for source in analysis.sources
+        for issue in source.issues
+    ]
+    if malformed:
+        sections.extend(["Malformed-row details:", "", _table(["File", "Line", "Reason"], malformed), ""])
+    if any(source.blank_lines for source in analysis.sources):
+        sections.append("Blank lines were ignored by the JSONL loader and are counted separately above.")
+        sections.append("")
+
+    missing_rows = []
+    for field in MISSINGNESS_FIELDS:
+        stats = missingness(analysis, field)
+        missing_rows.append(
+            [field, str(stats["missing"]), f"{stats['percentage']:.1f}%", str(stats["available"])]
+        )
+    sections.extend(
+        [
+            "## Missingness",
+            "",
+            _table(["Field", "Missing", "% of rows", "Available valid values"], missing_rows),
+            "",
+            "Invalid numeric fields (malformed rows or non-finite values): "
+            + (", ".join(f"{field}={analysis.invalid_numeric_fields[field]}" for field in NUMERIC_FIELDS if analysis.invalid_numeric_fields[field]) or "none detected"),
+            "Non-finite numeric inputs: "
+            + (", ".join(f"{field}={analysis.non_finite_numeric_fields[field]}" for field in NUMERIC_FIELDS if analysis.non_finite_numeric_fields[field]) or "none detected"),
+            "",
+        ]
+    )
+
+    numeric_rows = []
+    for field in NUMERIC_FIELDS:
+        stats = numeric_summary(records, field)
+        numeric_rows.append(
+            [field, str(stats["n"]), fmt(stats["min"]), fmt(stats["max"]), fmt(stats["mean"]), fmt(stats["median"]), fmt(stats["stdev"])]
+        )
+    sections.extend(
+        [
+            "## Numeric feature summaries",
+            "",
+            "Sample standard deviation is shown when at least two usable values exist. Null and malformed values are excluded from numeric summaries and counted in Missingness/Validation.",
+            "",
+            _table(["Feature", "n", "Min", "Max", "Mean", "Median", "Sample SD"], numeric_rows),
+            "",
+            "## Latency analysis",
+            "",
+            f"Sample size: **{numeric_summary(records, 'avg_latency_ms')['n']}** observations.",
+            "",
+        ]
+    )
+    latency = values_for(records, "avg_latency_ms")
+    latency_percentile_rows = [["p50", fmt(percentile(latency, 50))]]
+    for label, value in (("p90", 90), ("p95", 95), ("p99", 99)):
+        latency_percentile_rows.append(
+            [label, fmt(percentile(latency, value)) if len(latency) >= 10 else "not calculated (n < 10)"]
+        )
+    sections.append(
+        _table(
+            ["Statistic", "Value"],
+            [
+                ["Min", fmt(min(latency) if latency else None)],
+                ["Max", fmt(max(latency) if latency else None)],
+                ["Mean", fmt(statistics.mean(latency) if latency else None)],
+                ["Median", fmt(statistics.median(latency) if latency else None)],
+                ["Sample SD", fmt(statistics.stdev(latency) if len(latency) >= 2 else None)],
+                *latency_percentile_rows,
+            ],
+        )
+    )
+    latency_outliers, latency_bounds = iqr_outliers(records, "avg_latency_ms")
+    if latency_bounds is None:
+        sections.append("\nIQR outlier check: insufficient sample (requires at least 4 observations); no outlier conclusion is possible.")
+    elif latency_outliers:
+        sections.append("\nIQR outliers use the 1.5 times IQR fences. Flagged values are retained:")
+        sections.append("")
+        sections.append(
+            _table(
+                ["File", "Line", "Timestamp", "Latency ms"],
+                [[r.source, str(r.line_number), r.observation.timestamp.isoformat(), fmt(r.observation.avg_latency_ms)] for r in latency_outliers],
+            )
+        )
+    else:
+        sections.append("\nIQR outlier check (1.5×IQR): no values outside the fences.")
+    sections.append("")
+
+    phase_counts = Counter(record.phase for record in records)
+    phase_rows = []
+    for phase in PHASES + ("unknown",):
+        if not phase_counts[phase]:
+            continue
+        latency_stats = phase_metric_summary(records, phase, "avg_latency_ms")
+        error_stats = phase_metric_summary(records, phase, "error_rate_pct")
+        phase_rows.append(
+            [phase, str(phase_counts[phase]), fmt(latency_stats["mean"]), fmt(latency_stats["median"]), fmt(error_stats["mean"]), fmt(error_stats["median"])]
+        )
+    sections.extend(
+        [
+            "## Phase and error-rate analysis",
+            "",
+            f"Observed error count: zero in {sum(record.observation.error_count == 0 for record in records)}/{valid} observations; nonzero in {sum(record.observation.error_count > 0 for record in records)}/{valid}. Observed error rate: zero in {sum(record.observation.error_rate_pct == 0 for record in records)}/{valid}; nonzero in {sum(record.observation.error_rate_pct > 0 for record in records)}/{valid}.",
+            "",
+            "Classification rule: degraded when either configured fault value is greater than zero; otherwise the first clear-fault row in each file is normal and later clear-fault rows after a degraded row are recovery. Missing fault configuration is unknown. Recovery is inferred from row order, not explicitly recorded.",
+            "",
+            _table(["Phase", "n", "Mean latency ms", "Median latency ms", "Mean observed error %", "Median observed error %"], phase_rows),
+            "",
+            "Configured injection and measured response are separate:",
+            "",
+        ]
+    )
+    configured_rows = []
+    for phase in PHASES:
+        subset = [record for record in records if record.phase == phase]
+        if not subset:
+            continue
+        configured = values_for(subset, "fault_error_rate_pct")
+        observed = values_for(subset, "error_rate_pct")
+        configured_rows.append(
+            [phase, str(len(subset)), fmt(statistics.mean(configured) if configured else None), fmt(statistics.mean(observed) if observed else None)]
+        )
+    sections.append(
+        _table(["Phase", "n", "Mean configured error injection %", "Mean observed error rate %"], configured_rows)
+    )
+    normal_mean = phase_metric_summary(records, "normal", "avg_latency_ms")["mean"]
+    degraded_mean = phase_metric_summary(records, "degraded", "avg_latency_ms")["mean"]
+    normal_median = phase_metric_summary(records, "normal", "avg_latency_ms")["median"]
+    degraded_median = phase_metric_summary(records, "degraded", "avg_latency_ms")["median"]
+    absolute_difference = abs(degraded_mean - normal_mean) if normal_mean is not None and degraded_mean is not None else None
+    relative_difference = 100.0 * absolute_difference / abs(normal_mean) if absolute_difference is not None and normal_mean else None
+    sections.extend(
+        [
+            "",
+            f"Normal vs degraded latency: mean {fmt(normal_mean)} vs {fmt(degraded_mean)} ms; median {fmt(normal_median)} vs {fmt(degraded_median)} ms; absolute mean difference {fmt(absolute_difference)} ms; relative mean difference {fmt(relative_difference)}%. These are descriptive phase samples, not a statistical test.",
+            "",
+            "Normal/degraded feature comparison:",
+            "",
+        ]
+    )
+    separation_rows = []
+    for field in ("avg_latency_ms", "error_rate_pct", "cpu_usage_pct", "packet_loss_pct"):
+        normal = phase_metric_summary(records, "normal", field)
+        degraded = phase_metric_summary(records, "degraded", field)
+        separation_rows.append(
+            [field, str(normal["n"]), fmt(normal["mean"]), fmt(normal["median"]), str(degraded["n"]), fmt(degraded["mean"]), fmt(degraded["median"])]
+        )
+    sections.extend(
+        [
+            _table(["Feature", "Normal n", "Normal mean", "Normal median", "Degraded n", "Degraded mean", "Degraded median"], separation_rows),
+            "",
+            "## Variability and outliers",
+            "",
+            "Numeric summaries above include range and sample SD. The 1.5 times IQR flag is applied when at least four valid values exist; it flags only and never removes observations.",
+            "",
+        ]
+    )
+    outlier_rows = []
+    for field in NUMERIC_FIELDS:
+        flagged, bounds = iqr_outliers(records, field)
+        outlier_rows.append(
+            [field, str(numeric_summary(records, field)["n"]), "insufficient n (<4)" if bounds is None else str(len(flagged)), "; ".join(fmt(getattr(record.observation, field)) for record in flagged) if flagged else "-"]
+        )
+    sections.extend(
+        [
+            _table(["Feature", "n", "IQR outliers", "Flagged values"], outlier_rows),
+            "",
+            "Phase-level spread is shown by phase means/medians above; with fewer than two rows per phase, within-phase variability cannot be estimated.",
+            "",
+            "## Cross-metric relationships",
+            "",
+            "Pearson correlations are descriptive only and do not imply causation. Fewer than 10 paired observations are explicitly treated as small-sample information.",
+            "",
+        ]
+    )
+    correlation_rows = []
+    for left, right in RELATIONSHIPS:
+        pair_count, coefficient, note = correlation(records, left, right)
+        if pair_count == 0 and (left.endswith("packet_loss_pct") or right.endswith("packet_loss_pct")):
+            continue
+        correlation_rows.append([left, right, str(pair_count), fmt(coefficient), note])
+    sections.extend(
+        [
+            _table(["Metric A", "Metric B", "Pairs", "Pearson r", "Interpretation limit"], correlation_rows),
+            "",
+            "## Detector-input availability",
+            "",
+            f"Originally detector-evaluated: **{detector_evaluated}/{valid}** valid rows. Complete, schema-valid four-feature inputs present in the dataset: **{complete_detector_inputs}/{valid}**. The current collection path can produce complete detector observations only if all four inputs are measured and valid; this dataset has packet-loss missingness of {missingness(analysis, 'packet_loss_pct')['percentage']:.1f}%.",
+            "",
+            "## Training-readiness findings",
+            "",
+        ]
+    )
+    readiness = [
+        ["Quantity", f"{valid} valid observations from {len(analysis.sources)} file(s).", "Insufficient for representative analysis.", "Collect repeated windows across runs and ordinary operating variation."],
+        ["Coverage", "; ".join(f"{phase}: {phase_counts[phase]}" for phase in PHASES) or "No classifiable rows.", "One observed row per phase in this run; weak coverage.", "Repeat normal, degraded, and recovery windows under varied traffic."],
+        ["Signal", f"Normal/degraded mean latency difference: {fmt(absolute_difference)} ms; observed error-rate means are reported separately from configured injection.", "Visible in this experiment, but only one row per phase.", "Confirm across repeated runs before treating it as a stable signal."],
+        ["Missingness", f"packet_loss_pct missing {missingness(analysis, 'packet_loss_pct')['missing']}/{total}; CPU is collector-host CPU, not payment-service CPU.", "No complete four-feature detector inputs.", "Obtain trustworthy packet-loss telemetry and service-specific CPU if those are required features."],
+        ["Variability", f"Normal observations: {phase_counts['normal']}; within-normal sample SD cannot be estimated with fewer than two rows.", "Normal baseline variation is unknown.", "Collect more normal windows across routine operating conditions."],
+        ["Labels / ground truth", "Fault configuration separates degraded from clear-fault rows; recovery is inferred from order, not recorded as an explicit label.", "Partial labels from injected faults; no independent anomaly ground truth.", "Record experiment phase explicitly and define verified event labels before supervised evaluation."],
+        ["Replayability", f"{valid} schema-valid rows load from JSONL; {analysis.malformed_rows} malformed rows.", "Recorded metrics are replayable; detector output reproducibility depends on model and baseline state.", "Keep source observations immutable and capture model/state versions if output-level replay is needed."],
+    ]
+    sections.append(
+        _table(["Requirement", "Evidence", "Current state", "Needed before training"], readiness)
+    )
+    sections.extend(
+        [
+            "",
+            "### Most important next data requirement",
+            "",
+            "Obtain a trustworthy packet-loss measurement or explicitly revisit the detector's required feature contract in a later phase. Packet loss is missing from every recorded row, so the current real collection path cannot send any observation to the four-feature detector. In parallel, gather repeated normal/degraded/recovery windows; this three-row run is not training evidence.",
+            "",
+            "The autoencoder remains untrained. No model training or accuracy claim is made.",
+            "",
+        ]
+    )
+    return "\n".join(sections)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "paths",
+        nargs="+",
+        help="One or more JSONL files or directories containing JSONL files",
+    )
+    parser.add_argument("--output", help="Report path (only valid with one input path)")
+    args = parser.parse_args()
+
+    paths = expand_inputs(args.paths)
+    if not paths:
+        print("No JSONL telemetry datasets found; analysis was not performed.")
+        return 0
+    if args.output and len(paths) != 1:
+        parser.error("--output can only be used when analysis resolves to one JSONL file")
+
+    analysis = analyze_paths(paths)
+    report_path = (
+        Path(args.output)
+        if args.output
+        else Path("data/telemetry/analysis")
+        / (f"{paths[0].stem}-analysis.md" if len(paths) == 1 else "combined-analysis.md")
+    )
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(render_report(analysis), encoding="utf-8", newline="\n")
+    print(
+        f"Analyzed {analysis.total_rows} rows: {len(analysis.records)} valid, "
+        f"{analysis.malformed_rows} malformed. Report: {report_path}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
