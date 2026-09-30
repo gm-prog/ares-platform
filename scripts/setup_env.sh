@@ -33,13 +33,9 @@ fi
 source .venv/bin/activate
 
 python -m pip install --upgrade pip setuptools wheel
-python -m pip install \
-  fastapi \
-  uvicorn \
-  prometheus-client \
-  httpx \
-  pytest \
-  black \
-  ruff
+python -m pip install -r services/anomaly_service/requirements.txt
+python -m pip install -r services/base_service/requirements.txt
+python -m pip install -r services/payment_service/requirements.txt
+python -m pip install pytest ruff
 
 echo "ARES environment ready. Activate it with: source .venv/bin/activate"

@@ -1,6 +1,15 @@
 ﻿import torch
 import torch.nn as nn
-from typing import Dict, Any, List
+from collections import deque
+import statistics
+from typing import Deque
+
+from services.anomaly_service.schemas import (
+    FEATURE_ORDER,
+    AnomalyResponse,
+    FeatureLosses,
+    MetricVectorPayload,
+)
 
 class MetricAutoencoder(nn.Module):
     def __init__(self, input_dim: int = 4, latent_dim: int = 2):
@@ -22,23 +31,54 @@ class MetricAutoencoder(nn.Module):
         return self.decoder(latent)
 
 class AnomalyDetector:
-    def __init__(self, input_dim: int = 4, threshold: float = 0.15):
+    WARMUP_SAMPLES = 50
+    FALLBACK_THRESHOLD = 0.5
+
+    def __init__(self, input_dim: int = len(FEATURE_ORDER)):
         self.model = MetricAutoencoder(input_dim=input_dim)
         self.model.eval()
-        self.threshold = threshold
         self.criterion = nn.MSELoss(reduction='none')
+        # Prototype state is process-local and resets when this process restarts.
+        self.baseline_losses: Deque[float] = deque(maxlen=1000)
 
-    def detect(self, metrics: List[float]) -> Dict[str, Any]:
-        tensor_in = torch.tensor([metrics], dtype=torch.float32)
+    def calculate_dynamic_threshold(self) -> float:
+        """Return a threshold from current state without changing the baseline."""
+        if len(self.baseline_losses) < self.WARMUP_SAMPLES:
+            return self.FALLBACK_THRESHOLD
+
+        mean_loss = statistics.mean(self.baseline_losses)
+        standard_deviation = statistics.pstdev(self.baseline_losses)
+        return mean_loss + 3.0 * standard_deviation
+
+    def reset_baseline(self) -> None:
+        """Clear process-local baseline state."""
+        self.baseline_losses.clear()
+
+    def detect(self, payload: MetricVectorPayload) -> AnomalyResponse:
+        vector = payload.to_vector()
+        tensor_in = torch.tensor([vector], dtype=torch.float32)
         with torch.no_grad():
             reconstructed = self.model(tensor_in)
-            loss_per_feature = self.criterion(reconstructed, tensor_in)
-            total_loss = float(torch.mean(loss_per_feature).item())
+            loss_per_feature = self.criterion(tensor_in, reconstructed)[0]
+            losses = [float(loss) for loss in loss_per_feature.tolist()]
 
-        is_anomaly = total_loss > self.threshold
-        return {
-            "is_anomaly": is_anomaly,
-            "reconstruction_loss": round(total_loss, 6),
-            "threshold": self.threshold,
-            "anomaly_score": round(min(total_loss / self.threshold, 1.0) if self.threshold > 0 else 1.0, 4)
-        }
+        named_losses = dict(zip(FEATURE_ORDER, losses, strict=True))
+        overall_loss = sum(losses) / len(losses)
+        threshold = self.calculate_dynamic_threshold()
+        is_anomaly = overall_loss > threshold
+
+        # Add only sub-threshold observations so anomalies do not pollute the baseline.
+        if overall_loss < threshold:
+            self.baseline_losses.append(overall_loss)
+
+        return AnomalyResponse(
+            reconstruction_loss=round(overall_loss, 6),
+            threshold=round(threshold, 6),
+            anomaly_score=round(
+                min(overall_loss / threshold, 1.0) if threshold > 0 else 1.0,
+                4,
+            ),
+            is_anomaly=is_anomaly,
+            root_cause=max(FEATURE_ORDER, key=named_losses.__getitem__),
+            feature_losses=FeatureLosses(**named_losses),
+        )

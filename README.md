@@ -27,4 +27,4 @@ The anomaly detector listens on port `8001`; the payment target listens on port 
 
 ## Development status
 
-This is a recovered prototype baseline, not a production-ready resilience platform. The anomaly model is initialized in code without trained weights, fault injection is application-level simulation, and the React shell is not integrated with the APIs. See the service tests and individual `requirements.txt` files when developing locally.
+This is a recovered prototype baseline, not a production-ready resilience platform. The anomaly autoencoder has no trained weights, so anomaly accuracy has not been established. Its rolling threshold baseline is in-memory process-local state and resets when the service restarts. Fault injection is application-level simulation, and the React shell is not integrated with the APIs. See the service tests and individual `requirements.txt` files when developing locally.
