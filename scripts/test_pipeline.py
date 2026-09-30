@@ -1,108 +1,105 @@
-import time
-import requests
+"""Run normal, degraded, and recovery traffic windows against local ARES services."""
+
+import argparse
+from pathlib import Path
 import sys
+
+import requests
+
+from payment_telemetry import append_observation, collect_observation, new_run_path
 
 PAYMENT_SERVICE_URL = "http://127.0.0.1:8002"
 ANOMALY_SERVICE_URL = "http://127.0.0.1:8001"
 
-def print_header(title: str):
-    print("\n" + "=" * 65)
-    print(f"  {title}")
-    print("=" * 65)
 
-def check_service_health():
-    print_header("1. PRE-CHECK: Verifying Microservice Connectivity")
-    for name, url in [("Payment Target", PAYMENT_SERVICE_URL), ("Anomaly Detector", ANOMALY_SERVICE_URL)]:
+def check_service_health(payment_url: str, anomaly_url: str) -> None:
+    for name, url in (
+        ("Payment Target", payment_url),
+        ("Anomaly Detector", anomaly_url),
+    ):
         try:
-            resp = requests.get(f"{url}/healthz", timeout=3)
-            if resp.status_code == 200:
-                print(f"[OK] {name} is alive on {url}")
-            else:
-                print(f"[FAIL] {name} returned status code {resp.status_code}")
-                sys.exit(1)
-        except Exception:
-            print(f"[ERROR] Could not connect to {name} at {url}. Is Uvicorn running?")
-            sys.exit(1)
+            response = requests.get(f"{url.rstrip('/')}/healthz", timeout=3)
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Could not connect to {name} at {url}: {exc}") from exc
+        print(f"[OK] {name} is available at {url}")
 
-def configure_faults(latency_ms: float, error_rate_pct: float):
-    payload = {"inject_latency_ms": latency_ms, "error_rate_pct": error_rate_pct}
-    resp = requests.post(f"{PAYMENT_SERVICE_URL}/api/v1/faults/configure", json=payload)
-    return resp.json()
 
-def run_traffic_cycle(cycle_name: str, num_requests: int = 20):
-    print(f"\n---> Running Traffic Cycle: {cycle_name} ({num_requests} requests)")
-    latencies = []
-    errors = 0
+def configure_faults(payment_url: str, latency_ms: float, error_rate_pct: float) -> None:
+    response = requests.post(
+        f"{payment_url.rstrip('/')}/api/v1/faults/configure",
+        json={"inject_latency_ms": latency_ms, "error_rate_pct": error_rate_pct},
+        timeout=5,
+    )
+    response.raise_for_status()
 
-    for i in range(num_requests):
-        start_time = time.time()
-        try:
-            resp = requests.post(
-                f"{PAYMENT_SERVICE_URL}/api/v1/pay",
-                json={"account_id": f"acc_{i}", "amount_usd": 49.99},
-                timeout=5
+
+def run_traffic_cycle(
+    name: str,
+    *,
+    payment_url: str,
+    anomaly_url: str,
+    output_path: Path,
+    request_count: int,
+    interval_seconds: float,
+) -> None:
+    observation = collect_observation(
+        payment_service_url=payment_url,
+        anomaly_service_url=anomaly_url,
+        request_count=request_count,
+        request_interval_seconds=interval_seconds,
+    )
+    append_observation(output_path, observation)
+    print(
+        f"{name}: requests={observation.request_count}, "
+        f"errors={observation.error_count}, "
+        f"error_rate={observation.error_rate_pct:.1f}%, "
+        f"avg_latency={observation.avg_latency_ms:.1f} ms"
+    )
+    if observation.detector_evaluated:
+        print(f"  detector: {observation.detector_result}")
+    else:
+        print(f"  detector skipped: {observation.detector_skip_reason}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--payment-url", default=PAYMENT_SERVICE_URL)
+    parser.add_argument("--anomaly-url", default=ANOMALY_SERVICE_URL)
+    parser.add_argument("--requests", type=int, default=20, dest="request_count")
+    parser.add_argument("--interval", type=float, default=0.1, dest="interval_seconds")
+    parser.add_argument("--output", help="Append observations to this JSONL file")
+    args = parser.parse_args()
+
+    output_path = Path(args.output) if args.output else new_run_path()
+    try:
+        check_service_health(args.payment_url, args.anomaly_url)
+    except RuntimeError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+    phases = (
+        ("Normal", 0.0, 0.0),
+        ("Degraded", 500.0, 50.0),
+        ("Recovery", 0.0, 0.0),
+    )
+    try:
+        for name, latency_ms, error_rate_pct in phases:
+            configure_faults(args.payment_url, latency_ms, error_rate_pct)
+            run_traffic_cycle(
+                name,
+                payment_url=args.payment_url,
+                anomaly_url=args.anomaly_url,
+                output_path=output_path,
+                request_count=args.request_count,
+                interval_seconds=args.interval_seconds,
             )
-            elapsed = (time.time() - start_time) * 1000.0
-            latencies.append(elapsed)
+    finally:
+        configure_faults(args.payment_url, 0.0, 0.0)
 
-            if resp.status_code != 200:
-                errors += 1
-        except requests.exceptions.Timeout:
-            latencies.append(5000.0)
-            errors += 1
-        except Exception:
-            errors += 1
+    print(f"Saved three observations to {output_path}")
+    return 0
 
-        time.sleep(0.1)
-
-    avg_latency = sum(latencies) / len(latencies) if latencies else 0.0
-    error_rate = (errors / num_requests) * 100.0
-
-    print(f"     Metrics Collected -> Avg Latency: {avg_latency:.2f} ms | Error Rate: {error_rate:.1f}%")
-
-    # Correct schema fields required by FastAPI Pydantic Model
-    telemetry_payload = {
-        "latency_ms": avg_latency,
-        "error_rate_pct": error_rate,
-        "cpu_usage_pct": 25.0,
-        "packet_loss_pct": 0.0
-    }
-
-    infer_resp = requests.post(f"{ANOMALY_SERVICE_URL}/api/v1/detect", json=telemetry_payload)
-    if infer_resp.status_code != 200:
-        print(f"[FAIL] Anomaly detector returned HTTP {infer_resp.status_code}: {infer_resp.text}")
-        sys.exit(1)
-
-    result = infer_resp.json()
-
-    is_anomalous = result.get("anomaly_detected", result.get("is_anomaly", False))
-    loss = result.get("reconstruction_loss", 0.0)
-
-    print(f"     Anomaly Model Result -> Anomaly Detected: {is_anomalous} | Loss: {loss:.6f}")
-    return is_anomalous
-
-def main():
-    check_service_health()
-
-    print_header("2. PHASE 1: Baseline Nominal Operations")
-    configure_faults(latency_ms=0.0, error_rate_pct=0.0)
-    nominal_anomaly = run_traffic_cycle("Baseline Normal Traffic")
-    assert not nominal_anomaly, "[FAIL] Anomaly detected during baseline traffic!"
-    print("[PASS] System baseline behavior confirmed healthy.")
-
-    print_header("3. PHASE 2: Chaos Injection (500ms Latency + 50% Error Rate)")
-    configure_faults(latency_ms=500.0, error_rate_pct=50.0)
-    chaos_anomaly = run_traffic_cycle("Degraded Traffic under Fault Injection")
-    assert chaos_anomaly, "[FAIL] Anomaly engine failed to trigger on degraded traffic!"
-    print("[PASS] Closed-loop anomaly detection successfully triggered by PyTorch Autoencoder!")
-
-    print_header("4. PHASE 3: Recovery & Clearing Faults")
-    configure_faults(latency_ms=0.0, error_rate_pct=0.0)
-    recovery_anomaly = run_traffic_cycle("Post-Recovery Traffic")
-    assert not recovery_anomaly, "[FAIL] Anomaly detected after fault cleanup!"
-    print("[PASS] System successfully returned to normal state.")
-
-    print_header("SUCCESS: Closed-Loop Integration Test Complete!")
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

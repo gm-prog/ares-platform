@@ -28,3 +28,11 @@ The anomaly detector listens on port `8001`; the payment target listens on port 
 ## Development status
 
 This is a recovered prototype baseline, not a production-ready resilience platform. The anomaly autoencoder has no trained weights, so anomaly accuracy has not been established. Its rolling threshold baseline is in-memory process-local state and resets when the service restarts. Fault injection is application-level simulation, and the React shell is not integrated with the APIs. See the service tests and individual `requirements.txt` files when developing locally.
+
+## Payment telemetry collection and replay
+
+The local collector sends real requests to the payment service and writes one JSONL observation per traffic window under `data/telemetry/`. Run `python scripts/collect_telemetry.py` for one window, or `python scripts/test_pipeline.py` for the normal, degraded, and recovery experiment. Both services should be running locally; the scripts accept `--payment-url`, `--anomaly-url`, request-count, interval, and output options.
+
+Replay an existing dataset with `python scripts/replay_telemetry.py data/telemetry/<run>.jsonl`. Add `--evaluate` to submit recorded observations with complete, valid four-metric inputs to the current anomaly endpoint. Replay reads recorded metric values without changing them. Malformed rows are reported and skipped.
+
+Request counts, HTTP/transport errors, request latency, window duration, and the current configured fault values come from the payment API interaction. `cpu_usage_pct` is a system-wide **collector host CPU** sample from optional `psutil`, never payment-service CPU; it is null if that measurement is unavailable. `packet_loss_pct` is currently null because the payment API provides no trustworthy packet-loss measurement. The collector skips anomaly inference when required metrics are null or invalid and records the reason. Configured fault values are kept separately from measured results and detector output. These JSONL files are local experiment records, not production-grade telemetry, and `data/telemetry/` is ignored by Git.

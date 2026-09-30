@@ -30,6 +30,9 @@ ares-dashboard/coverage/
 /anomalies_report.csv
 /anomalies_summary.csv
 
+# Runtime telemetry datasets (JSONL)
+/data/telemetry/
+
 # Logs and operating system files
 *.log
 .DS_Store
