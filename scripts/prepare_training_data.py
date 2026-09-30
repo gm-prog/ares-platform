@@ -23,6 +23,7 @@ from scripts.payment_telemetry import (  # noqa: E402
     load_observations_detailed,
 )
 from services.anomaly_service.schemas import FEATURE_ORDER  # noqa: E402
+from services.anomaly_service.normalization import DetectorNormalization  # noqa: E402
 
 DEFAULT_OUTPUT = PROJECT_ROOT / "data" / "telemetry" / "training" / "normal-candidate.jsonl"
 
@@ -61,6 +62,7 @@ class Preparation:
     duplicate_timestamps: list[tuple[str, ...]]
     duplicate_observations: list[tuple[str, ...]]
     feature_stats: dict[str, dict[str, int | float | None]]
+    normalization: DetectorNormalization | None
     readiness_reasons: list[str]
 
     @property
@@ -191,10 +193,14 @@ def prepare(inputs: list[str | Path]) -> Preparation:
     if duplicate_observations:
         readiness_reasons.append("normal candidate contains exact duplicate observations")
     if len(normal_rows) < 2:
-        readiness_reasons.append("at least two valid normal rows are needed to calculate sample spread")
-    for feature, summary in feature_stats.items():
-        if summary["unique_values"] < 2:
-            readiness_reasons.append(f"{feature} has no observed normal variation")
+        readiness_reasons.append("at least two valid normal rows are needed to fit latency spread")
+    normalization = None
+    try:
+        normalization = DetectorNormalization.fit_normal_vectors(
+            [row.features for row in normal_rows]
+        )
+    except ValueError as exc:
+        readiness_reasons.append(f"normalization parameters cannot be fit: {exc}")
 
     return Preparation(
         source_rows=source_rows,
@@ -206,6 +212,7 @@ def prepare(inputs: list[str | Path]) -> Preparation:
         duplicate_timestamps=duplicate_timestamps,
         duplicate_observations=duplicate_observations,
         feature_stats=feature_stats,
+        normalization=normalization,
         readiness_reasons=readiness_reasons,
     )
 
@@ -251,6 +258,14 @@ def render_report(result: Preparation, output: str | Path) -> str:
             f"{stats['median']} | {stats['sample_sd']} | {stats['unique_values']}"
         )
     lines.extend(["", f"Candidate JSONL: {output}"])
+    lines.extend(
+        [
+            "",
+            "Normalization policy: latency z-score using population SD fitted on explicit normal rows; error rate divided by 100; no clipping.",
+        ]
+    )
+    if result.normalization is not None:
+        lines.append(f"Candidate-fit parameters (not persisted): {result.normalization.to_dict()}")
 
     if result.load_issues or result.invalid_rows:
         lines.extend(["", "Invalid rows:"])
@@ -273,14 +288,14 @@ def render_report(result: Preparation, output: str | Path) -> str:
     lines.extend(
         [
             "",
-            f"TRAINING READY: {'TRUE' if result.training_ready else 'FALSE'}",
-            "Normalization: DEFERRED",
+            f"TRAINING READY FOR FIRST PROTOTYPE: {'TRUE' if result.training_ready else 'FALSE'}",
+            f"Normalization: {'DEFINED; fit parameters available' if result.normalization else 'DEFERRED'}",
         ]
     )
     if result.readiness_reasons:
         lines.extend(f"- {reason}" for reason in result.readiness_reasons)
     lines.append(
-        "This gate does not establish adequate training quantity, representativeness, or model readiness."
+        "This readiness permits only an initial prototype fit; it does not establish generalization, accuracy, or production readiness."
     )
     return "\n".join(lines)
 

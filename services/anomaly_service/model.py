@@ -10,6 +10,7 @@ from services.anomaly_service.schemas import (
     FeatureLosses,
     MetricVectorPayload,
 )
+from services.anomaly_service.normalization import DetectorNormalization
 
 class DetectorNotReadyError(RuntimeError):
     """Raised when inference is requested before trained weights are available."""
@@ -43,6 +44,7 @@ class AnomalyDetector:
         self.model.eval()
         # No trained weights are available in this prototype baseline.
         self.is_ready = False
+        self.normalization: DetectorNormalization | None = None
         self.criterion = nn.MSELoss(reduction='none')
         # Prototype state is process-local and resets when this process restarts.
         self.baseline_losses: Deque[float] = deque(maxlen=1000)
@@ -61,10 +63,10 @@ class AnomalyDetector:
         self.baseline_losses.clear()
 
     def detect(self, payload: MetricVectorPayload) -> AnomalyResponse:
-        if not self.is_ready:
-            raise DetectorNotReadyError("detector has no trained weights")
+        if not self.is_ready or self.normalization is None:
+            raise DetectorNotReadyError("detector weights or normalization parameters are unavailable")
 
-        vector = payload.to_vector()
+        vector = self.normalization.transform_vector(payload.to_vector())
         tensor_in = torch.tensor([vector], dtype=torch.float32)
         with torch.no_grad():
             reconstructed = self.model(tensor_in)

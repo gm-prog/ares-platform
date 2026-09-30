@@ -61,6 +61,9 @@ def test_only_explicit_normal_rows_are_selected_and_features_follow_contract(tmp
     assert result.excluded["recovery"] == 1
     assert result.excluded["unlabelled"] == 1
     assert result.training_ready
+    assert result.normalization is not None
+    assert result.normalization.latency_mean_ms == 11.0
+    assert result.normalization.latency_population_sd_ms == 1.0
 
 
 def test_tied_timestamps_use_source_as_deterministic_secondary_key(tmp_path):

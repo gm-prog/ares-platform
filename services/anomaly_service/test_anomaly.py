@@ -7,6 +7,7 @@ from services.anomaly_service.model import (
     AnomalyDetector,
     DetectorNotReadyError,
 )
+from services.anomaly_service.normalization import DetectorNormalization
 from services.anomaly_service.schemas import FEATURE_ORDER, MetricVectorPayload
 
 
@@ -16,6 +17,7 @@ def detector():
     # state; the service singleton remains unready without trained weights.
     instance = AnomalyDetector()
     instance.is_ready = True
+    instance.normalization = DetectorNormalization(0.0, 1.0)
     return instance
 
 
