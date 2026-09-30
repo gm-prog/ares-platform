@@ -134,6 +134,31 @@ def test_fault_metadata_classifies_normal_degraded_and_recovery():
     assert state is True
 
 
+def test_explicit_phase_precedes_legacy_fault_inference_and_request_rate_is_derived(tmp_path):
+    explicitly_normal = observation(
+        fault_latency_ms=500.0,
+        fault_error_rate_pct=50.0,
+        experiment_phase="normal",
+        request_count=8,
+        window_seconds=2.0,
+    )
+    assert classify_phase(explicitly_normal, False) == ("normal", False)
+    path = write_dataset(tmp_path / "rate.jsonl", [explicitly_normal])
+
+    report = render_report(analyze_paths([path]))
+
+    assert "Mean / SD request rate rps" in report
+    assert "4.000 / n/a" in report
+
+
+def test_explicit_normal_degraded_recovery_labels_are_used():
+    phases = [
+        classify_phase(observation(experiment_phase=phase), False)[0]
+        for phase in ("normal", "degraded", "recovery")
+    ]
+    assert phases == ["normal", "degraded", "recovery"]
+
+
 def test_iqr_flags_extreme_value_without_removing_it(tmp_path):
     path = write_dataset(
         tmp_path / "outliers.jsonl",

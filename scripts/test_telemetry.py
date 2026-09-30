@@ -72,6 +72,24 @@ def test_observation_serialization_is_json_serializable():
     assert json.loads(observation.model_dump_json())["packet_loss_pct"] is None
 
 
+def test_experiment_phase_validation_and_legacy_jsonl_compatibility(tmp_path):
+    with pytest.raises(ValueError):
+        make_observation(experiment_phase="baseline")
+
+    legacy = make_observation().model_dump(mode="json")
+    legacy.pop("experiment_phase")
+    legacy.pop("avg_success_latency_ms")
+    legacy.pop("avg_error_latency_ms")
+    path = tmp_path / "legacy.jsonl"
+    path.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+
+    loaded, errors = load_observations(path)
+
+    assert not errors
+    assert loaded[0].experiment_phase is None
+    assert loaded[0].avg_success_latency_ms is None
+
+
 def test_jsonl_has_one_observation_per_line(tmp_path):
     path = tmp_path / "run.jsonl"
     append_observation(path, make_observation())
@@ -90,6 +108,7 @@ def test_collection_aggregates_real_request_results(monkeypatch):
     cpu_samples = iter([0.0, 12.5])
 
     observation = collect_observation(
+        experiment_phase="normal",
         request_count=2,
         request_interval_seconds=0.1,
         requester=requester,
@@ -104,12 +123,15 @@ def test_collection_aggregates_real_request_results(monkeypatch):
     assert observation.fault_latency_ms == 125.0
     assert observation.fault_error_rate_pct == 25.0
     assert observation.cpu_usage_pct == 12.5
+    assert observation.avg_success_latency_ms == pytest.approx(10.0)
+    assert observation.avg_error_latency_ms == pytest.approx(20.0)
 
 
 def test_unavailable_packet_loss_is_null_and_skips_detector():
     requester = FakeRequester(payment_statuses=(200,))
 
     observation = collect_observation(
+        experiment_phase="normal",
         request_count=1,
         request_interval_seconds=0,
         requester=requester,
@@ -127,6 +149,7 @@ def test_payment_http_failure_is_not_reported_as_packet_loss():
     requester = FakeRequester(payment_statuses=(500,))
 
     observation = collect_observation(
+        experiment_phase="degraded",
         request_count=1,
         request_interval_seconds=0,
         requester=requester,

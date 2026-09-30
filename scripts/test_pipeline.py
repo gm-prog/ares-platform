@@ -36,6 +36,7 @@ def configure_faults(payment_url: str, latency_ms: float, error_rate_pct: float)
 
 def run_traffic_cycle(
     name: str,
+    phase: str,
     *,
     payment_url: str,
     anomaly_url: str,
@@ -48,6 +49,7 @@ def run_traffic_cycle(
         anomaly_service_url=anomaly_url,
         request_count=request_count,
         request_interval_seconds=interval_seconds,
+        experiment_phase=phase,
     )
     append_observation(output_path, observation)
     print(
@@ -79,15 +81,16 @@ def main() -> int:
         return 1
 
     phases = (
-        ("Normal", 0.0, 0.0),
-        ("Degraded", 500.0, 50.0),
-        ("Recovery", 0.0, 0.0),
+        ("Normal", "normal", 0.0, 0.0),
+        ("Degraded", "degraded", 500.0, 50.0),
+        ("Recovery", "recovery", 0.0, 0.0),
     )
     try:
-        for name, latency_ms, error_rate_pct in phases:
+        for name, phase, latency_ms, error_rate_pct in phases:
             configure_faults(args.payment_url, latency_ms, error_rate_pct)
             run_traffic_cycle(
                 name,
+                phase,
                 payment_url=args.payment_url,
                 anomaly_url=args.anomaly_url,
                 output_path=output_path,

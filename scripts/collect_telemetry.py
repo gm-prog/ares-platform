@@ -11,6 +11,7 @@ def main() -> None:
     parser.add_argument("--anomaly-url", default="http://127.0.0.1:8001")
     parser.add_argument("--requests", type=int, default=20, dest="request_count")
     parser.add_argument("--interval", type=float, default=0.1, dest="interval_seconds")
+    parser.add_argument("--phase", required=True, choices=("normal", "degraded", "recovery"))
     parser.add_argument("--output", help="Append to this JSONL path")
     args = parser.parse_args()
 
@@ -20,6 +21,7 @@ def main() -> None:
         anomaly_service_url=args.anomaly_url,
         request_count=args.request_count,
         request_interval_seconds=args.interval_seconds,
+        experiment_phase=args.phase,
     )
     append_observation(output, observation)
     print(f"Saved one observation to {output}")

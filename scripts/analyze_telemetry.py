@@ -24,12 +24,15 @@ NUMERIC_FIELDS = (
     "error_count",
     "error_rate_pct",
     "avg_latency_ms",
+    "avg_success_latency_ms",
+    "avg_error_latency_ms",
+    "request_rate_rps",
     "cpu_usage_pct",
     "packet_loss_pct",
     "fault_latency_ms",
     "fault_error_rate_pct",
 )
-MISSINGNESS_FIELDS = tuple(TelemetryObservation.model_fields)
+MISSINGNESS_FIELDS = (*TelemetryObservation.model_fields, "request_rate_rps")
 RELATIONSHIPS = (
     ("avg_latency_ms", "error_rate_pct"),
     ("avg_latency_ms", "cpu_usage_pct"),
@@ -92,6 +95,8 @@ def expand_inputs(inputs: list[str | Path]) -> list[Path]:
 def classify_phase(
     observation: TelemetryObservation, degraded_seen: bool
 ) -> tuple[str, bool]:
+    if observation.experiment_phase is not None:
+        return observation.experiment_phase, degraded_seen or observation.experiment_phase == "degraded"
     latency_fault = observation.fault_latency_ms
     error_fault = observation.fault_error_rate_pct
     if (latency_fault is not None and math.isfinite(latency_fault) and latency_fault > 0) or (
@@ -150,7 +155,7 @@ def analyze_paths(paths: list[str | Path]) -> Analysis:
             )
             records.append(record)
             for field in MISSINGNESS_FIELDS:
-                value = getattr(record.observation, field)
+                value = metric_value(record.observation, field)
                 if value is None:
                     missing_fields[field] += 1
                 if (
@@ -196,10 +201,16 @@ def percentile(values: list[float], percent: float) -> float | None:
 def values_for(records: list[ObservationRecord], field: str) -> list[float]:
     values = []
     for record in records:
-        value = getattr(record.observation, field)
+        value = metric_value(record.observation, field)
         if value is not None and math.isfinite(float(value)):
             values.append(float(value))
     return values
+
+
+def metric_value(observation: TelemetryObservation, field: str) -> float | None:
+    if field == "request_rate_rps":
+        return observation.request_count / observation.window_seconds if observation.window_seconds > 0 else None
+    return getattr(observation, field)
 
 
 def numeric_summary(records: list[ObservationRecord], field: str) -> dict[str, Any]:
@@ -228,7 +239,7 @@ def iqr_outliers(
     upper = q3 + 1.5 * spread
     outliers = []
     for record in records:
-        value = getattr(record.observation, field)
+        value = metric_value(record.observation, field)
         if value is not None and math.isfinite(float(value)) and (value < lower or value > upper):
             outliers.append(record)
     return outliers, (lower, upper)
@@ -260,13 +271,13 @@ def missingness(analysis: Analysis, field: str) -> dict[str, int | float]:
     total = analysis.total_rows
     if field in NUMERIC_FIELDS:
         available = sum(
-            getattr(record.observation, field) is not None
-            and math.isfinite(float(getattr(record.observation, field)))
+            metric_value(record.observation, field) is not None
+            and math.isfinite(float(metric_value(record.observation, field)))
             for record in analysis.records
         )
     else:
         available = sum(
-            getattr(record.observation, field) is not None for record in analysis.records
+            metric_value(record.observation, field) is not None for record in analysis.records
         )
     percentage = (100.0 * missing / total) if total else 0.0
     return {"missing": missing, "percentage": percentage, "available": available}
@@ -426,8 +437,17 @@ def render_report(analysis: Analysis) -> str:
             continue
         latency_stats = phase_metric_summary(records, phase, "avg_latency_ms")
         error_stats = phase_metric_summary(records, phase, "error_rate_pct")
+        request_rate_stats = phase_metric_summary(records, phase, "request_rate_rps")
+        cpu_stats = phase_metric_summary(records, phase, "cpu_usage_pct")
         phase_rows.append(
-            [phase, str(phase_counts[phase]), fmt(latency_stats["mean"]), fmt(latency_stats["median"]), fmt(error_stats["mean"]), fmt(error_stats["median"])]
+            [
+                phase,
+                str(phase_counts[phase]),
+                f"{fmt(request_rate_stats['mean'])} / {fmt(request_rate_stats['stdev'])}",
+                f"{fmt(latency_stats['mean'])} / {fmt(latency_stats['stdev'])}",
+                f"{fmt(error_stats['mean'])} / {fmt(error_stats['stdev'])}",
+                f"{fmt(cpu_stats['mean'])} / {fmt(cpu_stats['stdev'])}",
+            ]
         )
     sections.extend(
         [
@@ -435,9 +455,9 @@ def render_report(analysis: Analysis) -> str:
             "",
             f"Observed error count: zero in {sum(record.observation.error_count == 0 for record in records)}/{valid} observations; nonzero in {sum(record.observation.error_count > 0 for record in records)}/{valid}. Observed error rate: zero in {sum(record.observation.error_rate_pct == 0 for record in records)}/{valid}; nonzero in {sum(record.observation.error_rate_pct > 0 for record in records)}/{valid}.",
             "",
-            "Classification rule: degraded when either configured fault value is greater than zero; otherwise the first clear-fault row in each file is normal and later clear-fault rows after a degraded row are recovery. Missing fault configuration is unknown. Recovery is inferred from row order, not explicitly recorded.",
+            "Phase classification uses explicit experiment_phase when present. Legacy rows fall back to fault configuration and row order: degraded when either configured fault is positive; otherwise the first clear-fault row is normal and later clear-fault rows after degradation are recovery. Missing fault configuration is unknown.",
             "",
-            _table(["Phase", "n", "Mean latency ms", "Median latency ms", "Mean observed error %", "Median observed error %"], phase_rows),
+            _table(["Phase", "n", "Mean / SD request rate rps", "Mean / SD latency ms", "Mean / SD observed error %", "Mean / SD host CPU %"], phase_rows),
             "",
             "Configured injection and measured response are separate:",
             "",
@@ -472,7 +492,7 @@ def render_report(analysis: Analysis) -> str:
         ]
     )
     separation_rows = []
-    for field in ("avg_latency_ms", "error_rate_pct", "cpu_usage_pct", "packet_loss_pct"):
+    for field in ("request_rate_rps", "avg_latency_ms", "error_rate_pct", "cpu_usage_pct", "packet_loss_pct"):
         normal = phase_metric_summary(records, "normal", field)
         degraded = phase_metric_summary(records, "degraded", field)
         separation_rows.append(
@@ -488,11 +508,44 @@ def render_report(analysis: Analysis) -> str:
             "",
         ]
     )
+
+    recovery_mean = phase_metric_summary(records, "recovery", "avg_latency_ms")["mean"]
+    recovery_error_mean = phase_metric_summary(records, "recovery", "error_rate_pct")["mean"]
+    recovery_note = (
+        f"Recovery mean latency {fmt(recovery_mean)} ms and error rate {fmt(recovery_error_mean)}% "
+        f"compared with normal {fmt(normal_mean)} ms and {fmt(phase_metric_summary(records, 'normal', 'error_rate_pct')['mean'])}%."
+        if recovery_mean is not None
+        else "Recovery comparison unavailable because no recovery observations were classifiable."
+    )
+    sections.extend(
+        [
+            "",
+            "## Feature evidence",
+            "",
+            "Request rate is derived as request_count / window_seconds when the measured window is positive. CPU is collector-host CPU. Packet loss remains unavailable when null; no proxy is used.",
+            "",
+            _table(
+                ["Candidate feature", "Available observations", "Evidence"],
+                [
+                    ["Latency", str(numeric_summary(records, "avg_latency_ms")["n"]), "Measured request elapsed time"],
+                    ["Error rate", str(numeric_summary(records, "error_rate_pct")["n"]), "Observed failed-request count / request count"],
+                    ["Request rate", str(numeric_summary(records, "request_rate_rps")["n"]), "Derived from request count and window duration"],
+                    ["Host CPU", str(numeric_summary(records, "cpu_usage_pct")["n"]), "System-wide collector CPU; not payment-service CPU"],
+                    ["Packet loss", str(numeric_summary(records, "packet_loss_pct")["n"]), "Unavailable in the current local measurement path"],
+                ],
+            ),
+            "",
+            f"Normal stability: {phase_counts['normal']} normal windows; phase-level means and sample standard deviations appear above (SD is n/a for fewer than two values). The sample represents one controlled campaign, not routine operating variability.",
+            f"Recovery comparison: {recovery_note} These descriptive values do not establish repeatability across runs.",
+            f"Data quality: {analysis.malformed_rows} malformed rows, {analysis.duplicate_timestamps} additional duplicate timestamps, and {analysis.duplicate_observations} additional exact duplicate observations. IQR flags are shown in the following section and are retained.",
+            "",
+        ]
+    )
     outlier_rows = []
     for field in NUMERIC_FIELDS:
         flagged, bounds = iqr_outliers(records, field)
         outlier_rows.append(
-            [field, str(numeric_summary(records, field)["n"]), "insufficient n (<4)" if bounds is None else str(len(flagged)), "; ".join(fmt(getattr(record.observation, field)) for record in flagged) if flagged else "-"]
+            [field, str(numeric_summary(records, field)["n"]), "insufficient n (<4)" if bounds is None else str(len(flagged)), "; ".join(fmt(metric_value(record.observation, field)) for record in flagged) if flagged else "-"]
         )
     sections.extend(
         [
@@ -526,11 +579,11 @@ def render_report(analysis: Analysis) -> str:
     )
     readiness = [
         ["Quantity", f"{valid} valid observations from {len(analysis.sources)} file(s).", "Insufficient for representative analysis.", "Collect repeated windows across runs and ordinary operating variation."],
-        ["Coverage", "; ".join(f"{phase}: {phase_counts[phase]}" for phase in PHASES) or "No classifiable rows.", "One observed row per phase in this run; weak coverage.", "Repeat normal, degraded, and recovery windows under varied traffic."],
-        ["Signal", f"Normal/degraded mean latency difference: {fmt(absolute_difference)} ms; observed error-rate means are reported separately from configured injection.", "Visible in this experiment, but only one row per phase.", "Confirm across repeated runs before treating it as a stable signal."],
+        ["Coverage", "; ".join(f"{phase}: {phase_counts[phase]}" for phase in PHASES) or "No classifiable rows.", "Campaign phase counts are explicit; representativeness still depends on repeated runs.", "Repeat across runs and ordinary operating conditions."],
+        ["Signal", f"Normal/degraded mean latency difference: {fmt(absolute_difference)} ms; observed error-rate means are reported separately from configured injection.", "Latency, errors, and request rate separate in this controlled run; not validated across campaigns.", "Repeat under varied realistic traffic and across separate runs."],
         ["Missingness", f"packet_loss_pct missing {missingness(analysis, 'packet_loss_pct')['missing']}/{total}; CPU is collector-host CPU, not payment-service CPU.", "No complete four-feature detector inputs.", "Obtain trustworthy packet-loss telemetry and service-specific CPU if those are required features."],
-        ["Variability", f"Normal observations: {phase_counts['normal']}; within-normal sample SD cannot be estimated with fewer than two rows.", "Normal baseline variation is unknown.", "Collect more normal windows across routine operating conditions."],
-        ["Labels / ground truth", "Fault configuration separates degraded from clear-fault rows; recovery is inferred from order, not recorded as an explicit label.", "Partial labels from injected faults; no independent anomaly ground truth.", "Record experiment phase explicitly and define verified event labels before supervised evaluation."],
+        ["Variability", f"Normal observations: {phase_counts['normal']}; phase-level sample SDs are shown above.", "Within-campaign variation is measurable, but routine normal behavior is not represented broadly.", "Collect normal windows across routine operating conditions and separate runs."],
+        ["Labels / ground truth", "Explicit phase labels are used when present; legacy data falls back to fault metadata and row order.", "Controlled experiment labels, without independent anomaly ground truth.", "Retain controlled labels and add independently verified events before supervised evaluation."],
         ["Replayability", f"{valid} schema-valid rows load from JSONL; {analysis.malformed_rows} malformed rows.", "Recorded metrics are replayable; detector output reproducibility depends on model and baseline state.", "Keep source observations immutable and capture model/state versions if output-level replay is needed."],
     ]
     sections.append(
@@ -541,7 +594,7 @@ def render_report(analysis: Analysis) -> str:
             "",
             "### Most important next data requirement",
             "",
-            "Obtain a trustworthy packet-loss measurement or explicitly revisit the detector's required feature contract in a later phase. Packet loss is missing from every recorded row, so the current real collection path cannot send any observation to the four-feature detector. In parallel, gather repeated normal/degraded/recovery windows; this three-row run is not training evidence.",
+            "Make an explicit later-phase decision about whether packet loss remains a required detector feature or whether the detector contract should change; it is missing from all 30 real rows, so none can be evaluated. This campaign establishes clear latency/error/request-rate separation under the configured faults, but one run is not training evidence; collect more campaigns with broader routine traffic before training.",
             "",
             "The autoencoder remains untrained. No model training or accuracy claim is made.",
             "",

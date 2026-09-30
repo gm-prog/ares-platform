@@ -37,6 +37,8 @@ class TelemetryObservation(BaseModel):
     error_count: int = Field(ge=0)
     error_rate_pct: float = Field(ge=0, le=100)
     avg_latency_ms: float = Field(ge=0)
+    avg_success_latency_ms: float | None = Field(default=None, ge=0)
+    avg_error_latency_ms: float | None = Field(default=None, ge=0)
     cpu_usage_pct: float | None = Field(ge=0, le=100)
     packet_loss_pct: float | None = Field(ge=0, le=100)
     fault_latency_ms: float | None = Field(ge=0)
@@ -44,6 +46,7 @@ class TelemetryObservation(BaseModel):
     detector_evaluated: bool
     detector_result: dict[str, Any] | None
     detector_skip_reason: str | None
+    experiment_phase: Literal["normal", "degraded", "recovery"] | None = None
 
     @model_validator(mode="after")
     def validate_counts_and_detector_result(self) -> TelemetryObservation:
@@ -75,7 +78,7 @@ class LoadedTelemetryRow:
 
 
 def new_run_path(directory: str | Path = "data/telemetry") -> Path:
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S-%f")
     return Path(directory) / f"run-{stamp}.jsonl"
 
 
@@ -143,6 +146,7 @@ def evaluate_detector(
 
 def collect_observation(
     *,
+    experiment_phase: Literal["normal", "degraded", "recovery"],
     payment_service_url: str = "http://127.0.0.1:8002",
     anomaly_service_url: str = "http://127.0.0.1:8001",
     request_count: int = 20,
@@ -177,22 +181,28 @@ def collect_observation(
     cpu_reader()
     window_started = time.perf_counter()
     request_latencies_ms: list[float] = []
+    success_latencies_ms: list[float] = []
+    error_latencies_ms: list[float] = []
     errors = 0
 
     for index in range(request_count):
         started = time.perf_counter()
+        succeeded = False
         try:
             response = requester.post(
                 f"{payment_url}/api/v1/pay",
                 json={"account_id": f"ares-observation-{index}", "amount_usd": 49.99},
                 timeout=timeout_seconds,
             )
-            if not 200 <= response.status_code < 300:
+            succeeded = 200 <= response.status_code < 300
+            if not succeeded:
                 errors += 1
         except requests.RequestException:
             errors += 1
         finally:
-            request_latencies_ms.append((time.perf_counter() - started) * 1000.0)
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            request_latencies_ms.append(elapsed_ms)
+            (success_latencies_ms if succeeded else error_latencies_ms).append(elapsed_ms)
 
         if index + 1 < request_count and request_interval_seconds:
             time.sleep(request_interval_seconds)
@@ -210,6 +220,16 @@ def collect_observation(
         error_count=errors,
         error_rate_pct=(errors / request_count) * 100.0,
         avg_latency_ms=sum(request_latencies_ms) / request_count,
+        avg_success_latency_ms=(
+            sum(success_latencies_ms) / len(success_latencies_ms)
+            if success_latencies_ms
+            else None
+        ),
+        avg_error_latency_ms=(
+            sum(error_latencies_ms) / len(error_latencies_ms)
+            if error_latencies_ms
+            else None
+        ),
         cpu_usage_pct=cpu_usage_pct,
         packet_loss_pct=None,
         fault_latency_ms=fault_latency_ms,
@@ -217,6 +237,7 @@ def collect_observation(
         detector_evaluated=False,
         detector_result=None,
         detector_skip_reason="Detector evaluation pending",
+        experiment_phase=experiment_phase,
     )
 
     return evaluate_detector(
@@ -248,6 +269,8 @@ def load_observations_detailed(
         "error_count",
         "error_rate_pct",
         "avg_latency_ms",
+        "avg_success_latency_ms",
+        "avg_error_latency_ms",
         "cpu_usage_pct",
         "packet_loss_pct",
         "fault_latency_ms",
