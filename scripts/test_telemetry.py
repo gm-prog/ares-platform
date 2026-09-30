@@ -123,7 +123,23 @@ def test_unavailable_packet_loss_is_null_and_skips_detector():
     assert not any(url.endswith("/api/v1/detect") for _, url, _ in requester.calls)
 
 
-def test_complete_observation_is_sent_to_existing_detector():
+def test_payment_http_failure_is_not_reported_as_packet_loss():
+    requester = FakeRequester(payment_statuses=(500,))
+
+    observation = collect_observation(
+        request_count=1,
+        request_interval_seconds=0,
+        requester=requester,
+        cpu_reader=lambda: 10.0,
+    )
+
+    assert observation.error_count == 1
+    assert observation.error_rate_pct == 100.0
+    assert observation.packet_loss_pct is None
+    assert observation.detector_evaluated is False
+
+
+def test_valid_packet_loss_is_preserved_and_complete_observation_is_sent():
     requester = FakeRequester(detector_body={"is_anomaly": True, "root_cause": "latency_ms"})
     observation = make_observation(packet_loss_pct=0.25)
 
@@ -139,6 +155,7 @@ def test_complete_observation_is_sent_to_existing_detector():
     }
     assert result.detector_evaluated is True
     assert result.detector_result["is_anomaly"] is True
+    assert result.packet_loss_pct == 0.25
 
 
 def test_recorded_observation_can_be_replayed(tmp_path):

@@ -200,7 +200,8 @@ def collect_observation(
     window_seconds = time.perf_counter() - window_started
     cpu_usage_pct = cpu_reader()
 
-    # The payment API exposes no trustworthy packet-loss measurement.
+    # packet_loss_pct means network-layer packet loss on this collector-to-payment
+    # path. HTTP status and request failures cannot measure that, so keep it null.
     observation = TelemetryObservation(
         timestamp=datetime.now(timezone.utc),
         service="payment_service",
