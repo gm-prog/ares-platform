@@ -1,0 +1,5 @@
+﻿fastapi>=0.110.0
+uvicorn>=0.28.0
+pydantic>=2.6.0
+torch --index-url https://download.pytorch.org/whl/cpu
+numpy>=1.26.0

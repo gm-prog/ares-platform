@@ -1,0 +1,47 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://ares-platform.local/schemas/chaos_scenario_schema.json",
+  "title": "ARES Chaos Scenario",
+  "type": "object",
+  "required": ["time", "targetService", "scenario"],
+  "additionalProperties": false,
+  "properties": {
+    "time": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 timestamp for the failure injection."
+    },
+    "targetService": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Logical service targeted by the scenario."
+    },
+    "scenario": {
+      "type": "string",
+      "enum": [
+        "pod_failure",
+        "network_delay",
+        "cpu_spike",
+        "database_outage",
+        "combined_chaos"
+      ],
+      "description": "Failure injection scenario type."
+    },
+    "durationSec": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Optional scenario duration in seconds."
+    },
+    "packetLoss": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Optional packet loss percentage."
+    },
+    "latencyMs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional injected network latency in milliseconds."
+    }
+  }
+}

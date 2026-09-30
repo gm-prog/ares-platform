@@ -1,0 +1,37 @@
+# Python environments and caches
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local environment files and secrets
+.env
+.env.*
+!.env.example
+
+# React dependencies and build output
+ares-dashboard/node_modules/
+ares-dashboard/build/
+ares-dashboard/coverage/
+
+# Local generated anomaly reports
+/anomalies_audit.json
+/anomalies_report.csv
+/anomalies_summary.csv
+
+# Logs and operating system files
+*.log
+.DS_Store
+Thumbs.db
+Desktop.ini

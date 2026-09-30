@@ -1,0 +1,40 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://ares-platform.local/schemas/log_schema.json",
+  "title": "ARES Log Event",
+  "type": "object",
+  "required": ["timestamp", "service", "level", "msg"],
+  "additionalProperties": false,
+  "properties": {
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 timestamp for the log event."
+    },
+    "service": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Logical service name emitting the event."
+    },
+    "level": {
+      "type": "string",
+      "enum": ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+      "description": "Normalized log severity."
+    },
+    "msg": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable log message."
+    },
+    "trace_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional distributed trace identifier."
+    },
+    "span_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional distributed span identifier."
+    }
+  }
+}
