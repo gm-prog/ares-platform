@@ -28,6 +28,7 @@ from scripts.run_rate_preserved_fault_campaign import (
     source_run_path,
     validate_parameters,
     wait_until_deadline,
+    quiesced_gc,
 )
 
 
@@ -87,6 +88,116 @@ class FakeClient:
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+def test_loop_lag_diagnostic_is_disabled_by_default():
+    client = FakeClient()
+    payment = PaymentClient(client, "http://payment")
+    window = asyncio.run(
+        run_open_loop_window(
+            send_request=payment.pay,
+            target_rate_rps=10.0,
+            window_duration_seconds=0.3,
+            concurrency=8,
+        )
+    )
+    assert window.event_loop_lag_mean_ms is None
+    assert window.event_loop_lag_max_ms is None
+
+
+def test_loop_lag_diagnostic_records_lag_and_cleans_up_when_enabled():
+    client = FakeClient(latency_s=0.01)
+    payment = PaymentClient(client, "http://payment")
+    window = asyncio.run(
+        run_open_loop_window(
+            send_request=payment.pay,
+            target_rate_rps=20.0,
+            window_duration_seconds=0.4,
+            concurrency=16,
+            diagnose_loop_lag=True,
+        )
+    )
+    assert window.event_loop_lag_mean_ms is not None
+    assert window.event_loop_lag_max_ms is not None
+    assert window.event_loop_lag_max_ms >= window.event_loop_lag_mean_ms >= 0.0
+    # The probe must not disturb the experiment itself.
+    assert window.request_count == 8
+    assert window.concurrency_saturation_events == 0
+
+
+def test_loop_lag_diagnostic_does_not_prevent_window_completion():
+    """A window with diagnostics still finishes and awaits every request."""
+    client = FakeClient(latency_s=0.05, fail_every=2)
+    payment = PaymentClient(client, "http://payment")
+    window = asyncio.run(
+        run_open_loop_window(
+            send_request=payment.pay,
+            target_rate_rps=10.0,
+            window_duration_seconds=0.5,
+            concurrency=8,
+            diagnose_loop_lag=True,
+        )
+    )
+    assert window.request_count == 5
+    assert window.error_count == 2
+    assert window.window_seconds > 0
+
+
+def test_quiesced_gc_suspends_and_always_restores_collection():
+    import gc
+
+    assert gc.isenabled()
+    with quiesced_gc(True):
+        assert not gc.isenabled()  # Suspended only inside the measured window.
+    assert gc.isenabled()
+
+    with pytest.raises(RuntimeError):
+        with quiesced_gc(True):
+            assert not gc.isenabled()
+            raise RuntimeError("window failed")
+    assert gc.isenabled()  # Restored even when the window raises.
+
+    with quiesced_gc(False):
+        assert gc.isenabled()  # Opt-out keeps automatic collection running.
+    assert gc.isenabled()
+
+
+def test_window_persists_concurrency_saturation_into_the_observation():
+    client = FakeClient(latency_s=0.2)
+    payment = PaymentClient(client, "http://payment")
+    saturated = asyncio.run(
+        run_open_loop_window(
+            send_request=payment.pay,
+            target_rate_rps=50.0,
+            window_duration_seconds=0.4,
+            concurrency=3,
+        )
+    )
+    assert saturated.concurrency_saturation_events > 0
+    observation = build_observation(
+        window=saturated,
+        experiment_phase="degraded",
+        fault_latency_ms=500.0,
+        fault_error_rate_pct=0.0,
+    )
+    assert observation.concurrency_saturation_events == saturated.concurrency_saturation_events
+
+    clean = asyncio.run(
+        run_open_loop_window(
+            send_request=PaymentClient(FakeClient(), "http://payment").pay,
+            target_rate_rps=10.0,
+            window_duration_seconds=0.3,
+            concurrency=64,
+        )
+    )
+    clean_observation = build_observation(
+        window=clean,
+        experiment_phase="normal",
+        fault_latency_ms=0.0,
+        fault_error_rate_pct=0.0,
+    )
+    assert clean_observation.concurrency_saturation_events == 0
+    assert clean_observation.event_loop_lag_max_ms is None
 
 
 def test_wait_until_deadline_uses_coarse_sleep_then_cooperative_fine_yields():
@@ -527,4 +638,6 @@ def test_jsonl_rows_stay_schema_compatible_with_earlier_phases(tmp_path: Path):
     assert not issues
     assert rows[0].observation.offered_request_rate_rps is None
     assert rows[0].observation.scheduler_mean_lateness_ms is None
+    assert rows[0].observation.concurrency_saturation_events is None
+    assert rows[0].observation.event_loop_lag_max_ms is None
     assert TelemetryObservation.model_validate(legacy).scheduler_max_lateness_ms is None

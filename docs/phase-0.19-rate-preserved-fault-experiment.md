@@ -181,3 +181,61 @@ Limitations: the pilot is deliberately tiny (27 windows, latency-only) and does
 not replace the full 27-source-run matrix, which remains a separate execution
 step. The fine-wait phase trades a small amount of CPU for timing fidelity, and
 fidelity still depends on host load. Pilot telemetry stays Git-ignored.
+
+## Phase 0.19.2 — spike diagnosis and concurrency-evidence correction
+
+The corrected full matrix (`data/telemetry/phase-0.19.1-full/`, 648 windows) gave
+25/27 PRESERVED with two residual max-lateness spikes
+(`medium/combined/independent-01` 16.18 ms vs 10 ms gate;
+`high/error-only/independent-03` 6.26 ms vs 6.25 ms gate) while mean lateness
+stayed ≈0.1 ms. Those two source-runs remain untouched evidence.
+
+### Diagnosis (measured, not assumed)
+
+* **No clock-source mismatch.** `loop.time()` is `time.monotonic()`, and over a
+  2 s interval `perf_counter` and `loop.time()` differed by 0.0002 ms. Switching
+  the scheduler to `loop.call_at()` was therefore *not* justified.
+* **Event-loop stalls coincide with GC pauses.** A 5 ms-cadence loop-lag probe
+  run against the two failing conditions recorded every stall above 3 ms
+  (worst 12.7 ms) occurring inside a generational GC pause — 2 of 2 stalls
+  matched a `gc.callbacks` pause, worst pause 12.6 ms, i.e. the same magnitude
+  as the observed scheduler spikes. Stalls were rare (~1 per 12 windows), which
+  matches 2 failures across 27 source-runs.
+* This is **correlational evidence** about event-loop responsiveness, not proof
+  of causality for any individual spike.
+
+### Smallest justified correction
+
+`quiesced_gc()` collects immediately **before** each measured window and
+suspends automatic collection **during** it, always re-enabling in a `finally`.
+The pause is moved outside the observation rather than hidden; the 5 s window
+bounds accumulation, and `--no-gc-quiesce` opts out. Measured effect at the two
+failing conditions: worst loop lag 12.7 ms → 2.3 ms. The open-loop model,
+hybrid coarse/fine wait, fine window (20 ms), concurrency limit (64), and the
+10 % gate are all unchanged.
+
+### Diagnostics and concurrency evidence
+
+* Opt-in `--diagnose-loop-lag` records `event_loop_lag_mean_ms` /
+  `event_loop_lag_max_ms` per window (off by default).
+* `concurrency_saturation_events` is now **persisted per window**, closing a real
+  evidence gap: the analyzer previously could not derive `concurrency_valid`
+  from telemetry and relied on a caller argument defaulting to `False`. It now
+  reads persisted counts and marks a source-run NOT_PRESERVED when any count is
+  non-zero; legacy rows lacking the field stay loadable and fall back to the
+  caller hint.
+* All three fields are optional, null-defaulting experiment metadata — never
+  detector features.
+
+### Pilot (`data/telemetry/phase-0.19.2-pilot/`, 81 windows)
+
+3 rates × 3 profiles × 1 run × 9 windows, 5 s, concurrency 64, diagnostics on.
+Both previously failing conditions (10 rps combined, 16 rps error-only) were
+exercised. Result: **9/9 PRESERVED**, 0 NOT_PRESERVED, 0 INVALID; worst max
+lateness 3.15 ms (5 rps, gate 20 ms) and ≤0.34 ms elsewhere; zero concurrency
+saturation; 0 malformed/duplicate rows.
+
+Limitations: loop-lag spikes up to 11.8 ms were still observed with GC quiesced,
+but did not coincide with arrival deadlines in this pilot — a larger matrix may
+still expose spikes. The pilot is 81 windows on Linux/uvicorn and validates
+neither Windows timer behavior nor Docker Compose deployment.

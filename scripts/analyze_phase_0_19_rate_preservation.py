@@ -57,6 +57,8 @@ class SourceRunSummary:
     mean_lateness_ms: float | None
     max_lateness_ms: float | None
     scheduler_gate_ms: float | None
+    concurrency_saturation_events: int | None
+    event_loop_lag_max_ms: float | None
     scheduler_valid: bool
     concurrency_valid: bool
     offered_rate_consistent: bool
@@ -150,9 +152,25 @@ def analyze_source_run(
         reasons.append(
             f"scheduler lateness exceeds gate ({lateness_max} ms max vs {gate} ms gate)"
         )
-    concurrency_valid = not concurrency_saturated
-    if concurrency_saturated:
-        reasons.append("concurrency saturation observed")
+    # Phase 0.19.2: concurrency validity is derived from persisted telemetry when
+    # present, so it is independently auditable instead of assumed by the caller.
+    persisted_saturation = [
+        o.concurrency_saturation_events
+        for o in observations
+        if o.concurrency_saturation_events is not None
+    ]
+    saturation_total = sum(persisted_saturation) if persisted_saturation else None
+    concurrency_saturated_observed = bool(saturation_total) or concurrency_saturated
+    concurrency_valid = not concurrency_saturated_observed
+    if concurrency_saturated_observed:
+        reasons.append(
+            "concurrency saturation observed"
+            + (f" ({saturation_total} events)" if saturation_total else "")
+        )
+    lag_values = [
+        o.event_loop_lag_max_ms for o in observations if o.event_loop_lag_max_ms is not None
+    ]
+    event_loop_lag_max = max(lag_values) if lag_values else None
 
     integrity_ok = (
         not issues
@@ -197,6 +215,8 @@ def analyze_source_run(
         mean_lateness_ms=lateness_mean,
         max_lateness_ms=lateness_max,
         scheduler_gate_ms=gate,
+        concurrency_saturation_events=saturation_total,
+        event_loop_lag_max_ms=event_loop_lag_max,
         scheduler_valid=scheduler_valid,
         concurrency_valid=concurrency_valid,
         offered_rate_consistent=offered_consistent,
@@ -266,6 +286,13 @@ def analyze_campaign(root: Path, *, windows_per_phase: int = WINDOWS_PER_PHASE) 
                 ),
                 "scheduler_valid_source_runs": sum(1 for i in items if i.scheduler_valid),
                 "concurrency_valid_source_runs": sum(1 for i in items if i.concurrency_valid),
+                "total_concurrency_saturation_events": sum(
+                    i.concurrency_saturation_events or 0 for i in items
+                ),
+                "max_event_loop_lag_ms": max(
+                    [i.event_loop_lag_max_ms for i in items if i.event_loop_lag_max_ms is not None],
+                    default=None,
+                ),
             }
         return output
 

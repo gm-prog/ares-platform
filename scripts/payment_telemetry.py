@@ -53,6 +53,11 @@ class TelemetryObservation(BaseModel):
     offered_request_rate_rps: float | None = Field(default=None, gt=0)
     scheduler_mean_lateness_ms: float | None = Field(default=None, ge=0)
     scheduler_max_lateness_ms: float | None = Field(default=None, ge=0)
+    # Phase 0.19.2 experiment evidence: persisted so concurrency validity and
+    # event-loop stalls are independently auditable from telemetry alone.
+    concurrency_saturation_events: int | None = Field(default=None, ge=0)
+    event_loop_lag_mean_ms: float | None = Field(default=None, ge=0)
+    event_loop_lag_max_ms: float | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def validate_counts_and_detector_result(self) -> TelemetryObservation:
@@ -282,6 +287,9 @@ def load_observations_detailed(
         "offered_request_rate_rps",
         "scheduler_mean_lateness_ms",
         "scheduler_max_lateness_ms",
+        "concurrency_saturation_events",
+        "event_loop_lag_mean_ms",
+        "event_loop_lag_max_ms",
     }
     with Path(path).open("r", encoding="utf-8") as source:
         for line_number, line in enumerate(source, start=1):

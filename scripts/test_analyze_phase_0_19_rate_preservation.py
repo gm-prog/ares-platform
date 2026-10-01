@@ -30,6 +30,8 @@ def row(
     fault_error_rate_pct: float = 0.0,
     mean_lateness: float | None = 1.0,
     max_lateness: float | None = 2.0,
+    saturation: int | None = 0,
+    loop_lag_max: float | None = None,
 ) -> dict:
     return {
         "timestamp": "2026-10-01T00:00:00Z",
@@ -52,6 +54,9 @@ def row(
         "offered_request_rate_rps": offered,
         "scheduler_mean_lateness_ms": mean_lateness,
         "scheduler_max_lateness_ms": max_lateness,
+        "concurrency_saturation_events": saturation,
+        "event_loop_lag_mean_ms": None,
+        "event_loop_lag_max_ms": loop_lag_max,
     }
 
 
@@ -112,6 +117,58 @@ def test_concurrency_saturation_is_not_preserved(tmp_path: Path):
     summary = analyze_source_run(path, windows_per_phase=2, concurrency_saturated=True)
     assert summary.classification == NOT_PRESERVED
     assert summary.concurrency_valid is False
+
+
+def test_zero_persisted_saturation_is_concurrency_valid(tmp_path: Path):
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, good_rows())
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.concurrency_saturation_events == 0
+    assert summary.concurrency_valid is True
+    assert summary.classification == PRESERVED
+
+
+def test_persisted_saturation_drives_not_preserved_without_caller_hint(tmp_path: Path):
+    """The analyzer must read saturation from telemetry, not assume zero."""
+    rows = good_rows()
+    rows[3]["concurrency_saturation_events"] = 4
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)  # no concurrency_saturated arg
+    assert summary.concurrency_saturation_events == 4
+    assert summary.concurrency_valid is False
+    assert summary.classification == NOT_PRESERVED
+    assert any("concurrency saturation" in reason for reason in summary.reasons)
+
+
+def test_mixed_saturation_counts_are_summed_across_windows(tmp_path: Path):
+    rows = good_rows()
+    rows[0]["concurrency_saturation_events"] = 1
+    rows[2]["concurrency_saturation_events"] = 2
+    rows[5]["concurrency_saturation_events"] = 0
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.concurrency_saturation_events == 3
+    assert summary.classification == NOT_PRESERVED
+
+
+def test_legacy_rows_without_saturation_field_stay_loadable(tmp_path: Path):
+    rows = good_rows()
+    for item in rows:
+        del item["concurrency_saturation_events"]
+        del item["event_loop_lag_mean_ms"]
+        del item["event_loop_lag_max_ms"]
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.concurrency_saturation_events is None
+    assert summary.concurrency_valid is True  # unknown, caller hint absent
+    assert summary.classification == PRESERVED
+
+
+def test_event_loop_lag_is_reported_when_present(tmp_path: Path):
+    rows = good_rows()
+    rows[2]["event_loop_lag_max_ms"] = 12.5
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.event_loop_lag_max_ms == 12.5
 
 
 def test_inconsistent_offered_rate_is_invalid(tmp_path: Path):

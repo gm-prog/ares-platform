@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import gc
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import math
@@ -44,6 +46,8 @@ REQUEST_TIMEOUT_SECONDS = 10.0
 # Phase 0.19.1: width of the cooperative fine-wait phase before each arrival
 # deadline. Coarse sleeping stops this far out; the remainder is yielded away.
 FINE_WAIT_SECONDS = 0.02
+# Phase 0.19.2 diagnostic probe cadence (opt-in only).
+LOOP_LAG_PROBE_SECONDS = 0.005
 
 RATES: dict[str, float] = {"low": 5.0, "medium": 10.0, "high": 16.0}
 FAULT_PROFILES: dict[str, tuple[float, float]] = {
@@ -97,6 +101,8 @@ class WindowResult:
     attempts: list[RequestAttempt] = field(default_factory=list)
     window_seconds: float = 0.0
     concurrency_saturation_events: int = 0
+    event_loop_lag_mean_ms: float | None = None
+    event_loop_lag_max_ms: float | None = None
 
     @property
     def request_count(self) -> int:
@@ -185,6 +191,46 @@ def ensure_absent_outputs(paths: Iterable[Path]) -> None:
             raise FileExistsError(f"Refusing to overwrite non-empty run file: {path}")
 
 
+@contextlib.contextmanager
+def quiesced_gc(enabled: bool = True):
+    """Collect before a window and suspend automatic GC during it.
+
+    Phase 0.19.2 diagnostics showed every event-loop stall above 3 ms coincided
+    with a generational GC pause (worst 12.6 ms), which is the mechanism behind
+    the rare scheduler max-lateness spikes. Collecting immediately before the
+    window and suspending automatic collection during it moves that pause
+    outside the measured observation instead of hiding it. Collection is always
+    re-enabled, and the 5 s window bounds any garbage accumulation.
+    """
+    if not enabled:
+        yield
+        return
+    gc.collect()
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.enable()
+
+
+async def _probe_event_loop_lag(
+    stop: asyncio.Event, *, period_seconds: float = LOOP_LAG_PROBE_SECONDS
+) -> list[float]:
+    """Opt-in diagnostic: how late the loop runs a periodic timer callback.
+
+    This is correlational evidence about event-loop responsiveness only; it
+    never proves causality for a given scheduler spike.
+    """
+    loop = asyncio.get_running_loop()
+    lags: list[float] = []
+    next_wake = loop.time() + period_seconds
+    while not stop.is_set():
+        await asyncio.sleep(max(0.0, next_wake - loop.time()))
+        lags.append(max(0.0, (loop.time() - next_wake) * 1000.0))
+        next_wake += period_seconds
+    return lags
+
+
 async def wait_until_deadline(
     deadline: float,
     *,
@@ -222,6 +268,7 @@ async def run_open_loop_window(
     clock: Callable[[], float] = time.perf_counter,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     fine_wait_seconds: float = FINE_WAIT_SECONDS,
+    diagnose_loop_lag: bool = False,
 ) -> WindowResult:
     """Schedule request starts on a fixed deadline grid, independent of responses."""
     offsets = planned_start_offsets(target_rate_rps, window_duration_seconds)
@@ -234,6 +281,11 @@ async def run_open_loop_window(
         planned_request_starts=len(offsets),
     )
     attempts: list[RequestAttempt] = []
+    probe_stop: asyncio.Event | None = None
+    probe_task: asyncio.Future[list[float]] | None = None
+    if diagnose_loop_lag:
+        probe_stop = asyncio.Event()
+        probe_task = asyncio.ensure_future(_probe_event_loop_lag(probe_stop))
     window_start = clock()
 
     async def attempt(index: int, planned_start: float) -> None:
@@ -282,6 +334,15 @@ async def run_open_loop_window(
     result.window_seconds = max(0.0, clock() - window_start)
     result.attempts = sorted(attempts, key=lambda item: item.index)
     result.concurrency_saturation_events = saturation
+    if probe_task is not None and probe_stop is not None:
+        probe_stop.set()
+        try:
+            lags = await probe_task
+        except asyncio.CancelledError:  # Diagnostics must never fail a window.
+            lags = []
+        if lags:
+            result.event_loop_lag_mean_ms = sum(lags) / len(lags)
+            result.event_loop_lag_max_ms = max(lags)
     return result
 
 
@@ -321,6 +382,9 @@ def build_observation(
         offered_request_rate_rps=window.offered_request_rate_rps,
         scheduler_mean_lateness_ms=window.mean_lateness_ms,
         scheduler_max_lateness_ms=window.max_lateness_ms,
+        concurrency_saturation_events=window.concurrency_saturation_events,
+        event_loop_lag_mean_ms=window.event_loop_lag_mean_ms,
+        event_loop_lag_max_ms=window.event_loop_lag_max_ms,
     )
 
 
@@ -387,6 +451,8 @@ async def run_source_run(
     window_duration_seconds: float,
     concurrency: int,
     fine_wait_seconds: float = FINE_WAIT_SECONDS,
+    diagnose_loop_lag: bool = False,
+    quiesce_gc: bool = True,
     progress: Callable[[str], None] = lambda message: None,
 ) -> dict[str, Any]:
     """Collect one source/run: normal, degraded, and recovery at one offered rate."""
@@ -411,13 +477,15 @@ async def run_source_run(
                     f"fault configuration mismatch for {phase}: {configured}"
                 )
             for index in range(windows_per_phase):
-                window = await run_open_loop_window(
-                    send_request=payment.pay,
-                    target_rate_rps=target_rate_rps,
-                    window_duration_seconds=window_duration_seconds,
-                    concurrency=concurrency,
-                    fine_wait_seconds=fine_wait_seconds,
-                )
+                with quiesced_gc(quiesce_gc):
+                    window = await run_open_loop_window(
+                        send_request=payment.pay,
+                        target_rate_rps=target_rate_rps,
+                        window_duration_seconds=window_duration_seconds,
+                        concurrency=concurrency,
+                        fine_wait_seconds=fine_wait_seconds,
+                        diagnose_loop_lag=diagnose_loop_lag,
+                    )
                 observation = build_observation(
                     window=window,
                     experiment_phase=phase,
@@ -494,6 +562,8 @@ async def run_campaign(
     window_duration_seconds: float = WINDOW_DURATION_SECONDS,
     concurrency: int = DEFAULT_CONCURRENCY,
     fine_wait_seconds: float = FINE_WAIT_SECONDS,
+    diagnose_loop_lag: bool = False,
+    quiesce_gc: bool = True,
     payment_url: str = "http://127.0.0.1:8002",
     anomaly_url: str = "http://127.0.0.1:8001",
     client_factory: Callable[[], Any] | None = None,
@@ -553,6 +623,8 @@ async def run_campaign(
                     window_duration_seconds=window_duration_seconds,
                     concurrency=concurrency,
                     fine_wait_seconds=fine_wait_seconds,
+                    diagnose_loop_lag=diagnose_loop_lag,
+                    quiesce_gc=quiesce_gc,
                     progress=progress,
                 )
             )
@@ -580,6 +652,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--fine-wait-ms", type=float, default=FINE_WAIT_SECONDS * 1000.0
     )
+    parser.add_argument(
+        "--diagnose-loop-lag",
+        action="store_true",
+        help="record optional event-loop lag diagnostics per window",
+    )
+    parser.add_argument(
+        "--no-gc-quiesce",
+        action="store_true",
+        help="keep automatic GC running during measured windows",
+    )
     parser.add_argument("--rates", nargs="+", default=list(RATES), choices=list(RATES))
     parser.add_argument(
         "--profiles", nargs="+", default=list(FAULT_PROFILES), choices=list(FAULT_PROFILES)
@@ -597,6 +679,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 window_duration_seconds=args.window_duration,
                 concurrency=args.concurrency,
                 fine_wait_seconds=args.fine_wait_ms / 1000.0,
+                diagnose_loop_lag=args.diagnose_loop_lag,
+                quiesce_gc=not args.no_gc_quiesce,
                 payment_url=args.payment_url,
                 anomaly_url=args.anomaly_url,
             )
