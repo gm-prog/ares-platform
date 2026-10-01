@@ -145,3 +145,39 @@ Raw telemetry (`data/telemetry/phase-0.19/`) and generated reports
 * Collection for this phase ran against the real FastAPI payment/anomaly
   services over HTTP on the host; when Docker is available, run the same
   command against `docker compose up`.
+
+## Phase 0.19.1 — scheduler-fidelity corrective pass
+
+The original Phase 0.19 matrix used open-loop deadline scheduling but exposed
+host event-loop timing jitter: only 4/27 source/runs met the lateness gate
+(observed worst max lateness ≈ 36.7 ms @ 5 rps, 18.3 ms @ 10 rps, 13.2 ms @ 16 rps).
+
+Diagnosis: each arrival waited with a single coarse `await asyncio.sleep(delay)`
+to its deadline, so OS timer granularity plus event-loop wakeup overshoot landed
+directly on the request start timestamp.
+
+Correction: `wait_until_deadline()` performs a **hybrid coarse/fine wait** —
+coarse sleeping only to `deadline - fine_wait_seconds` (default 20 ms,
+`--fine-wait-ms`), then cooperative `sleep(0)` yields until the monotonic
+deadline. The yields keep in-flight HTTP responses progressing; there is no
+blocking busy-spin and no `time.sleep` on the loop. Planned deadlines, the
+open-loop model, bounded concurrency (64), telemetry semantics, and the
+**unchanged** 10 % lateness gate (`SCHEDULER_LATENESS_GATE_FRACTION = 0.10`;
+20 / 10 / 6.25 ms; both mean and max) all remain exactly as before.
+
+Pilot (latency-only, 1 run per rate, 3 windows per phase, 5 s windows,
+concurrency 64, `data/telemetry/phase-0.19-pilot/`, 27 real windows):
+
+| rate | gate | worst mean lateness | worst max lateness | result |
+|---|---|---|---|---|
+| 5 rps | 20 ms | 0.14 ms | 1.31 ms | PASS |
+| 10 rps | 10 ms | 0.10 ms | 2.15 ms | PASS |
+| 16 rps | 6.25 ms | 0.08 ms | 2.34 ms | PASS |
+
+All 27 pilot windows passed with zero concurrency saturation and zero malformed
+rows; all three pilot source/runs classify as `PRESERVED`.
+
+Limitations: the pilot is deliberately tiny (27 windows, latency-only) and does
+not replace the full 27-source-run matrix, which remains a separate execution
+step. The fine-wait phase trades a small amount of CPU for timing fidelity, and
+fidelity still depends on host load. Pilot telemetry stays Git-ignored.

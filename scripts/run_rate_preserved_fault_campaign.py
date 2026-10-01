@@ -41,6 +41,9 @@ DEFAULT_CONCURRENCY = 64
 DEGRADED_LATENCY_MS = 500.0
 DEGRADED_ERROR_RATE_PCT = 50.0
 REQUEST_TIMEOUT_SECONDS = 10.0
+# Phase 0.19.1: width of the cooperative fine-wait phase before each arrival
+# deadline. Coarse sleeping stops this far out; the remainder is yielded away.
+FINE_WAIT_SECONDS = 0.02
 
 RATES: dict[str, float] = {"low": 5.0, "medium": 10.0, "high": 16.0}
 FAULT_PROFILES: dict[str, tuple[float, float]] = {
@@ -182,6 +185,34 @@ def ensure_absent_outputs(paths: Iterable[Path]) -> None:
             raise FileExistsError(f"Refusing to overwrite non-empty run file: {path}")
 
 
+async def wait_until_deadline(
+    deadline: float,
+    *,
+    clock: Callable[[], float] = time.perf_counter,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    fine_wait_seconds: float = FINE_WAIT_SECONDS,
+) -> None:
+    """Wait to a monotonic deadline: coarse sleep far out, cooperative yields near.
+
+    One coarse ``asyncio.sleep`` to the deadline inherits OS timer granularity and
+    event-loop wakeup overshoot, which is what broke the Phase 0.19 lateness gate.
+    Sleeping only to ``deadline - fine_wait_seconds`` and then yielding control
+    (``sleep(0)``) until the deadline keeps the wait cooperative — in-flight HTTP
+    responses still progress — without a blocking busy-spin, and never waits on a
+    response. The deadline itself is unchanged.
+    """
+    if fine_wait_seconds < 0:
+        raise ValueError("fine wait window cannot be negative")
+    coarse_target = deadline - fine_wait_seconds
+    while True:
+        remaining = coarse_target - clock()
+        if remaining <= 0:
+            break
+        await sleep(remaining)
+    while clock() < deadline:
+        await sleep(0)  # Cooperative yield: no blocking spin, no CPU monopoly.
+
+
 async def run_open_loop_window(
     *,
     send_request: Callable[[int], Awaitable[bool]],
@@ -190,6 +221,7 @@ async def run_open_loop_window(
     concurrency: int,
     clock: Callable[[], float] = time.perf_counter,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    fine_wait_seconds: float = FINE_WAIT_SECONDS,
 ) -> WindowResult:
     """Schedule request starts on a fixed deadline grid, independent of responses."""
     offsets = planned_start_offsets(target_rate_rps, window_duration_seconds)
@@ -231,13 +263,17 @@ async def run_open_loop_window(
         in_flight -= 1
 
     for index, offset in enumerate(offsets):
-        delay = (window_start + offset) - clock()
-        if delay > 0:
-            await sleep(delay)
+        deadline = window_start + offset
+        await wait_until_deadline(
+            deadline,
+            clock=clock,
+            sleep=sleep,
+            fine_wait_seconds=fine_wait_seconds,
+        )
         if in_flight >= concurrency:
             saturation += 1
         in_flight += 1
-        task = asyncio.ensure_future(attempt(index, window_start + offset))
+        task = asyncio.ensure_future(attempt(index, deadline))
         task.add_done_callback(track)
         tasks.append(task)
 
@@ -350,6 +386,7 @@ async def run_source_run(
     windows_per_phase: int,
     window_duration_seconds: float,
     concurrency: int,
+    fine_wait_seconds: float = FINE_WAIT_SECONDS,
     progress: Callable[[str], None] = lambda message: None,
 ) -> dict[str, Any]:
     """Collect one source/run: normal, degraded, and recovery at one offered rate."""
@@ -379,6 +416,7 @@ async def run_source_run(
                     target_rate_rps=target_rate_rps,
                     window_duration_seconds=window_duration_seconds,
                     concurrency=concurrency,
+                    fine_wait_seconds=fine_wait_seconds,
                 )
                 observation = build_observation(
                     window=window,
@@ -455,6 +493,7 @@ async def run_campaign(
     windows_per_phase: int = WINDOWS_PER_PHASE,
     window_duration_seconds: float = WINDOW_DURATION_SECONDS,
     concurrency: int = DEFAULT_CONCURRENCY,
+    fine_wait_seconds: float = FINE_WAIT_SECONDS,
     payment_url: str = "http://127.0.0.1:8002",
     anomaly_url: str = "http://127.0.0.1:8001",
     client_factory: Callable[[], Any] | None = None,
@@ -513,6 +552,7 @@ async def run_campaign(
                     windows_per_phase=windows_per_phase,
                     window_duration_seconds=window_duration_seconds,
                     concurrency=concurrency,
+                    fine_wait_seconds=fine_wait_seconds,
                     progress=progress,
                 )
             )
@@ -537,6 +577,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--window-duration", type=float, default=WINDOW_DURATION_SECONDS
     )
     parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
+    parser.add_argument(
+        "--fine-wait-ms", type=float, default=FINE_WAIT_SECONDS * 1000.0
+    )
     parser.add_argument("--rates", nargs="+", default=list(RATES), choices=list(RATES))
     parser.add_argument(
         "--profiles", nargs="+", default=list(FAULT_PROFILES), choices=list(FAULT_PROFILES)
@@ -553,6 +596,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 windows_per_phase=args.windows_per_phase,
                 window_duration_seconds=args.window_duration,
                 concurrency=args.concurrency,
+                fine_wait_seconds=args.fine_wait_ms / 1000.0,
                 payment_url=args.payment_url,
                 anomaly_url=args.anomaly_url,
             )

@@ -27,6 +27,7 @@ from scripts.run_rate_preserved_fault_campaign import (
     scheduler_gate_ms,
     source_run_path,
     validate_parameters,
+    wait_until_deadline,
 )
 
 
@@ -88,6 +89,89 @@ class FakeClient:
         self.closed = True
 
 
+def test_wait_until_deadline_uses_coarse_sleep_then_cooperative_fine_yields():
+    """Far from the deadline: one coarse sleep. Near it: cooperative yields."""
+    now = {"t": 100.0}
+    calls: list[float] = []
+
+    def clock() -> float:
+        return now["t"]
+
+    async def sleep(delay: float) -> None:
+        calls.append(delay)
+        # A coarse sleep overshoots slightly, as a real OS timer would.
+        now["t"] += (delay + 0.001) if delay > 0 else 0.0005
+
+    asyncio.run(
+        wait_until_deadline(
+            100.5, clock=clock, sleep=sleep, fine_wait_seconds=0.02
+        )
+    )
+    assert calls[0] == pytest.approx(0.48)  # Coarse: deadline - fine window.
+    assert calls[1:] and all(delay == 0 for delay in calls[1:])  # Fine: yields only.
+    assert now["t"] >= 100.5
+
+
+def test_wait_until_deadline_returns_at_or_after_the_deadline():
+    now = {"t": 0.0}
+
+    def clock() -> float:
+        return now["t"]
+
+    async def sleep(delay: float) -> None:
+        now["t"] += delay if delay > 0 else 0.0001
+
+    asyncio.run(wait_until_deadline(0.25, clock=clock, sleep=sleep, fine_wait_seconds=0.02))
+    assert clock() >= 0.25
+    # An already-passed deadline must not sleep or hang.
+    before = clock()
+    asyncio.run(wait_until_deadline(before - 1.0, clock=clock, sleep=sleep))
+    assert clock() == before
+
+
+def test_fine_wait_yields_through_the_injected_sleep_and_never_busy_spins():
+    """The fine phase must hand control back to the loop, not block it."""
+    now = {"t": 0.0}
+    yields = {"count": 0}
+
+    def clock() -> float:
+        return now["t"]
+
+    async def sleep(delay: float) -> None:
+        if delay == 0:
+            yields["count"] += 1
+            now["t"] += 0.002  # Other loop work progresses during each yield.
+        else:
+            now["t"] += delay
+
+    progressed: list[int] = []
+
+    async def background() -> None:
+        for _ in range(3):
+            await asyncio.sleep(0)
+            progressed.append(1)
+
+    async def scenario() -> None:
+        task = asyncio.ensure_future(background())
+        await wait_until_deadline(0.1, clock=clock, sleep=sleep, fine_wait_seconds=0.02)
+        await task
+
+    asyncio.run(scenario())
+    assert yields["count"] >= 2  # Fine phase really yielded repeatedly.
+    assert progressed == [1, 1, 1]  # In-flight work was never starved.
+
+
+def test_wait_until_deadline_rejects_negative_fine_window():
+    with pytest.raises(ValueError):
+        asyncio.run(wait_until_deadline(0.0, fine_wait_seconds=-0.001))
+
+
+def test_scheduler_gate_fraction_is_unchanged():
+    from scripts.run_rate_preserved_fault_campaign import SCHEDULER_LATENESS_GATE_FRACTION
+
+    assert SCHEDULER_LATENESS_GATE_FRACTION == 0.10
+
+
 def test_planned_start_offsets_are_deterministic_and_fixed_rate():
     assert planned_start_offsets(5.0, 5.0) == tuple(i / 5.0 for i in range(25))
     assert len(planned_start_offsets(10.0, 5.0)) == 50
@@ -120,7 +204,8 @@ def test_scheduler_uses_injected_monotonic_clock_and_does_not_wait_for_responses
     async def sleep(delay: float) -> None:
         slept.append(delay)
         await asyncio.sleep(0)  # Let already-scheduled requests start.
-        now["t"] += delay
+        # Even a zero-delay cooperative yield consumes real time.
+        now["t"] += delay if delay > 0 else 0.0005
 
     started: list[float] = []
 
@@ -141,9 +226,12 @@ def test_scheduler_uses_injected_monotonic_clock_and_does_not_wait_for_responses
     )
     assert result.planned_request_starts == 10
     assert result.request_count == 10
-    assert slept == pytest.approx([0.1] * 9)
-    assert result.max_lateness_ms == pytest.approx(0.0)
-    assert result.mean_lateness_ms == pytest.approx(0.0)
+    coarse = [delay for delay in slept if delay > 0]
+    # One coarse sleep per arrival, stopping short by the fine-wait window.
+    assert coarse == pytest.approx([0.1 - 0.02] * 9, abs=1e-3)
+    assert any(delay == 0 for delay in slept)  # Fine phase yielded.
+    assert result.max_lateness_ms < scheduler_gate_ms(10.0)
+    assert result.mean_lateness_ms < scheduler_gate_ms(10.0)
     assert result.offered_request_rate_rps == 10.0
 
 
@@ -155,6 +243,9 @@ def test_scheduler_lateness_normalizes_negative_noise_and_measures_delay():
 
     async def sleep(delay: float) -> None:
         await asyncio.sleep(0)
+        if delay == 0:
+            now["t"] += 0.0005
+            return
         now["t"] += delay + 0.05  # Oversleep: 50 ms of lateness per arrival.
 
     async def send_request(index: int) -> bool:
