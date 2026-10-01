@@ -47,6 +47,12 @@ class TelemetryObservation(BaseModel):
     detector_result: dict[str, Any] | None
     detector_skip_reason: str | None
     experiment_phase: Literal["normal", "degraded", "recovery"] | None = None
+    # Phase 0.19 open-loop experiment metadata. These describe the workload
+    # generator, not the detector input contract, and stay optional so every
+    # earlier Phase 0.15/0.17/0.18 JSONL row remains loadable unchanged.
+    offered_request_rate_rps: float | None = Field(default=None, gt=0)
+    scheduler_mean_lateness_ms: float | None = Field(default=None, ge=0)
+    scheduler_max_lateness_ms: float | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def validate_counts_and_detector_result(self) -> TelemetryObservation:
@@ -273,6 +279,9 @@ def load_observations_detailed(
         "packet_loss_pct",
         "fault_latency_ms",
         "fault_error_rate_pct",
+        "offered_request_rate_rps",
+        "scheduler_mean_lateness_ms",
+        "scheduler_max_lateness_ms",
     }
     with Path(path).open("r", encoding="utf-8") as source:
         for line_number, line in enumerate(source, start=1):

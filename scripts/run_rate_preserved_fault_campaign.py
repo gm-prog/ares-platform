@@ -1,0 +1,578 @@
+"""Phase 0.19: open-loop, rate-preserved payment fault telemetry campaign.
+
+Phase 0.15 used a closed-loop generator (send -> await response -> sleep), so an
+injected latency fault reduced the offered workload itself. This campaign
+schedules request *start* times from a monotonic clock, independently of
+response completion, so the offered rate stays fixed across normal, degraded,
+and recovery phases. Achieved completion rate (request_count / window_seconds)
+keeps its existing telemetry semantics and is reported separately.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import math
+from pathlib import Path
+import sys
+import time
+from typing import Any, Awaitable, Callable, Iterable, Literal, Sequence
+
+try:
+    from payment_telemetry import (
+        TelemetryObservation,
+        append_observation,
+        load_observations_detailed,
+    )
+except ModuleNotFoundError:  # Importable as scripts.run_rate_preserved_fault_campaign.
+    from scripts.payment_telemetry import (
+        TelemetryObservation,
+        append_observation,
+        load_observations_detailed,
+    )
+
+# Deterministic Phase 0.19 experiment configuration. Do not auto-tune these.
+WINDOW_DURATION_SECONDS = 5.0
+WINDOWS_PER_PHASE = 8
+RUNS_PER_PROFILE = 3
+DEFAULT_CONCURRENCY = 64
+DEGRADED_LATENCY_MS = 500.0
+DEGRADED_ERROR_RATE_PCT = 50.0
+REQUEST_TIMEOUT_SECONDS = 10.0
+
+RATES: dict[str, float] = {"low": 5.0, "medium": 10.0, "high": 16.0}
+FAULT_PROFILES: dict[str, tuple[float, float]] = {
+    "latency-only": (DEGRADED_LATENCY_MS, 0.0),
+    "error-only": (0.0, DEGRADED_ERROR_RATE_PCT),
+    "combined": (DEGRADED_LATENCY_MS, DEGRADED_ERROR_RATE_PCT),
+}
+PHASES: tuple[Literal["normal", "degraded", "recovery"], ...] = (
+    "normal",
+    "degraded",
+    "recovery",
+)
+# Scheduler-quality gate: lateness must stay under 10% of the inter-arrival period.
+SCHEDULER_LATENESS_GATE_FRACTION = 0.10
+
+DETECTOR_SKIP_REASON = (
+    "Detector evaluation intentionally skipped for the Phase 0.19 "
+    "rate-preserved fault experiment"
+)
+
+
+class CampaignError(RuntimeError):
+    """Raised when the campaign cannot produce trustworthy evidence."""
+
+
+class FaultResetError(RuntimeError):
+    """Raised when payment faults could not be returned to a zero state."""
+
+
+@dataclass(frozen=True)
+class RequestAttempt:
+    index: int
+    planned_start: float
+    actual_start: float
+    completed_at: float
+    succeeded: bool
+
+    @property
+    def lateness_ms(self) -> float:
+        return max(0.0, (self.actual_start - self.planned_start) * 1000.0)
+
+    @property
+    def latency_ms(self) -> float:
+        return max(0.0, (self.completed_at - self.actual_start) * 1000.0)
+
+
+@dataclass
+class WindowResult:
+    offered_request_rate_rps: float
+    planned_request_starts: int
+    attempts: list[RequestAttempt] = field(default_factory=list)
+    window_seconds: float = 0.0
+    concurrency_saturation_events: int = 0
+
+    @property
+    def request_count(self) -> int:
+        return len(self.attempts)
+
+    @property
+    def error_count(self) -> int:
+        return sum(1 for attempt in self.attempts if not attempt.succeeded)
+
+    @property
+    def mean_lateness_ms(self) -> float:
+        if not self.attempts:
+            return 0.0
+        return sum(a.lateness_ms for a in self.attempts) / len(self.attempts)
+
+    @property
+    def max_lateness_ms(self) -> float:
+        if not self.attempts:
+            return 0.0
+        return max(a.lateness_ms for a in self.attempts)
+
+    @property
+    def achieved_request_rate_rps(self) -> float | None:
+        if self.window_seconds <= 0:
+            return None
+        return self.request_count / self.window_seconds
+
+
+def validate_parameters(
+    *,
+    rates: Sequence[float],
+    window_duration: float,
+    windows_per_phase: int,
+    runs_per_profile: int,
+    concurrency: int,
+) -> None:
+    """Reject experiment parameters that cannot produce valid evidence."""
+    if not rates:
+        raise ValueError("at least one target rate is required")
+    for rate in rates:
+        if not math.isfinite(rate) or rate <= 0:
+            raise ValueError("target rates must be finite and positive")
+    if not math.isfinite(window_duration) or window_duration <= 0:
+        raise ValueError("window duration must be finite and positive")
+    if type(windows_per_phase) is not int or windows_per_phase < 1:
+        raise ValueError("windows per phase must be a positive integer")
+    if type(runs_per_profile) is not int or runs_per_profile < 1:
+        raise ValueError("runs per profile must be a positive integer")
+    if type(concurrency) is not int or concurrency < 1:
+        raise ValueError("concurrency must be a positive integer")
+
+
+def planned_start_offsets(
+    target_rate_rps: float, window_duration_seconds: float
+) -> tuple[float, ...]:
+    """Deterministic open-loop arrival offsets: start_i = i / target_rate."""
+    if not math.isfinite(target_rate_rps) or target_rate_rps <= 0:
+        raise ValueError("target rate must be finite and positive")
+    if not math.isfinite(window_duration_seconds) or window_duration_seconds <= 0:
+        raise ValueError("window duration must be finite and positive")
+    count = int(round(target_rate_rps * window_duration_seconds))
+    if count < 1:
+        raise ValueError("target rate and window duration yield no request starts")
+    return tuple(index / target_rate_rps for index in range(count))
+
+
+def scheduler_gate_ms(target_rate_rps: float) -> float:
+    """10% of the inter-arrival period, in milliseconds."""
+    return (1000.0 / target_rate_rps) * SCHEDULER_LATENESS_GATE_FRACTION
+
+
+def source_run_path(output_dir: Path, rate_name: str, profile: str, run: int) -> Path:
+    """Deterministic source/run layout: <rate>/<profile>/independent-NN.jsonl."""
+    if rate_name not in RATES:
+        raise ValueError(f"unknown workload rate name: {rate_name}")
+    if profile not in FAULT_PROFILES:
+        raise ValueError(f"unknown fault profile: {profile}")
+    if run < 1:
+        raise ValueError("run index must be at least 1")
+    return Path(output_dir) / rate_name / profile / f"independent-{run:02d}.jsonl"
+
+
+def ensure_absent_outputs(paths: Iterable[Path]) -> None:
+    for path in paths:
+        if path.exists() and path.stat().st_size > 0:
+            raise FileExistsError(f"Refusing to overwrite non-empty run file: {path}")
+
+
+async def run_open_loop_window(
+    *,
+    send_request: Callable[[int], Awaitable[bool]],
+    target_rate_rps: float,
+    window_duration_seconds: float,
+    concurrency: int,
+    clock: Callable[[], float] = time.perf_counter,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> WindowResult:
+    """Schedule request starts on a fixed deadline grid, independent of responses."""
+    offsets = planned_start_offsets(target_rate_rps, window_duration_seconds)
+    if concurrency < 1:
+        raise ValueError("concurrency must be at least 1")
+
+    semaphore = asyncio.Semaphore(concurrency)
+    result = WindowResult(
+        offered_request_rate_rps=target_rate_rps,
+        planned_request_starts=len(offsets),
+    )
+    attempts: list[RequestAttempt] = []
+    window_start = clock()
+
+    async def attempt(index: int, planned_start: float) -> None:
+        async with semaphore:
+            actual_start = clock()
+            try:
+                succeeded = await send_request(index)
+            except Exception:  # Transport failures count as errors, never as gaps.
+                succeeded = False
+            completed_at = clock()
+            attempts.append(
+                RequestAttempt(
+                    index=index,
+                    planned_start=planned_start,
+                    actual_start=actual_start,
+                    completed_at=completed_at,
+                    succeeded=bool(succeeded),
+                )
+            )
+
+    tasks: list[asyncio.Task[None]] = []
+    in_flight = 0
+    saturation = 0
+
+    def track(task: asyncio.Task[None]) -> None:
+        nonlocal in_flight
+        in_flight -= 1
+
+    for index, offset in enumerate(offsets):
+        delay = (window_start + offset) - clock()
+        if delay > 0:
+            await sleep(delay)
+        if in_flight >= concurrency:
+            saturation += 1
+        in_flight += 1
+        task = asyncio.ensure_future(attempt(index, window_start + offset))
+        task.add_done_callback(track)
+        tasks.append(task)
+
+    if tasks:
+        await asyncio.gather(*tasks)
+    result.window_seconds = max(0.0, clock() - window_start)
+    result.attempts = sorted(attempts, key=lambda item: item.index)
+    result.concurrency_saturation_events = saturation
+    return result
+
+
+def build_observation(
+    *,
+    window: WindowResult,
+    experiment_phase: Literal["normal", "degraded", "recovery"],
+    fault_latency_ms: float | None,
+    fault_error_rate_pct: float | None,
+    cpu_usage_pct: float | None = None,
+    timestamp: datetime | None = None,
+) -> TelemetryObservation:
+    """Map one open-loop window onto the existing telemetry schema."""
+    if window.request_count < 1:
+        raise CampaignError("window produced no completed request attempts")
+    latencies = [attempt.latency_ms for attempt in window.attempts]
+    successes = [a.latency_ms for a in window.attempts if a.succeeded]
+    failures = [a.latency_ms for a in window.attempts if not a.succeeded]
+    return TelemetryObservation(
+        timestamp=timestamp or datetime.now(timezone.utc),
+        service="payment_service",
+        window_seconds=window.window_seconds,
+        request_count=window.request_count,
+        error_count=window.error_count,
+        error_rate_pct=(window.error_count / window.request_count) * 100.0,
+        avg_latency_ms=sum(latencies) / len(latencies),
+        avg_success_latency_ms=(sum(successes) / len(successes)) if successes else None,
+        avg_error_latency_ms=(sum(failures) / len(failures)) if failures else None,
+        cpu_usage_pct=cpu_usage_pct,
+        packet_loss_pct=None,
+        fault_latency_ms=fault_latency_ms,
+        fault_error_rate_pct=fault_error_rate_pct,
+        detector_evaluated=False,
+        detector_result=None,
+        detector_skip_reason=DETECTOR_SKIP_REASON,
+        experiment_phase=experiment_phase,
+        offered_request_rate_rps=window.offered_request_rate_rps,
+        scheduler_mean_lateness_ms=window.mean_lateness_ms,
+        scheduler_max_lateness_ms=window.max_lateness_ms,
+    )
+
+
+class PaymentClient:
+    """Thin async payment-service client used by the scheduler."""
+
+    def __init__(self, client: Any, payment_url: str) -> None:
+        self._client = client
+        self._url = payment_url.rstrip("/")
+
+    async def healthz(self) -> None:
+        response = await self._client.get(f"{self._url}/healthz", timeout=5.0)
+        response.raise_for_status()
+
+    async def read_fault_config(self) -> tuple[float, float]:
+        response = await self._client.get(
+            f"{self._url}/api/v1/faults/config", timeout=5.0
+        )
+        response.raise_for_status()
+        config = response.json()
+        return float(config["inject_latency_ms"]), float(config["error_rate_pct"])
+
+    async def configure_faults(self, latency_ms: float, error_rate_pct: float) -> None:
+        response = await self._client.post(
+            f"{self._url}/api/v1/faults/configure",
+            json={
+                "inject_latency_ms": float(latency_ms),
+                "error_rate_pct": float(error_rate_pct),
+            },
+            timeout=5.0,
+        )
+        response.raise_for_status()
+
+    async def pay(self, index: int) -> bool:
+        response = await self._client.post(
+            f"{self._url}/api/v1/pay",
+            json={"account_id": f"ares-phase-0-19-{index}", "amount_usd": 49.99},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        return 200 <= response.status_code < 300
+
+
+async def preflight(
+    *, payment: PaymentClient, anomaly_health: Callable[[], Awaitable[None]]
+) -> None:
+    """Verify services and require a zero-fault payment state before collecting."""
+    await payment.healthz()
+    await anomaly_health()
+    latency_ms, error_rate_pct = await payment.read_fault_config()
+    if latency_ms != 0.0 or error_rate_pct != 0.0:
+        raise CampaignError(
+            "payment service must start at 0 ms / 0% faults, found "
+            f"{latency_ms} ms / {error_rate_pct}%"
+        )
+
+
+async def run_source_run(
+    *,
+    payment: PaymentClient,
+    output: Path,
+    target_rate_rps: float,
+    profile: str,
+    windows_per_phase: int,
+    window_duration_seconds: float,
+    concurrency: int,
+    progress: Callable[[str], None] = lambda message: None,
+) -> dict[str, Any]:
+    """Collect one source/run: normal, degraded, and recovery at one offered rate."""
+    if profile not in FAULT_PROFILES:
+        raise ValueError(f"unknown fault profile: {profile}")
+    ensure_absent_outputs([output])
+    fault_latency_ms, fault_error_rate_pct = FAULT_PROFILES[profile]
+    phase_faults = {
+        "normal": (0.0, 0.0),
+        "degraded": (fault_latency_ms, fault_error_rate_pct),
+        "recovery": (0.0, 0.0),
+    }
+    gate_ms = scheduler_gate_ms(target_rate_rps)
+    windows: list[dict[str, Any]] = []
+    try:
+        for phase in PHASES:
+            latency_ms, error_rate_pct = phase_faults[phase]
+            await payment.configure_faults(latency_ms, error_rate_pct)
+            configured = await payment.read_fault_config()
+            if configured != (latency_ms, error_rate_pct):
+                raise CampaignError(
+                    f"fault configuration mismatch for {phase}: {configured}"
+                )
+            for index in range(windows_per_phase):
+                window = await run_open_loop_window(
+                    send_request=payment.pay,
+                    target_rate_rps=target_rate_rps,
+                    window_duration_seconds=window_duration_seconds,
+                    concurrency=concurrency,
+                )
+                observation = build_observation(
+                    window=window,
+                    experiment_phase=phase,
+                    fault_latency_ms=latency_ms,
+                    fault_error_rate_pct=error_rate_pct,
+                )
+                append_observation(output, observation)
+                windows.append(
+                    {
+                        "phase": phase,
+                        "offered_request_rate_rps": target_rate_rps,
+                        "planned_request_starts": window.planned_request_starts,
+                        "request_count": window.request_count,
+                        "achieved_request_rate_rps": window.achieved_request_rate_rps,
+                        "mean_lateness_ms": window.mean_lateness_ms,
+                        "max_lateness_ms": window.max_lateness_ms,
+                        "scheduler_gate_ms": gate_ms,
+                        "scheduler_gate_passed": window.max_lateness_ms <= gate_ms,
+                        "concurrency_saturation_events": (
+                            window.concurrency_saturation_events
+                        ),
+                    }
+                )
+                progress(
+                    f"{output.as_posix()} {phase} {index + 1}/{windows_per_phase}: "
+                    f"offered={target_rate_rps:.1f} rps "
+                    f"achieved={window.achieved_request_rate_rps:.2f} rps "
+                    f"errors={window.error_count} "
+                    f"max_lateness_ms={window.max_lateness_ms:.2f}"
+                )
+    finally:
+        await reset_faults(payment)
+
+    rows, issues, _blank = load_observations_detailed(output)
+    if issues or len(rows) != windows_per_phase * len(PHASES):
+        raise CampaignError(f"source/run failed JSONL validation: {output}")
+    return {
+        "source": output.as_posix(),
+        "windows": len(rows),
+        "profile": profile,
+        "offered_request_rate_rps": target_rate_rps,
+        "scheduler_gate_ms": gate_ms,
+        "scheduler_gate_passed": all(item["scheduler_gate_passed"] for item in windows),
+        "concurrency_saturation_events": sum(
+            item["concurrency_saturation_events"] for item in windows
+        ),
+        "window_details": windows,
+    }
+
+
+async def reset_faults(payment: PaymentClient) -> None:
+    """Always return the payment service to 0 ms / 0% and verify it."""
+    try:
+        await payment.configure_faults(0.0, 0.0)
+        latency_ms, error_rate_pct = await payment.read_fault_config()
+    except Exception as exc:  # noqa: BLE001 - must be reported prominently.
+        raise FaultResetError(
+            f"CRITICAL: failed to reset payment faults to 0 ms / 0%: {exc}"
+        ) from exc
+    if (latency_ms, error_rate_pct) != (0.0, 0.0):
+        raise FaultResetError(
+            "CRITICAL: payment service left faulted at "
+            f"{latency_ms} ms / {error_rate_pct}%"
+        )
+
+
+async def run_campaign(
+    *,
+    output_dir: Path,
+    rate_names: Sequence[str],
+    profiles: Sequence[str],
+    runs_per_profile: int = RUNS_PER_PROFILE,
+    windows_per_phase: int = WINDOWS_PER_PHASE,
+    window_duration_seconds: float = WINDOW_DURATION_SECONDS,
+    concurrency: int = DEFAULT_CONCURRENCY,
+    payment_url: str = "http://127.0.0.1:8002",
+    anomaly_url: str = "http://127.0.0.1:8001",
+    client_factory: Callable[[], Any] | None = None,
+    progress: Callable[[str], None] = print,
+) -> list[dict[str, Any]]:
+    """Run the Phase 0.19 matrix: rates x fault profiles x independent runs."""
+    rates = [RATES[name] for name in rate_names]
+    validate_parameters(
+        rates=rates,
+        window_duration=window_duration_seconds,
+        windows_per_phase=windows_per_phase,
+        runs_per_profile=runs_per_profile,
+        concurrency=concurrency,
+    )
+    for profile in profiles:
+        if profile not in FAULT_PROFILES:
+            raise ValueError(f"unknown fault profile: {profile}")
+
+    planned = [
+        (name, profile, run)
+        for name in rate_names
+        for profile in profiles
+        for run in range(1, runs_per_profile + 1)
+    ]
+    outputs = [source_run_path(output_dir, *item) for item in planned]
+    ensure_absent_outputs(outputs)
+
+    if client_factory is None:
+        import httpx
+
+        def client_factory() -> Any:
+            limits = httpx.Limits(
+                max_connections=max(concurrency * 2, 128),
+                max_keepalive_connections=max(concurrency, 64),
+            )
+            return httpx.AsyncClient(limits=limits)
+
+    client = client_factory()
+    payment = PaymentClient(client, payment_url)
+
+    async def anomaly_health() -> None:
+        response = await client.get(f"{anomaly_url.rstrip('/')}/healthz", timeout=5.0)
+        response.raise_for_status()
+
+    results: list[dict[str, Any]] = []
+    try:
+        await preflight(payment=payment, anomaly_health=anomaly_health)
+        for (rate_name, profile, run), output in zip(planned, outputs):
+            output.parent.mkdir(parents=True, exist_ok=True)
+            results.append(
+                await run_source_run(
+                    payment=payment,
+                    output=output,
+                    target_rate_rps=RATES[rate_name],
+                    profile=profile,
+                    windows_per_phase=windows_per_phase,
+                    window_duration_seconds=window_duration_seconds,
+                    concurrency=concurrency,
+                    progress=progress,
+                )
+            )
+    finally:
+        try:
+            await reset_faults(payment)
+        finally:
+            aclose = getattr(client, "aclose", None)
+            if aclose is not None:
+                await aclose()
+    return results
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", type=Path, default=Path("data/telemetry/phase-0.19"))
+    parser.add_argument("--payment-url", default="http://127.0.0.1:8002")
+    parser.add_argument("--anomaly-url", default="http://127.0.0.1:8001")
+    parser.add_argument("--runs-per-profile", type=int, default=RUNS_PER_PROFILE)
+    parser.add_argument("--windows-per-phase", type=int, default=WINDOWS_PER_PHASE)
+    parser.add_argument(
+        "--window-duration", type=float, default=WINDOW_DURATION_SECONDS
+    )
+    parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
+    parser.add_argument("--rates", nargs="+", default=list(RATES), choices=list(RATES))
+    parser.add_argument(
+        "--profiles", nargs="+", default=list(FAULT_PROFILES), choices=list(FAULT_PROFILES)
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        results = asyncio.run(
+            run_campaign(
+                output_dir=args.output_dir,
+                rate_names=args.rates,
+                profiles=args.profiles,
+                runs_per_profile=args.runs_per_profile,
+                windows_per_phase=args.windows_per_phase,
+                window_duration_seconds=args.window_duration,
+                concurrency=args.concurrency,
+                payment_url=args.payment_url,
+                anomaly_url=args.anomaly_url,
+            )
+        )
+    except FaultResetError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001 - CLI boundary reports one failure.
+        print(f"Phase 0.19 campaign failed: {exc}", file=sys.stderr)
+        return 1
+
+    for result in results:
+        print(
+            f"{result['source']}: windows={result['windows']} "
+            f"offered={result['offered_request_rate_rps']} "
+            f"scheduler_gate_passed={result['scheduler_gate_passed']} "
+            f"concurrency_saturation={result['concurrency_saturation_events']}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

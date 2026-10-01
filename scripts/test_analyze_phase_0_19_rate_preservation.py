@@ -1,0 +1,185 @@
+"""Unit tests for the Phase 0.19 rate-preservation analysis."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from scripts.analyze_phase_0_19_rate_preservation import (
+    INVALID,
+    NOT_PRESERVED,
+    PRESERVED,
+    analyze_campaign,
+    analyze_source_run,
+    discover_source_runs,
+    main,
+)
+
+
+def row(
+    *,
+    phase: str,
+    offered: float | None = 10.0,
+    request_count: int = 50,
+    window_seconds: float = 5.0,
+    latency_ms: float = 12.0,
+    error_rate_pct: float = 0.0,
+    fault_latency_ms: float = 0.0,
+    fault_error_rate_pct: float = 0.0,
+    mean_lateness: float | None = 1.0,
+    max_lateness: float | None = 2.0,
+) -> dict:
+    return {
+        "timestamp": "2026-10-01T00:00:00Z",
+        "service": "payment_service",
+        "window_seconds": window_seconds,
+        "request_count": request_count,
+        "error_count": int(request_count * error_rate_pct / 100.0),
+        "error_rate_pct": error_rate_pct,
+        "avg_latency_ms": latency_ms,
+        "avg_success_latency_ms": latency_ms,
+        "avg_error_latency_ms": None,
+        "cpu_usage_pct": None,
+        "packet_loss_pct": None,
+        "fault_latency_ms": fault_latency_ms,
+        "fault_error_rate_pct": fault_error_rate_pct,
+        "detector_evaluated": False,
+        "detector_result": None,
+        "detector_skip_reason": "skipped",
+        "experiment_phase": phase,
+        "offered_request_rate_rps": offered,
+        "scheduler_mean_lateness_ms": mean_lateness,
+        "scheduler_max_lateness_ms": max_lateness,
+    }
+
+
+def write_source_run(root: Path, rate: str, profile: str, run: int, rows: list[dict]) -> Path:
+    path = root / rate / profile / f"independent-{run:02d}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(item) + "\n" for item in rows), encoding="utf-8")
+    return path
+
+
+def good_rows(windows: int = 2, profile: str = "latency-only") -> list[dict]:
+    faults = {"latency-only": (500.0, 0.0), "error-only": (0.0, 50.0), "combined": (500.0, 50.0)}
+    latency_ms, error_pct = faults[profile]
+    rows: list[dict] = []
+    rows += [row(phase="normal") for _ in range(windows)]
+    rows += [
+        row(
+            phase="degraded",
+            latency_ms=510.0,
+            error_rate_pct=error_pct,
+            fault_latency_ms=latency_ms,
+            fault_error_rate_pct=error_pct,
+            request_count=45,
+        )
+        for _ in range(windows)
+    ]
+    rows += [row(phase="recovery") for _ in range(windows)]
+    return rows
+
+
+def test_preserved_source_run_reports_offered_and_achieved_rates(tmp_path: Path):
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, good_rows())
+    summary = analyze_source_run(path, windows_per_phase=2, expected_rate_rps=10.0)
+    assert summary.classification == PRESERVED
+    assert summary.offered_request_rate_rps == 10.0
+    assert summary.normal_achieved_rps == pytest.approx(10.0)
+    assert summary.degraded_achieved_rps == pytest.approx(9.0)
+    assert summary.degraded_minus_normal_rps == pytest.approx(-1.0)
+    assert summary.degraded_over_normal_ratio == pytest.approx(0.9)
+    assert summary.recovery_minus_normal_rps == pytest.approx(0.0)
+    assert summary.scheduler_valid and summary.concurrency_valid
+    assert summary.rate_name == "medium" and summary.profile == "latency-only"
+    assert summary.run == 1
+
+
+def test_scheduler_gate_failure_is_not_preserved(tmp_path: Path):
+    rows = good_rows()
+    rows[0]["scheduler_max_lateness_ms"] = 99.0
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.classification == NOT_PRESERVED
+    assert summary.scheduler_valid is False
+    assert any("lateness" in reason for reason in summary.reasons)
+
+
+def test_concurrency_saturation_is_not_preserved(tmp_path: Path):
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, good_rows())
+    summary = analyze_source_run(path, windows_per_phase=2, concurrency_saturated=True)
+    assert summary.classification == NOT_PRESERVED
+    assert summary.concurrency_valid is False
+
+
+def test_inconsistent_offered_rate_is_invalid(tmp_path: Path):
+    rows = good_rows()
+    rows[-1]["offered_request_rate_rps"] = 16.0
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.classification == INVALID
+    assert summary.offered_rate_consistent is False
+
+
+def test_wrong_window_counts_are_invalid(tmp_path: Path):
+    rows = good_rows()[:-1]
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    assert analyze_source_run(path, windows_per_phase=2).classification == INVALID
+
+
+def test_fault_metadata_mismatch_is_invalid(tmp_path: Path):
+    rows = good_rows(profile="error-only")
+    rows[2]["fault_latency_ms"] = 500.0
+    path = write_source_run(tmp_path, "medium", "error-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.classification == INVALID
+    assert any("fault" in reason for reason in summary.reasons)
+
+
+def test_malformed_rows_are_invalid(tmp_path: Path):
+    path = write_source_run(tmp_path, "medium", "combined", 1, good_rows(profile="combined"))
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("{not json}\n")
+    assert analyze_source_run(path, windows_per_phase=2).classification == INVALID
+
+
+def test_campaign_aggregates_by_rate_and_profile(tmp_path: Path):
+    for rate in ("low", "medium", "high"):
+        for profile in ("latency-only", "error-only", "combined"):
+            offered = {"low": 5.0, "medium": 10.0, "high": 16.0}[rate]
+            rows = good_rows(profile=profile)
+            for item in rows:
+                item["offered_request_rate_rps"] = offered
+                item["scheduler_max_lateness_ms"] = 1.0
+                item["scheduler_mean_lateness_ms"] = 0.5
+            write_source_run(tmp_path, rate, profile, 1, rows)
+    report = analyze_campaign(tmp_path, windows_per_phase=2)
+    assert report["inventory"]["source_runs"] == 9
+    assert report["inventory"]["windows"] == 54
+    assert report["inventory"]["normal_windows"] == 18
+    assert report["classification_counts"][PRESERVED] == 9
+    assert set(report["by_workload_rate"]) == {"low", "medium", "high"}
+    assert set(report["by_fault_profile"]) == {"latency-only", "error-only", "combined"}
+    assert report["by_workload_rate"]["low"]["offered_request_rate_rps"] == [5.0]
+    assert len(discover_source_runs(tmp_path)) == 9
+
+
+def test_main_writes_report_and_fails_on_missing_input(tmp_path: Path):
+    write_source_run(tmp_path, "medium", "latency-only", 1, good_rows())
+    report_path = tmp_path / "out" / "rate-preservation.json"
+    code = main(
+        [
+            "--input-dir",
+            str(tmp_path),
+            "--report",
+            str(report_path),
+            "--windows-per-phase",
+            "2",
+        ]
+    )
+    assert code == 0
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    assert payload["inventory"]["source_runs"] == 1
+    assert main(["--input-dir", str(tmp_path / "missing"), "--report", str(report_path)]) == 1

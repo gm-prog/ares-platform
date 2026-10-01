@@ -1,0 +1,323 @@
+"""Phase 0.19 analysis: did the open-loop campaign hold offered workload constant?
+
+This script answers only the experiment-quality question. It does not evaluate,
+train, tune, or score the detector.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+import json
+from pathlib import Path
+import sys
+from typing import Any, Sequence
+
+try:
+    from payment_telemetry import load_observations_detailed
+    from run_rate_preserved_fault_campaign import (
+        FAULT_PROFILES,
+        RATES,
+        WINDOWS_PER_PHASE,
+        scheduler_gate_ms,
+    )
+except ModuleNotFoundError:  # Importable as scripts.analyze_phase_0_19_...
+    from scripts.payment_telemetry import load_observations_detailed
+    from scripts.run_rate_preserved_fault_campaign import (
+        FAULT_PROFILES,
+        RATES,
+        WINDOWS_PER_PHASE,
+        scheduler_gate_ms,
+    )
+
+PHASES = ("normal", "degraded", "recovery")
+PRESERVED = "PRESERVED"
+NOT_PRESERVED = "NOT_PRESERVED"
+INVALID = "INVALID"
+
+
+@dataclass(frozen=True)
+class SourceRunSummary:
+    source: str
+    rate_name: str
+    profile: str
+    run: int
+    offered_request_rate_rps: float | None
+    windows: int
+    normal_windows: int
+    degraded_windows: int
+    recovery_windows: int
+    normal_achieved_rps: float | None
+    degraded_achieved_rps: float | None
+    recovery_achieved_rps: float | None
+    degraded_minus_normal_rps: float | None
+    recovery_minus_normal_rps: float | None
+    degraded_over_normal_ratio: float | None
+    recovery_over_normal_ratio: float | None
+    mean_lateness_ms: float | None
+    max_lateness_ms: float | None
+    scheduler_gate_ms: float | None
+    scheduler_valid: bool
+    concurrency_valid: bool
+    offered_rate_consistent: bool
+    classification: str
+    reasons: tuple[str, ...]
+
+
+def _mean(values: Sequence[float]) -> float | None:
+    return sum(values) / len(values) if values else None
+
+
+def analyze_source_run(
+    path: Path,
+    *,
+    windows_per_phase: int = WINDOWS_PER_PHASE,
+    expected_rate_rps: float | None = None,
+    concurrency_saturated: bool = False,
+) -> SourceRunSummary:
+    """Classify one source/run as PRESERVED, NOT_PRESERVED, or INVALID."""
+    rate_name = path.parent.parent.name
+    profile = path.parent.name
+    try:
+        run = int(path.stem.split("-")[-1])
+    except ValueError:
+        run = 0
+    rows, issues, _blank = load_observations_detailed(path)
+    observations = [row.observation for row in rows]
+    reasons: list[str] = []
+    if issues:
+        reasons.append(f"{len(issues)} malformed telemetry rows")
+
+    by_phase = {phase: [o for o in observations if o.experiment_phase == phase] for phase in PHASES}
+    counts = {phase: len(items) for phase, items in by_phase.items()}
+    if any(count != windows_per_phase for count in counts.values()):
+        reasons.append(f"unexpected window counts {counts}")
+
+    offered_values = {
+        o.offered_request_rate_rps for o in observations if o.offered_request_rate_rps
+    }
+    offered = next(iter(offered_values)) if len(offered_values) == 1 else None
+    offered_consistent = len(offered_values) == 1
+    if not offered_consistent:
+        reasons.append(f"offered rate not constant across phases: {sorted(offered_values)}")
+    if expected_rate_rps is not None and offered is not None and offered != expected_rate_rps:
+        reasons.append(f"offered rate {offered} does not match expected {expected_rate_rps}")
+
+    fault_ok = True
+    if profile in FAULT_PROFILES:
+        latency_ms, error_rate_pct = FAULT_PROFILES[profile]
+        for observation in observations:
+            expected = (
+                (latency_ms, error_rate_pct)
+                if observation.experiment_phase == "degraded"
+                else (0.0, 0.0)
+            )
+            actual = (observation.fault_latency_ms, observation.fault_error_rate_pct)
+            if actual != expected:
+                fault_ok = False
+        if not fault_ok:
+            reasons.append("configured fault metadata does not match the profile")
+
+    def achieved(phase: str) -> float | None:
+        return _mean(
+            [
+                o.request_count / o.window_seconds
+                for o in by_phase[phase]
+                if o.window_seconds > 0
+            ]
+        )
+
+    normal_rps = achieved("normal")
+    degraded_rps = achieved("degraded")
+    recovery_rps = achieved("recovery")
+    lateness_mean = _mean(
+        [o.scheduler_mean_lateness_ms for o in observations if o.scheduler_mean_lateness_ms is not None]
+    )
+    lateness_max_values = [
+        o.scheduler_max_lateness_ms for o in observations if o.scheduler_max_lateness_ms is not None
+    ]
+    lateness_max = max(lateness_max_values) if lateness_max_values else None
+    gate = scheduler_gate_ms(offered) if offered else None
+
+    scheduler_valid = bool(
+        gate is not None
+        and lateness_max is not None
+        and lateness_mean is not None
+        and lateness_max <= gate
+        and lateness_mean <= gate
+    )
+    if gate is not None and not scheduler_valid:
+        reasons.append(
+            f"scheduler lateness exceeds gate ({lateness_max} ms max vs {gate} ms gate)"
+        )
+    concurrency_valid = not concurrency_saturated
+    if concurrency_saturated:
+        reasons.append("concurrency saturation observed")
+
+    integrity_ok = (
+        not issues
+        and all(count == windows_per_phase for count in counts.values())
+        and offered_consistent
+        and fault_ok
+    )
+    if not integrity_ok:
+        classification = INVALID
+    elif scheduler_valid and concurrency_valid:
+        classification = PRESERVED
+    else:
+        classification = NOT_PRESERVED
+
+    def delta(value: float | None) -> float | None:
+        if value is None or normal_rps is None:
+            return None
+        return value - normal_rps
+
+    def ratio(value: float | None) -> float | None:
+        if value is None or not normal_rps:
+            return None
+        return value / normal_rps
+
+    return SourceRunSummary(
+        source=path.as_posix(),
+        rate_name=rate_name,
+        profile=profile,
+        run=run,
+        offered_request_rate_rps=offered,
+        windows=len(observations),
+        normal_windows=counts["normal"],
+        degraded_windows=counts["degraded"],
+        recovery_windows=counts["recovery"],
+        normal_achieved_rps=normal_rps,
+        degraded_achieved_rps=degraded_rps,
+        recovery_achieved_rps=recovery_rps,
+        degraded_minus_normal_rps=delta(degraded_rps),
+        recovery_minus_normal_rps=delta(recovery_rps),
+        degraded_over_normal_ratio=ratio(degraded_rps),
+        recovery_over_normal_ratio=ratio(recovery_rps),
+        mean_lateness_ms=lateness_mean,
+        max_lateness_ms=lateness_max,
+        scheduler_gate_ms=gate,
+        scheduler_valid=scheduler_valid,
+        concurrency_valid=concurrency_valid,
+        offered_rate_consistent=offered_consistent,
+        classification=classification,
+        reasons=tuple(reasons),
+    )
+
+
+def discover_source_runs(root: Path) -> list[Path]:
+    return sorted(root.glob("*/*/independent-*.jsonl"))
+
+
+def analyze_campaign(root: Path, *, windows_per_phase: int = WINDOWS_PER_PHASE) -> dict[str, Any]:
+    """Summarize every source/run plus rate and fault-profile level aggregates."""
+    sources = discover_source_runs(root)
+    if not sources:
+        raise FileNotFoundError(f"no Phase 0.19 source/run files under {root}")
+    summaries = [
+        analyze_source_run(
+            path,
+            windows_per_phase=windows_per_phase,
+            expected_rate_rps=RATES.get(path.parent.parent.name),
+        )
+        for path in sources
+    ]
+
+    def group(key: str) -> dict[str, Any]:
+        groups: dict[str, list[SourceRunSummary]] = {}
+        for summary in summaries:
+            groups.setdefault(getattr(summary, key), []).append(summary)
+        output = {}
+        for name, items in sorted(groups.items()):
+            output[name] = {
+                "source_runs": len(items),
+                "preserved": sum(1 for i in items if i.classification == PRESERVED),
+                "not_preserved": sum(1 for i in items if i.classification == NOT_PRESERVED),
+                "invalid": sum(1 for i in items if i.classification == INVALID),
+                "offered_request_rate_rps": sorted(
+                    {i.offered_request_rate_rps for i in items if i.offered_request_rate_rps}
+                ),
+                "mean_normal_achieved_rps": _mean(
+                    [i.normal_achieved_rps for i in items if i.normal_achieved_rps is not None]
+                ),
+                "mean_degraded_achieved_rps": _mean(
+                    [i.degraded_achieved_rps for i in items if i.degraded_achieved_rps is not None]
+                ),
+                "mean_recovery_achieved_rps": _mean(
+                    [i.recovery_achieved_rps for i in items if i.recovery_achieved_rps is not None]
+                ),
+                "mean_degraded_minus_normal_rps": _mean(
+                    [
+                        i.degraded_minus_normal_rps
+                        for i in items
+                        if i.degraded_minus_normal_rps is not None
+                    ]
+                ),
+                "mean_degraded_over_normal_ratio": _mean(
+                    [
+                        i.degraded_over_normal_ratio
+                        for i in items
+                        if i.degraded_over_normal_ratio is not None
+                    ]
+                ),
+                "max_scheduler_lateness_ms": max(
+                    [i.max_lateness_ms for i in items if i.max_lateness_ms is not None],
+                    default=None,
+                ),
+                "scheduler_valid_source_runs": sum(1 for i in items if i.scheduler_valid),
+                "concurrency_valid_source_runs": sum(1 for i in items if i.concurrency_valid),
+            }
+        return output
+
+    return {
+        "root": root.as_posix(),
+        "inventory": {
+            "source_runs": len(summaries),
+            "windows": sum(i.windows for i in summaries),
+            "normal_windows": sum(i.normal_windows for i in summaries),
+            "degraded_windows": sum(i.degraded_windows for i in summaries),
+            "recovery_windows": sum(i.recovery_windows for i in summaries),
+        },
+        "classification_counts": {
+            PRESERVED: sum(1 for i in summaries if i.classification == PRESERVED),
+            NOT_PRESERVED: sum(1 for i in summaries if i.classification == NOT_PRESERVED),
+            INVALID: sum(1 for i in summaries if i.classification == INVALID),
+        },
+        "by_workload_rate": group("rate_name"),
+        "by_fault_profile": group("profile"),
+        "source_runs": [asdict(summary) for summary in summaries],
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input-dir", type=Path, default=Path("data/telemetry/phase-0.19"))
+    parser.add_argument(
+        "--report", type=Path, default=Path("data/telemetry/training/phase-0.19/rate-preservation.json")
+    )
+    parser.add_argument("--windows-per-phase", type=int, default=WINDOWS_PER_PHASE)
+    args = parser.parse_args(argv)
+
+    try:
+        report = analyze_campaign(args.input_dir, windows_per_phase=args.windows_per_phase)
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        print(f"Phase 0.19 analysis failed: {exc}", file=sys.stderr)
+        return 1
+
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"Report: {args.report.as_posix()}")
+    print(json.dumps(report["inventory"], indent=2))
+    print(json.dumps(report["classification_counts"], indent=2))
+    for name, stats in report["by_workload_rate"].items():
+        print(
+            f"{name}: offered={stats['offered_request_rate_rps']} "
+            f"normal={stats['mean_normal_achieved_rps']} "
+            f"degraded={stats['mean_degraded_achieved_rps']} "
+            f"max_lateness_ms={stats['max_scheduler_lateness_ms']}"
+        )
+    return 0 if report["classification_counts"][INVALID] == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

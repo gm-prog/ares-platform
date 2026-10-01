@@ -1,0 +1,439 @@
+"""Unit tests for the Phase 0.19 open-loop rate-preserved fault campaign."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from scripts.payment_telemetry import TelemetryObservation, load_observations_detailed
+from scripts.run_rate_preserved_fault_campaign import (
+    DEFAULT_CONCURRENCY,
+    FAULT_PROFILES,
+    RATES,
+    CampaignError,
+    FaultResetError,
+    PaymentClient,
+    build_observation,
+    ensure_absent_outputs,
+    planned_start_offsets,
+    preflight,
+    reset_faults,
+    run_campaign,
+    run_open_loop_window,
+    run_source_run,
+    scheduler_gate_ms,
+    source_run_path,
+    validate_parameters,
+)
+
+
+class FakeResponse:
+    def __init__(self, status_code: int = 200, payload: dict | None = None) -> None:
+        self.status_code = status_code
+        self._payload = payload or {}
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class FakeClient:
+    """Async payment/anomaly stand-in; never touches Docker or the network."""
+
+    def __init__(self, *, latency_s: float = 0.0, fail_every: int | None = None) -> None:
+        self.fault_config = {"inject_latency_ms": 0.0, "error_rate_pct": 0.0}
+        self.configure_calls: list[dict] = []
+        self.pay_calls = 0
+        self.max_in_flight = 0
+        self._in_flight = 0
+        self.latency_s = latency_s
+        self.fail_every = fail_every
+        self.closed = False
+
+    async def get(self, url: str, timeout: float = 5.0) -> FakeResponse:
+        if url.endswith("/healthz"):
+            return FakeResponse(200, {"status": "healthy"})
+        if url.endswith("/api/v1/faults/config"):
+            return FakeResponse(200, dict(self.fault_config))
+        raise AssertionError(f"unexpected GET {url}")
+
+    async def post(self, url: str, json: dict, timeout: float = 5.0) -> FakeResponse:
+        if url.endswith("/api/v1/faults/configure"):
+            self.fault_config = dict(json)
+            self.configure_calls.append(dict(json))
+            return FakeResponse(200, dict(self.fault_config))
+        if url.endswith("/api/v1/pay"):
+            self.pay_calls += 1
+            index = self.pay_calls
+            self._in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self._in_flight)
+            try:
+                delay = self.latency_s + self.fault_config["inject_latency_ms"] / 1000.0
+                if delay:
+                    await asyncio.sleep(delay)
+            finally:
+                self._in_flight -= 1
+            if self.fail_every and index % self.fail_every == 0:
+                return FakeResponse(500)
+            return FakeResponse(200, {"status": "SUCCESS"})
+        raise AssertionError(f"unexpected POST {url}")
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def test_planned_start_offsets_are_deterministic_and_fixed_rate():
+    assert planned_start_offsets(5.0, 5.0) == tuple(i / 5.0 for i in range(25))
+    assert len(planned_start_offsets(10.0, 5.0)) == 50
+    assert len(planned_start_offsets(16.0, 5.0)) == 80
+    offsets = planned_start_offsets(16.0, 5.0)
+    gaps = {round(b - a, 9) for a, b in zip(offsets, offsets[1:])}
+    assert gaps == {round(1 / 16.0, 9)}
+
+
+def test_planned_start_offsets_reject_invalid_parameters():
+    for rate, duration in ((0.0, 5.0), (-1.0, 5.0), (float("nan"), 5.0), (5.0, 0.0)):
+        with pytest.raises(ValueError):
+            planned_start_offsets(rate, duration)
+
+
+def test_scheduler_gate_is_ten_percent_of_inter_arrival_period():
+    assert scheduler_gate_ms(5.0) == pytest.approx(20.0)
+    assert scheduler_gate_ms(10.0) == pytest.approx(10.0)
+    assert scheduler_gate_ms(16.0) == pytest.approx(6.25)
+
+
+def test_scheduler_uses_injected_monotonic_clock_and_does_not_wait_for_responses():
+    """Slow responses must not delay later scheduled arrivals (open-loop)."""
+    now = {"t": 1000.0}
+    slept: list[float] = []
+
+    def clock() -> float:
+        return now["t"]
+
+    async def sleep(delay: float) -> None:
+        slept.append(delay)
+        await asyncio.sleep(0)  # Let already-scheduled requests start.
+        now["t"] += delay
+
+    started: list[float] = []
+
+    async def send_request(index: int) -> bool:
+        started.append(now["t"])
+        await asyncio.sleep(0)  # In flight across scheduler iterations.
+        return True
+
+    result = asyncio.run(
+        run_open_loop_window(
+            send_request=send_request,
+            target_rate_rps=10.0,
+            window_duration_seconds=1.0,
+            concurrency=16,
+            clock=clock,
+            sleep=sleep,
+        )
+    )
+    assert result.planned_request_starts == 10
+    assert result.request_count == 10
+    assert slept == pytest.approx([0.1] * 9)
+    assert result.max_lateness_ms == pytest.approx(0.0)
+    assert result.mean_lateness_ms == pytest.approx(0.0)
+    assert result.offered_request_rate_rps == 10.0
+
+
+def test_scheduler_lateness_normalizes_negative_noise_and_measures_delay():
+    now = {"t": 0.0}
+
+    def clock() -> float:
+        return now["t"]
+
+    async def sleep(delay: float) -> None:
+        await asyncio.sleep(0)
+        now["t"] += delay + 0.05  # Oversleep: 50 ms of lateness per arrival.
+
+    async def send_request(index: int) -> bool:
+        return True
+
+    result = asyncio.run(
+        run_open_loop_window(
+            send_request=send_request,
+            target_rate_rps=10.0,
+            window_duration_seconds=0.5,
+            concurrency=8,
+            clock=clock,
+            sleep=sleep,
+        )
+    )
+    assert result.max_lateness_ms > scheduler_gate_ms(10.0)
+    assert result.mean_lateness_ms >= 0.0
+    assert min(a.lateness_ms for a in result.attempts) >= 0.0
+
+
+def test_bounded_concurrency_limits_in_flight_requests_and_flags_saturation():
+    client = FakeClient(latency_s=0.2)
+    payment = PaymentClient(client, "http://payment")
+    result = asyncio.run(
+        run_open_loop_window(
+            send_request=payment.pay,
+            target_rate_rps=50.0,
+            window_duration_seconds=0.4,
+            concurrency=3,
+        )
+    )
+    assert client.max_in_flight <= 3
+    assert result.concurrency_saturation_events > 0
+    assert result.request_count == 20
+
+
+def test_window_awaits_outstanding_requests_and_records_errors():
+    client = FakeClient(latency_s=0.02, fail_every=2)
+    payment = PaymentClient(client, "http://payment")
+    result = asyncio.run(
+        run_open_loop_window(
+            send_request=payment.pay,
+            target_rate_rps=20.0,
+            window_duration_seconds=0.5,
+            concurrency=DEFAULT_CONCURRENCY,
+        )
+    )
+    assert result.request_count == 10
+    assert result.error_count == 5
+    assert result.window_seconds > 0
+    assert result.achieved_request_rate_rps == pytest.approx(
+        result.request_count / result.window_seconds
+    )
+
+
+def test_transport_exceptions_count_as_errors():
+    async def send_request(index: int) -> bool:
+        raise RuntimeError("connection reset")
+
+    result = asyncio.run(
+        run_open_loop_window(
+            send_request=send_request,
+            target_rate_rps=10.0,
+            window_duration_seconds=0.3,
+            concurrency=8,
+        )
+    )
+    assert result.request_count == 3
+    assert result.error_count == 3
+
+
+def test_build_observation_carries_offered_rate_metadata_and_achieved_rate():
+    client = FakeClient()
+    payment = PaymentClient(client, "http://payment")
+    window = asyncio.run(
+        run_open_loop_window(
+            send_request=payment.pay,
+            target_rate_rps=10.0,
+            window_duration_seconds=0.5,
+            concurrency=8,
+        )
+    )
+    observation = build_observation(
+        window=window,
+        experiment_phase="degraded",
+        fault_latency_ms=500.0,
+        fault_error_rate_pct=50.0,
+    )
+    assert observation.offered_request_rate_rps == 10.0
+    assert observation.scheduler_mean_lateness_ms is not None
+    assert observation.scheduler_max_lateness_ms is not None
+    assert observation.request_count == window.request_count
+    achieved = observation.request_count / observation.window_seconds
+    assert achieved == pytest.approx(window.achieved_request_rate_rps)
+    assert observation.detector_evaluated is False
+    assert observation.fault_latency_ms == 500.0
+
+
+def test_fault_profile_mapping_is_fixed():
+    assert FAULT_PROFILES == {
+        "latency-only": (500.0, 0.0),
+        "error-only": (0.0, 50.0),
+        "combined": (500.0, 50.0),
+    }
+    assert RATES == {"low": 5.0, "medium": 10.0, "high": 16.0}
+
+
+def test_source_run_naming_is_deterministic(tmp_path: Path):
+    path = source_run_path(tmp_path, "medium", "latency-only", 3)
+    assert path == tmp_path / "medium" / "latency-only" / "independent-03.jsonl"
+    with pytest.raises(ValueError):
+        source_run_path(tmp_path, "huge", "latency-only", 1)
+    with pytest.raises(ValueError):
+        source_run_path(tmp_path, "low", "cpu-only", 1)
+
+
+def test_refuses_to_overwrite_non_empty_outputs(tmp_path: Path):
+    existing = tmp_path / "independent-01.jsonl"
+    existing.write_text("{}\n", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        ensure_absent_outputs([existing])
+    empty = tmp_path / "independent-02.jsonl"
+    empty.touch()
+    ensure_absent_outputs([empty])
+
+
+def test_validate_parameters_rejects_invalid_configuration():
+    good = dict(
+        rates=[5.0],
+        window_duration=5.0,
+        windows_per_phase=8,
+        runs_per_profile=3,
+        concurrency=64,
+    )
+    validate_parameters(**good)
+    for bad in (
+        {"rates": []},
+        {"rates": [0.0]},
+        {"window_duration": 0.0},
+        {"windows_per_phase": 0},
+        {"runs_per_profile": 0},
+        {"concurrency": 0},
+    ):
+        with pytest.raises(ValueError):
+            validate_parameters(**{**good, **bad})
+
+
+def test_preflight_rejects_non_zero_initial_faults():
+    client = FakeClient()
+    client.fault_config = {"inject_latency_ms": 500.0, "error_rate_pct": 0.0}
+    payment = PaymentClient(client, "http://payment")
+
+    async def anomaly_health() -> None:
+        return None
+
+    with pytest.raises(CampaignError):
+        asyncio.run(preflight(payment=payment, anomaly_health=anomaly_health))
+
+
+def test_reset_faults_reports_failure_prominently():
+    class BrokenClient(FakeClient):
+        async def post(self, url: str, json: dict, timeout: float = 5.0):
+            if url.endswith("/api/v1/faults/configure"):
+                raise RuntimeError("service unreachable")
+            return await super().post(url, json, timeout)
+
+    payment = PaymentClient(BrokenClient(), "http://payment")
+    with pytest.raises(FaultResetError):
+        asyncio.run(reset_faults(payment))
+
+
+def test_source_run_writes_phases_and_resets_faults(tmp_path: Path):
+    client = FakeClient(latency_s=0.001)
+    payment = PaymentClient(client, "http://payment")
+    output = source_run_path(tmp_path, "low", "combined", 1)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    result = asyncio.run(
+        run_source_run(
+            payment=payment,
+            output=output,
+            target_rate_rps=20.0,
+            profile="combined",
+            windows_per_phase=2,
+            window_duration_seconds=0.2,
+            concurrency=16,
+        )
+    )
+    rows, issues, _blank = load_observations_detailed(output)
+    observations = [row.observation for row in rows]
+    assert not issues
+    assert result["windows"] == 6
+    assert [o.experiment_phase for o in observations] == [
+        "normal",
+        "normal",
+        "degraded",
+        "degraded",
+        "recovery",
+        "recovery",
+    ]
+    degraded = [o for o in observations if o.experiment_phase == "degraded"]
+    assert all(o.fault_latency_ms == 500.0 for o in degraded)
+    assert all(o.fault_error_rate_pct == 50.0 for o in degraded)
+    assert all(o.offered_request_rate_rps == 20.0 for o in observations)
+    assert client.fault_config == {"inject_latency_ms": 0.0, "error_rate_pct": 0.0}
+
+
+def test_source_run_resets_faults_when_a_window_fails(tmp_path: Path):
+    class FailingClient(FakeClient):
+        async def post(self, url: str, json: dict, timeout: float = 5.0):
+            if url.endswith("/api/v1/pay") and self.fault_config["inject_latency_ms"]:
+                raise KeyboardInterrupt("interrupted mid-campaign")
+            return await super().post(url, json, timeout)
+
+    client = FailingClient()
+    payment = PaymentClient(client, "http://payment")
+    output = tmp_path / "high" / "latency-only" / "independent-01.jsonl"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(BaseException):
+        asyncio.run(
+            run_source_run(
+                payment=payment,
+                output=output,
+                target_rate_rps=10.0,
+                profile="latency-only",
+                windows_per_phase=1,
+                window_duration_seconds=0.2,
+                concurrency=8,
+            )
+        )
+    assert client.fault_config == {"inject_latency_ms": 0.0, "error_rate_pct": 0.0}
+
+
+def test_campaign_matrix_creates_one_file_per_source_run(tmp_path: Path):
+    client = FakeClient()
+    results = asyncio.run(
+        run_campaign(
+            output_dir=tmp_path,
+            rate_names=["low", "medium"],
+            profiles=["latency-only", "error-only"],
+            runs_per_profile=2,
+            windows_per_phase=1,
+            window_duration_seconds=0.2,
+            concurrency=8,
+            client_factory=lambda: client,
+            progress=lambda message: None,
+        )
+    )
+    assert len(results) == 8
+    files = sorted(p.as_posix() for p in tmp_path.glob("*/*/independent-*.jsonl"))
+    assert len(files) == 8
+    assert client.closed is True
+    assert client.fault_config == {"inject_latency_ms": 0.0, "error_rate_pct": 0.0}
+
+
+def test_jsonl_rows_stay_schema_compatible_with_earlier_phases(tmp_path: Path):
+    """New metadata is optional, so legacy rows without it remain loadable."""
+    legacy = {
+        "timestamp": "2026-01-01T00:00:00Z",
+        "service": "payment_service",
+        "window_seconds": 2.0,
+        "request_count": 10,
+        "error_count": 1,
+        "error_rate_pct": 10.0,
+        "avg_latency_ms": 12.0,
+        "avg_success_latency_ms": 11.0,
+        "avg_error_latency_ms": 20.0,
+        "cpu_usage_pct": 5.0,
+        "packet_loss_pct": None,
+        "fault_latency_ms": 0.0,
+        "fault_error_rate_pct": 0.0,
+        "detector_evaluated": False,
+        "detector_result": None,
+        "detector_skip_reason": "pending",
+        "experiment_phase": "normal",
+    }
+    path = tmp_path / "legacy.jsonl"
+    path.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    rows, issues, _blank = load_observations_detailed(path)
+    assert not issues
+    assert rows[0].observation.offered_request_rate_rps is None
+    assert rows[0].observation.scheduler_mean_lateness_ms is None
+    assert TelemetryObservation.model_validate(legacy).scheduler_max_lateness_ms is None
