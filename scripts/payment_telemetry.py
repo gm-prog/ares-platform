@@ -58,6 +58,13 @@ class TelemetryObservation(BaseModel):
     concurrency_saturation_events: int | None = Field(default=None, ge=0)
     event_loop_lag_mean_ms: float | None = Field(default=None, ge=0)
     event_loop_lag_max_ms: float | None = Field(default=None, ge=0)
+    # Phase 0.19.3 scheduler-tail diagnostics: separate the deadline wait from
+    # event-loop task dispatch. Optional and null by default; experiment
+    # diagnostics only, never detector features.
+    scheduler_wait_overshoot_mean_ms: float | None = Field(default=None, ge=0)
+    scheduler_wait_overshoot_max_ms: float | None = Field(default=None, ge=0)
+    scheduler_dispatch_delay_mean_ms: float | None = Field(default=None, ge=0)
+    scheduler_dispatch_delay_max_ms: float | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def validate_counts_and_detector_result(self) -> TelemetryObservation:
@@ -290,6 +297,10 @@ def load_observations_detailed(
         "concurrency_saturation_events",
         "event_loop_lag_mean_ms",
         "event_loop_lag_max_ms",
+        "scheduler_wait_overshoot_mean_ms",
+        "scheduler_wait_overshoot_max_ms",
+        "scheduler_dispatch_delay_mean_ms",
+        "scheduler_dispatch_delay_max_ms",
     }
     with Path(path).open("r", encoding="utf-8") as source:
         for line_number, line in enumerate(source, start=1):

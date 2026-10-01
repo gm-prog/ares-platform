@@ -672,3 +672,171 @@ def test_jsonl_rows_stay_schema_compatible_with_earlier_phases(tmp_path: Path):
     assert rows[0].observation.concurrency_saturation_events is None
     assert rows[0].observation.event_loop_lag_max_ms is None
     assert TelemetryObservation.model_validate(legacy).scheduler_max_lateness_ms is None
+
+
+# --- Phase 0.19.3 scheduler-tail diagnostics ---------------------------------
+
+
+def test_scheduler_tail_diagnostics_are_disabled_by_default():
+    """Defaults stay null so the diagnostics are strictly opt-in."""
+    client = FakeClient()
+    payment = PaymentClient(client, "http://payment")
+    window = asyncio.run(
+        run_open_loop_window(
+            send_request=payment.pay,
+            target_rate_rps=10.0,
+            window_duration_seconds=0.3,
+            concurrency=8,
+        )
+    )
+    assert window.wait_overshoot_mean_ms is None
+    assert window.wait_overshoot_max_ms is None
+    assert window.dispatch_delay_mean_ms is None
+    assert window.dispatch_delay_max_ms is None
+    assert all(a.wait_overshoot_ms is None for a in window.attempts)
+    assert all(a.dispatch_delay_ms is None for a in window.attempts)
+    observation = build_observation(
+        window=window,
+        experiment_phase="normal",
+        fault_latency_ms=0.0,
+        fault_error_rate_pct=0.0,
+    )
+    assert observation.scheduler_wait_overshoot_mean_ms is None
+    assert observation.scheduler_wait_overshoot_max_ms is None
+    assert observation.scheduler_dispatch_delay_mean_ms is None
+    assert observation.scheduler_dispatch_delay_max_ms is None
+
+
+def test_wait_overshoot_is_measured_from_the_planned_deadline():
+    """Overshoot is the wait-return time minus the deadline, floored at zero."""
+    from scripts.run_rate_preserved_fault_campaign import RequestAttempt
+
+    late = RequestAttempt(
+        index=0,
+        planned_start=10.0,
+        actual_start=10.004,
+        completed_at=10.01,
+        succeeded=True,
+        wait_return=10.003,
+    )
+    assert late.wait_overshoot_ms == pytest.approx(3.0)
+    early = RequestAttempt(
+        index=1,
+        planned_start=10.0,
+        actual_start=10.0,
+        completed_at=10.01,
+        succeeded=True,
+        wait_return=9.9995,
+    )
+    assert early.wait_overshoot_ms == 0.0
+
+
+def test_dispatch_delay_is_measured_from_dispatch_to_task_start():
+    """Dispatch delay isolates event-loop task scheduling from the timing wait."""
+    from scripts.run_rate_preserved_fault_campaign import RequestAttempt
+
+    attempt = RequestAttempt(
+        index=0,
+        planned_start=10.0,
+        actual_start=10.0075,
+        completed_at=10.02,
+        succeeded=True,
+        wait_return=10.0005,
+        dispatch_at=10.001,
+    )
+    assert attempt.dispatch_delay_ms == pytest.approx(6.5)
+    assert attempt.wait_overshoot_ms == pytest.approx(0.5)
+    # The two diagnostics decompose, but never exceed, total lateness.
+    assert attempt.lateness_ms == pytest.approx(7.5)
+
+
+def test_scheduler_tail_diagnostics_are_recorded_and_persisted_when_enabled():
+    client = FakeClient(latency_s=0.01)
+    payment = PaymentClient(client, "http://payment")
+    window = asyncio.run(
+        run_open_loop_window(
+            send_request=payment.pay,
+            target_rate_rps=20.0,
+            window_duration_seconds=0.4,
+            concurrency=16,
+            diagnose_scheduler_tail=True,
+        )
+    )
+    assert window.request_count == 8
+    assert window.wait_overshoot_max_ms is not None
+    assert window.dispatch_delay_max_ms is not None
+    assert window.wait_overshoot_max_ms >= window.wait_overshoot_mean_ms >= 0.0
+    assert window.dispatch_delay_max_ms >= window.dispatch_delay_mean_ms >= 0.0
+    observation = build_observation(
+        window=window,
+        experiment_phase="normal",
+        fault_latency_ms=0.0,
+        fault_error_rate_pct=0.0,
+    )
+    assert observation.scheduler_wait_overshoot_max_ms == pytest.approx(
+        window.wait_overshoot_max_ms
+    )
+    assert observation.scheduler_dispatch_delay_max_ms == pytest.approx(
+        window.dispatch_delay_max_ms
+    )
+
+
+def test_scheduler_tail_diagnostics_do_not_change_scheduling_behaviour():
+    """Enabling the diagnostics must not alter the deadline grid or results."""
+    def run(enabled: bool):
+        client = FakeClient(latency_s=0.01)
+        payment = PaymentClient(client, "http://payment")
+        return asyncio.run(
+            run_open_loop_window(
+                send_request=payment.pay,
+                target_rate_rps=20.0,
+                window_duration_seconds=0.4,
+                concurrency=16,
+                diagnose_scheduler_tail=enabled,
+            )
+        )
+
+    off, on = run(False), run(True)
+    assert off.request_count == on.request_count == 8
+    assert off.planned_request_starts == on.planned_request_starts
+    assert off.error_count == on.error_count == 0
+    assert off.concurrency_saturation_events == on.concurrency_saturation_events == 0
+
+
+def test_tail_diagnostic_fields_stay_backward_compatible(tmp_path: Path):
+    """Rows written before Phase 0.19.3 still load with null tail diagnostics."""
+    legacy = {
+        "timestamp": "2026-01-01T00:00:00Z",
+        "service": "payment_service",
+        "window_seconds": 5.0,
+        "request_count": 80,
+        "error_count": 0,
+        "error_rate_pct": 0.0,
+        "avg_latency_ms": 12.0,
+        "avg_success_latency_ms": 12.0,
+        "avg_error_latency_ms": None,
+        "cpu_usage_pct": None,
+        "packet_loss_pct": None,
+        "fault_latency_ms": 0.0,
+        "fault_error_rate_pct": 0.0,
+        "detector_evaluated": False,
+        "detector_result": None,
+        "detector_skip_reason": "pending",
+        "experiment_phase": "normal",
+        "offered_request_rate_rps": 16.0,
+        "scheduler_mean_lateness_ms": 0.05,
+        "scheduler_max_lateness_ms": 0.4,
+        "concurrency_saturation_events": 0,
+        "event_loop_lag_mean_ms": 0.3,
+        "event_loop_lag_max_ms": 4.2,
+    }
+    path = tmp_path / "pre-0193.jsonl"
+    path.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    rows, issues, _blank = load_observations_detailed(path)
+    assert not issues
+    observation = rows[0].observation
+    assert observation.event_loop_lag_max_ms == 4.2
+    assert observation.scheduler_wait_overshoot_mean_ms is None
+    assert observation.scheduler_wait_overshoot_max_ms is None
+    assert observation.scheduler_dispatch_delay_mean_ms is None
+    assert observation.scheduler_dispatch_delay_max_ms is None

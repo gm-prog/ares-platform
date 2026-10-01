@@ -84,6 +84,23 @@ class RequestAttempt:
     actual_start: float
     completed_at: float
     succeeded: bool
+    # Phase 0.19.3 scheduler-tail diagnostics (None when not instrumented).
+    wait_return: float | None = None
+    dispatch_at: float | None = None
+
+    @property
+    def wait_overshoot_ms(self) -> float | None:
+        """How late ``wait_until_deadline`` itself returned past the deadline."""
+        if self.wait_return is None:
+            return None
+        return max(0.0, (self.wait_return - self.planned_start) * 1000.0)
+
+    @property
+    def dispatch_delay_ms(self) -> float | None:
+        """Delay between dispatching the task and the task actually starting."""
+        if self.dispatch_at is None:
+            return None
+        return max(0.0, (self.actual_start - self.dispatch_at) * 1000.0)
 
     @property
     def lateness_ms(self) -> float:
@@ -123,6 +140,32 @@ class WindowResult:
         if not self.attempts:
             return 0.0
         return max(a.lateness_ms for a in self.attempts)
+
+    def _diagnostic_stats(self, name: str) -> tuple[float | None, float | None]:
+        values = [
+            value
+            for value in (getattr(a, name) for a in self.attempts)
+            if value is not None
+        ]
+        if not values:
+            return None, None
+        return sum(values) / len(values), max(values)
+
+    @property
+    def wait_overshoot_mean_ms(self) -> float | None:
+        return self._diagnostic_stats("wait_overshoot_ms")[0]
+
+    @property
+    def wait_overshoot_max_ms(self) -> float | None:
+        return self._diagnostic_stats("wait_overshoot_ms")[1]
+
+    @property
+    def dispatch_delay_mean_ms(self) -> float | None:
+        return self._diagnostic_stats("dispatch_delay_ms")[0]
+
+    @property
+    def dispatch_delay_max_ms(self) -> float | None:
+        return self._diagnostic_stats("dispatch_delay_ms")[1]
 
     @property
     def achieved_request_rate_rps(self) -> float | None:
@@ -275,6 +318,7 @@ async def run_open_loop_window(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     fine_wait_seconds: float = FINE_WAIT_SECONDS,
     diagnose_loop_lag: bool = False,
+    diagnose_scheduler_tail: bool = False,
 ) -> WindowResult:
     """Schedule request starts on a fixed deadline grid, independent of responses."""
     offsets = planned_start_offsets(target_rate_rps, window_duration_seconds)
@@ -294,7 +338,12 @@ async def run_open_loop_window(
         probe_task = asyncio.ensure_future(_probe_event_loop_lag(probe_stop))
     window_start = clock()
 
-    async def attempt(index: int, planned_start: float) -> None:
+    async def attempt(
+        index: int,
+        planned_start: float,
+        wait_return: float | None = None,
+        dispatch_at: float | None = None,
+    ) -> None:
         async with semaphore:
             actual_start = clock()
             try:
@@ -309,6 +358,8 @@ async def run_open_loop_window(
                     actual_start=actual_start,
                     completed_at=completed_at,
                     succeeded=bool(succeeded),
+                    wait_return=wait_return,
+                    dispatch_at=dispatch_at,
                 )
             )
 
@@ -328,10 +379,14 @@ async def run_open_loop_window(
             sleep=sleep,
             fine_wait_seconds=fine_wait_seconds,
         )
+        wait_return = clock() if diagnose_scheduler_tail else None
         if in_flight >= concurrency:
             saturation += 1
         in_flight += 1
-        task = asyncio.ensure_future(attempt(index, deadline))
+        dispatch_at = clock() if diagnose_scheduler_tail else None
+        task = asyncio.ensure_future(
+            attempt(index, deadline, wait_return, dispatch_at)
+        )
         task.add_done_callback(track)
         tasks.append(task)
 
@@ -391,6 +446,10 @@ def build_observation(
         concurrency_saturation_events=window.concurrency_saturation_events,
         event_loop_lag_mean_ms=window.event_loop_lag_mean_ms,
         event_loop_lag_max_ms=window.event_loop_lag_max_ms,
+        scheduler_wait_overshoot_mean_ms=window.wait_overshoot_mean_ms,
+        scheduler_wait_overshoot_max_ms=window.wait_overshoot_max_ms,
+        scheduler_dispatch_delay_mean_ms=window.dispatch_delay_mean_ms,
+        scheduler_dispatch_delay_max_ms=window.dispatch_delay_max_ms,
     )
 
 
@@ -458,6 +517,7 @@ async def run_source_run(
     concurrency: int,
     fine_wait_seconds: float = FINE_WAIT_SECONDS,
     diagnose_loop_lag: bool = False,
+    diagnose_scheduler_tail: bool = False,
     quiesce_gc: bool = True,
     progress: Callable[[str], None] = lambda message: None,
 ) -> dict[str, Any]:
@@ -491,6 +551,7 @@ async def run_source_run(
                         concurrency=concurrency,
                         fine_wait_seconds=fine_wait_seconds,
                         diagnose_loop_lag=diagnose_loop_lag,
+                        diagnose_scheduler_tail=diagnose_scheduler_tail,
                     )
                 observation = build_observation(
                     window=window,
@@ -569,6 +630,7 @@ async def run_campaign(
     concurrency: int = DEFAULT_CONCURRENCY,
     fine_wait_seconds: float = FINE_WAIT_SECONDS,
     diagnose_loop_lag: bool = False,
+    diagnose_scheduler_tail: bool = False,
     quiesce_gc: bool = True,
     payment_url: str = "http://127.0.0.1:8002",
     anomaly_url: str = "http://127.0.0.1:8001",
@@ -630,6 +692,7 @@ async def run_campaign(
                     concurrency=concurrency,
                     fine_wait_seconds=fine_wait_seconds,
                     diagnose_loop_lag=diagnose_loop_lag,
+                    diagnose_scheduler_tail=diagnose_scheduler_tail,
                     quiesce_gc=quiesce_gc,
                     progress=progress,
                 )
@@ -664,6 +727,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="record optional event-loop lag diagnostics per window",
     )
     parser.add_argument(
+        "--diagnose-scheduler-tail",
+        action="store_true",
+        help=(
+            "record optional scheduler wait-overshoot and task dispatch-delay "
+            "diagnostics per window"
+        ),
+    )
+    parser.add_argument(
         "--no-gc-quiesce",
         action="store_true",
         help="keep automatic GC running during measured windows",
@@ -686,6 +757,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 concurrency=args.concurrency,
                 fine_wait_seconds=args.fine_wait_ms / 1000.0,
                 diagnose_loop_lag=args.diagnose_loop_lag,
+                diagnose_scheduler_tail=args.diagnose_scheduler_tail,
                 quiesce_gc=not args.no_gc_quiesce,
                 payment_url=args.payment_url,
                 anomaly_url=args.anomaly_url,
