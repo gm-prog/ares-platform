@@ -195,22 +195,28 @@ def ensure_absent_outputs(paths: Iterable[Path]) -> None:
 def quiesced_gc(enabled: bool = True):
     """Collect before a window and suspend automatic GC during it.
 
-    Phase 0.19.2 diagnostics showed every event-loop stall above 3 ms coincided
-    with a generational GC pause (worst 12.6 ms), which is the mechanism behind
-    the rare scheduler max-lateness spikes. Collecting immediately before the
-    window and suspending automatic collection during it moves that pause
-    outside the measured observation instead of hiding it. Collection is always
-    re-enabled, and the 5 s window bounds any garbage accumulation.
+    Phase 0.19.2 diagnostics observed every event-loop stall above 3 ms
+    coinciding with a generational GC pause (worst 12.6 ms), which makes GC a
+    candidate mechanism associated with the rare scheduler max-lateness spikes
+    rather than a proven cause. Collecting immediately before the window and
+    suspending automatic collection during it moves that pause outside the
+    measured observation instead of hiding it. The previous GC state is always
+    restored, and the 5 s window bounds any garbage accumulation.
     """
     if not enabled:
         yield
         return
+    was_enabled = gc.isenabled()
     gc.collect()
     gc.disable()
     try:
         yield
     finally:
-        gc.enable()
+        # Restore the caller's state exactly; never force GC back on.
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
 
 
 async def _probe_event_loop_lag(

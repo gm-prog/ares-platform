@@ -195,19 +195,22 @@ stayed ≈0.1 ms. Those two source-runs remain untouched evidence.
 * **No clock-source mismatch.** `loop.time()` is `time.monotonic()`, and over a
   2 s interval `perf_counter` and `loop.time()` differed by 0.0002 ms. Switching
   the scheduler to `loop.call_at()` was therefore *not* justified.
-* **Event-loop stalls coincide with GC pauses.** A 5 ms-cadence loop-lag probe
+* **Event-loop stalls coincided with GC pauses (candidate mechanism).** A 5 ms-cadence loop-lag probe
   run against the two failing conditions recorded every stall above 3 ms
   (worst 12.7 ms) occurring inside a generational GC pause — 2 of 2 stalls
   matched a `gc.callbacks` pause, worst pause 12.6 ms, i.e. the same magnitude
   as the observed scheduler spikes. Stalls were rare (~1 per 12 windows), which
-  matches 2 failures across 27 source-runs.
+  is consistent with 2 failures across 27 source-runs. GC is therefore a
+  *candidate mechanism associated with* the observed spikes; the experiment did
+  not prove that GC caused any individual spike.
 * This is **correlational evidence** about event-loop responsiveness, not proof
   of causality for any individual spike.
 
 ### Smallest justified correction
 
 `quiesced_gc()` collects immediately **before** each measured window and
-suspends automatic collection **during** it, always re-enabling in a `finally`.
+suspends automatic collection **during** it, restoring the caller's previous GC
+state in a `finally` (it never force-enables GC that was already off).
 The pause is moved outside the observation rather than hidden; the 5 s window
 bounds accumulation, and `--no-gc-quiesce` opts out. Measured effect at the two
 failing conditions: worst loop lag 12.7 ms → 2.3 ms. The open-loop model,
@@ -220,10 +223,11 @@ hybrid coarse/fine wait, fine window (20 ms), concurrency limit (64), and the
   `event_loop_lag_max_ms` per window (off by default).
 * `concurrency_saturation_events` is now **persisted per window**, closing a real
   evidence gap: the analyzer previously could not derive `concurrency_valid`
-  from telemetry and relied on a caller argument defaulting to `False`. It now
-  reads persisted counts and marks a source-run NOT_PRESERVED when any count is
-  non-zero; legacy rows lacking the field stay loadable and fall back to the
-  caller hint.
+  from telemetry and relied on a caller argument defaulting to `False`. The
+  evidence policy now fails closed — all values missing: legacy dataset, caller
+  hint allowed; all values present: telemetry is authoritative and any non-zero
+  count gives NOT_PRESERVED; mixed present/missing: `INVALID`, since partial
+  evidence must never be silently discarded.
 * All three fields are optional, null-defaulting experiment metadata — never
   detector features.
 

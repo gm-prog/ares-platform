@@ -112,11 +112,13 @@ def test_scheduler_gate_failure_is_not_preserved(tmp_path: Path):
     assert any("lateness" in reason for reason in summary.reasons)
 
 
-def test_concurrency_saturation_is_not_preserved(tmp_path: Path):
+def test_complete_persisted_evidence_overrides_the_caller_hint(tmp_path: Path):
+    """With full persisted evidence the telemetry is authoritative, not the hint."""
     path = write_source_run(tmp_path, "medium", "latency-only", 1, good_rows())
     summary = analyze_source_run(path, windows_per_phase=2, concurrency_saturated=True)
-    assert summary.classification == NOT_PRESERVED
-    assert summary.concurrency_valid is False
+    assert summary.concurrency_saturation_events == 0
+    assert summary.concurrency_valid is True
+    assert summary.classification == PRESERVED
 
 
 def test_zero_persisted_saturation_is_concurrency_valid(tmp_path: Path):
@@ -150,6 +152,25 @@ def test_mixed_saturation_counts_are_summed_across_windows(tmp_path: Path):
     assert summary.classification == NOT_PRESERVED
 
 
+def test_mixed_persisted_and_missing_saturation_is_invalid(tmp_path: Path):
+    """Partial concurrency evidence must fail closed, never be discarded."""
+    rows = good_rows()
+    del rows[1]["concurrency_saturation_events"]
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.classification == INVALID
+    assert any("evidence incomplete" in reason for reason in summary.reasons)
+
+
+def test_mixed_evidence_is_invalid_even_when_persisted_values_are_zero(tmp_path: Path):
+    rows = good_rows()
+    for item in rows[:3]:
+        del item["concurrency_saturation_events"]
+    path = write_source_run(tmp_path, "medium", "error-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.classification == INVALID
+
+
 def test_legacy_rows_without_saturation_field_stay_loadable(tmp_path: Path):
     rows = good_rows()
     for item in rows:
@@ -161,6 +182,9 @@ def test_legacy_rows_without_saturation_field_stay_loadable(tmp_path: Path):
     assert summary.concurrency_saturation_events is None
     assert summary.concurrency_valid is True  # unknown, caller hint absent
     assert summary.classification == PRESERVED
+    # Legacy datasets still honour the explicit caller hint.
+    hinted = analyze_source_run(path, windows_per_phase=2, concurrency_saturated=True)
+    assert hinted.classification == NOT_PRESERVED
 
 
 def test_event_loop_lag_is_reported_when_present(tmp_path: Path):

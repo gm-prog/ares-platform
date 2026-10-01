@@ -154,13 +154,29 @@ def analyze_source_run(
         )
     # Phase 0.19.2: concurrency validity is derived from persisted telemetry when
     # present, so it is independently auditable instead of assumed by the caller.
+    # Policy: all None -> legacy fallback; all numeric -> derive from telemetry;
+    # mixed -> INVALID, because partial evidence must never be silently dropped.
     persisted_saturation = [
         o.concurrency_saturation_events
         for o in observations
         if o.concurrency_saturation_events is not None
     ]
+    missing_saturation = sum(
+        1 for o in observations if o.concurrency_saturation_events is None
+    )
+    saturation_evidence_complete = bool(persisted_saturation) and missing_saturation == 0
+    saturation_evidence_mixed = bool(persisted_saturation) and missing_saturation > 0
     saturation_total = sum(persisted_saturation) if persisted_saturation else None
-    concurrency_saturated_observed = bool(saturation_total) or concurrency_saturated
+    if saturation_evidence_mixed:
+        reasons.append(
+            "concurrency saturation evidence incomplete: mixed persisted and "
+            f"missing values ({len(persisted_saturation)} persisted, "
+            f"{missing_saturation} missing)"
+        )
+    if saturation_evidence_complete:
+        concurrency_saturated_observed = bool(saturation_total)
+    else:  # Legacy dataset (all None): fall back to the caller hint only.
+        concurrency_saturated_observed = concurrency_saturated
     concurrency_valid = not concurrency_saturated_observed
     if concurrency_saturated_observed:
         reasons.append(
@@ -177,6 +193,7 @@ def analyze_source_run(
         and all(count == windows_per_phase for count in counts.values())
         and offered_consistent
         and fault_ok
+        and not saturation_evidence_mixed
     )
     if not integrity_ok:
         classification = INVALID

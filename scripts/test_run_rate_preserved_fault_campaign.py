@@ -143,7 +143,7 @@ def test_loop_lag_diagnostic_does_not_prevent_window_completion():
     assert window.window_seconds > 0
 
 
-def test_quiesced_gc_suspends_and_always_restores_collection():
+def test_quiesced_gc_restores_the_previously_enabled_state():
     import gc
 
     assert gc.isenabled()
@@ -151,15 +151,46 @@ def test_quiesced_gc_suspends_and_always_restores_collection():
         assert not gc.isenabled()  # Suspended only inside the measured window.
     assert gc.isenabled()
 
+    with quiesced_gc(False):
+        assert gc.isenabled()  # Opt-out keeps automatic collection running.
+    assert gc.isenabled()
+
+
+def test_quiesced_gc_restores_a_previously_disabled_state():
+    """A caller that had GC off must still have it off afterwards."""
+    import gc
+
+    gc.disable()
+    try:
+        with quiesced_gc(True):
+            assert not gc.isenabled()
+        assert not gc.isenabled()  # Never force-enable the caller's GC.
+
+        with quiesced_gc(False):
+            assert not gc.isenabled()
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
+
+
+def test_quiesced_gc_restores_state_after_an_exception():
+    import gc
+
+    assert gc.isenabled()
     with pytest.raises(RuntimeError):
         with quiesced_gc(True):
             assert not gc.isenabled()
             raise RuntimeError("window failed")
     assert gc.isenabled()  # Restored even when the window raises.
 
-    with quiesced_gc(False):
-        assert gc.isenabled()  # Opt-out keeps automatic collection running.
-    assert gc.isenabled()
+    gc.disable()
+    try:
+        with pytest.raises(RuntimeError):
+            with quiesced_gc(True):
+                raise RuntimeError("window failed")
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
 
 
 def test_window_persists_concurrency_saturation_into_the_observation():
