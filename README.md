@@ -31,6 +31,8 @@ This is a recovered prototype baseline, not a production-ready resilience platfo
 
 ## Payment telemetry collection and replay
 
+The Phase 0.17 workload report includes MEDIUM−LOW, HIGH−MEDIUM, and HIGH−LOW comparisons using one normal mean per eligible source/run before across-run summarization. To separately audit whether existing Phase 0.15 controlled faults coincided with a change in achieved workload, pass those inputs explicitly with `--fault-telemetry data/telemetry/phase-0.15/**/*.jsonl`; profile aggregates weight each eligible source/run once and are descriptive, not causal estimates.
+
 The local collector sends real requests to the payment service and writes one JSONL observation per traffic window under `data/telemetry/`. Run `python scripts/collect_telemetry.py --phase normal` for one explicitly labelled window, or `python scripts/test_pipeline.py` for a one-window normal/degraded/recovery experiment. Both services should be running locally.
 
 For a repeatable campaign, run `python scripts/run_telemetry_campaign.py --windows-per-phase 10 --requests 10 --interval 0.1`. It records 10 normal, 10 degraded (500 ms latency and 50% configured errors), and 10 recovery windows in one JSONL file; request count and interval are configurable. It checks both services, appends through the shared collector, and resets injected faults to zero in a `finally` block. It prints a dataset inventory and refuses to append to a non-empty output file. Add `--payment-url`, `--anomaly-url`, or `--output` to select endpoints or the output path.

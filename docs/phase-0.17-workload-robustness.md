@@ -88,6 +88,18 @@ python scripts/analyze_workload_robustness.py \
 
 The deterministic outputs are `workload-robustness.json` and `workload-robustness.md` under `data/telemetry/training/phase-0.17/` by default. No generation timestamp is added. Input telemetry is never modified.
 
+Normal workload inputs and optional Phase 0.15 fault inputs are separate populations. Supply fault sources explicitly to run the confounding audit:
+
+```bash
+python scripts/analyze_workload_robustness.py \
+  data/telemetry/phase-0.17/**/*.jsonl \
+  --fault-telemetry data/telemetry/phase-0.15/**/*.jsonl
+```
+
+The report includes source/run-weighted pairwise normal comparisons in the fixed order MEDIUM−LOW, HIGH−MEDIUM, HIGH−LOW. For each achieved band, it first calculates one mean per source/run using that source's normal windows, then summarizes eligible source means; it does not pool windows across runs. Latency ratios are omitted when the lower-band source-mean average is zero, and error-rate differences are percentage-point deltas without ratios. These are descriptive workload associations and do not establish causation.
+
+When `--fault-telemetry` is supplied, the separate Phase 0.15 audit compares source-local normal and degraded achieved request-rate distributions. It reports the degraded-minus-normal mean-rate delta, degraded/normal ratio only when the normal mean is nonzero, and median-rate workload-band shifts, grouped by configured fault profile from metadata. Missing or partial profile metadata remains unknown. Each eligible source/profile contributes one effect to profile aggregates, regardless of its window count. A fault coinciding with changed achieved request rate is experimental-design context, not a causal estimate.
+
 ## Report contents
 
 The primary analysis unit remains a source/run; windows are nested observations, not independent experiments.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import hashlib
 from pathlib import Path
 import sys
 
@@ -21,6 +22,8 @@ def make_observation(
     window_seconds=2.0,
     latency=10.0,
     error_rate=0.0,
+    fault_latency=0.0,
+    fault_error_rate=0.0,
 ):
     error_count = round(request_count * error_rate / 100)
     return TelemetryObservation(
@@ -35,8 +38,8 @@ def make_observation(
         avg_error_latency_ms=None,
         cpu_usage_pct=None,
         packet_loss_pct=None,
-        fault_latency_ms=0.0,
-        fault_error_rate_pct=0.0,
+        fault_latency_ms=fault_latency,
+        fault_error_rate_pct=fault_error_rate,
         detector_evaluated=False,
         detector_result=None,
         detector_skip_reason="detector is not ready",
@@ -265,6 +268,266 @@ def test_feature_statistics_by_band(tmp_path):
     assert medium_latency["mean"] == 30.0
     assert report["band_summary"]["LOW"]["avg_latency_ms"]["mean"] == 15.0
     assert report["band_summary"]["LOW"]["source_runs"] == 1
+
+
+def test_pairwise_comparisons_use_unweighted_source_means(tmp_path):
+    low_many = write_source(
+        tmp_path / "low" / "run-01.jsonl",
+        [make_observation(i, request_count=10, window_seconds=2, latency=10) for i in range(8)],
+    )
+    low_one = write_source(
+        tmp_path / "low" / "run-02.jsonl",
+        [make_observation(10, request_count=10, window_seconds=2, latency=110)],
+    )
+    medium = write_source(
+        tmp_path / "medium" / "run-01.jsonl",
+        [make_observation(20, request_count=10, window_seconds=1, latency=50, error_rate=2)],
+    )
+    high = write_source(
+        tmp_path / "high" / "run-01.jsonl",
+        [make_observation(30, request_count=10, window_seconds=0.5, latency=90, error_rate=5)],
+    )
+
+    report = analysis.analyze_workload_robustness([low_many, low_one, medium, high])
+    by_name = {
+        item["comparison"]: item
+        for item in report["pairwise_normal_workload_comparisons"]
+    }
+
+    assert list(by_name) == ["medium_minus_low", "high_minus_medium", "high_minus_low"]
+    medium_low = by_name["medium_minus_low"]["metrics"]
+    # Low band is (10 + 110) / 2 = 60 across source means, not (8*10+110)/9.
+    assert medium_low["avg_latency_ms"]["lower_band"] == 60.0
+    assert medium_low["avg_latency_ms"]["higher_band"] == 50.0
+    assert medium_low["avg_latency_ms"]["delta_ms"] == -10.0
+    assert medium_low["avg_latency_ms"]["ratio"] == pytest.approx(50 / 60)
+    assert medium_low["request_rate_rps"]["delta_rps"] == 5.0
+    assert medium_low["error_rate_pct"]["delta_percentage_points"] == 2.0
+    assert "ratio" not in medium_low["error_rate_pct"]
+    assert by_name["high_minus_medium"]["metrics"]["avg_latency_ms"]["delta_ms"] == 40.0
+    assert by_name["high_minus_low"]["metrics"]["avg_latency_ms"]["delta_ms"] == 30.0
+    assert report["normal_source_means_by_achieved_band"]["LOW"][0]["normal_windows"] == 8
+
+
+def test_pairwise_zero_denominators_and_missing_bands_are_explicit():
+    records = {
+        "LOW": [{
+            "mean_request_rate_rps": 0.0,
+            "mean_avg_latency_ms": 0.0,
+            "mean_error_rate_pct": 0.0,
+        }],
+        "MEDIUM": [],
+        "HIGH": [{
+            "mean_request_rate_rps": 12.0,
+            "mean_avg_latency_ms": 5.0,
+            "mean_error_rate_pct": 3.0,
+        }],
+    }
+    results = analysis._pairwise_workload_comparisons(records)
+    medium_low, high_medium, high_low = results
+    assert medium_low["metrics"]["request_rate_rps"]["delta_rps"] is None
+    assert high_medium["metrics"]["avg_latency_ms"]["delta_ms"] is None
+    assert "ratio" not in high_low["metrics"]["request_rate_rps"]
+    assert high_low["metrics"]["avg_latency_ms"]["ratio"] is None
+    assert analysis._safe_ratio(4.0, 0.0) is None
+    assert analysis._safe_ratio(None, 4.0) is None
+    assert analysis._safe_ratio(2.0, 4.0) == 0.5
+    assert high_low["metrics"]["error_rate_pct"]["delta_percentage_points"] == 3.0
+    assert "ratio" not in high_low["metrics"]["error_rate_pct"]
+
+
+def test_fault_workload_audit_uses_metadata_and_median_bands(tmp_path):
+    normal = [
+        make_observation(i, phase="normal", request_count=9, window_seconds=1)
+        for i in range(2)
+    ]  # 9 rps: MEDIUM
+    degraded = [
+        make_observation(
+            10 + i,
+            phase="degraded",
+            request_count=2,
+            window_seconds=1,
+            latency=800,
+            error_rate=50,
+            fault_latency=500,
+            fault_error_rate=0,
+        )
+        for i in range(3)
+    ]  # 2 rps: LOW; configured profile is not inferred from outcomes
+    second_profile = [
+        make_observation(
+            20,
+            phase="degraded",
+            request_count=4,
+            window_seconds=1,
+            fault_latency=0,
+            fault_error_rate=50,
+        )
+    ]
+    path = write_source(
+        tmp_path / "phase-0.15" / "run-01.jsonl", normal + degraded + second_profile
+    )
+
+    # Normal inputs remain required, so use a separate normal campaign source.
+    normal_input = write_source(
+        tmp_path / "phase-0.17" / "low" / "normal.jsonl",
+        [make_observation(40, request_count=5, window_seconds=2)],
+    )
+    report = analysis.analyze_workload_robustness([normal_input], fault_paths=[path])
+    audit = report["fault_workload_confounding"]
+    effect = next(
+        item
+        for item in audit["source_level_effects"]
+        if item["configured_fault_profile"]["fault_latency_ms"] == 500.0
+    )
+    assert effect["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert effect["normal_request_rate_rps"]["mean"] == 9.0
+    assert effect["normal_request_rate_rps"]["median"] == 9.0
+    assert effect["normal_request_rate_rps"]["population_sd"] == 0.0
+    assert effect["degraded_request_rate_rps"]["mean"] == 2.0
+    assert effect["degraded_minus_normal_request_rate_delta_rps"] == -7.0
+    assert effect["degraded_to_normal_request_rate_ratio"] == pytest.approx(2 / 9)
+    assert effect["normal_band"] == "MEDIUM"
+    assert effect["degraded_band"] == "LOW"
+    assert effect["workload_band_shift"] is True
+    profile = effect["configured_fault_profile"]
+    assert profile == {
+        "fault_latency_ms": 500.0,
+        "fault_error_rate_pct": 0.0,
+        "known": True,
+    }
+    assert len(audit["profile_aggregates"]) == 2
+    combined = next(
+        item
+        for item in audit["profile_aggregates"]
+        if item["configured_fault_profile"]["fault_latency_ms"] == 500.0
+    )
+    assert combined["runs_where_degraded_request_rate_decreased"] == 1
+
+
+def test_fault_profile_is_unknown_when_metadata_missing_not_inferred(tmp_path):
+    path = write_source(
+        tmp_path / "unknown-profile.jsonl",
+        [
+            make_observation(0, phase="normal", request_count=10, window_seconds=1),
+            make_observation(
+                1,
+                phase="degraded",
+                request_count=1,
+                window_seconds=1,
+                latency=900,
+                error_rate=50,
+                fault_latency=500,
+                fault_error_rate=None,
+            ),
+        ],
+    )
+    normal_input = write_source(tmp_path / "normal.jsonl", [make_observation(2)])
+    report = analysis.analyze_workload_robustness([normal_input], fault_paths=[path])
+    effect = report["fault_workload_confounding"]["source_level_effects"][0]
+    assert effect["configured_fault_profile"] == {
+        "fault_latency_ms": 500.0,
+        "fault_error_rate_pct": None,
+        "known": False,
+    }
+
+
+def test_fault_quality_counts_duplicates_and_invalid_rows(tmp_path):
+    observation = make_observation(0, phase="normal")
+    fault_path = tmp_path / "quality-fault.jsonl"
+    fault_path.write_text(
+        observation.model_dump_json() + "\n"
+        + observation.model_dump_json() + "\n"
+        + make_observation(1, phase="degraded").model_dump_json() + "\n"
+        + '{"timestamp":"bad"}\n'
+        + "not json\n\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    normal = write_source(tmp_path / "normal-run.jsonl", [make_observation(2)])
+    report = analysis.analyze_workload_robustness([normal], fault_paths=[fault_path])
+    quality = report["fault_workload_confounding"]["data_quality"]
+    assert quality["invalid_rows"] == 1
+    assert quality["malformed_rows"] == 1
+    assert quality["blank_lines"] == 1
+    assert quality["duplicate_timestamps"] >= 1
+    assert quality["exact_duplicate_observations"] == 1
+    assert report["fault_workload_confounding"]["source_level_effects"][0]["normal_line_numbers"] == [1, 2]
+
+
+def test_fault_and_normal_inputs_must_be_separate(tmp_path):
+    path = write_source(tmp_path / "same.jsonl", [make_observation(0)])
+    with pytest.raises(ValueError, match="must be separate"):
+        analysis.analyze_workload_robustness([path], fault_paths=[path])
+
+
+def test_pairwise_and_fault_audit_end_to_end_cli_is_deterministic(tmp_path, monkeypatch):
+    normal_paths = [
+        write_source(
+            tmp_path / "phase-0.17" / band / "run.jsonl",
+            [make_observation(i, request_count=count, window_seconds=duration, latency=latency)],
+        )
+        for i, band, count, duration, latency in (
+            (0, "low", 5, 1, 10),
+            (1, "medium", 9, 1, 20),
+            (2, "high", 15, 1, 30),
+        )
+    ]
+    fault_path = write_source(
+        tmp_path / "phase-0.15" / "fault.jsonl",
+        [
+            make_observation(10, phase="normal", request_count=9, window_seconds=1),
+            make_observation(
+                11,
+                phase="degraded",
+                request_count=2,
+                window_seconds=1,
+                fault_latency=500,
+                fault_error_rate=0,
+            ),
+        ],
+    )
+    output = tmp_path / "out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "analyze_workload_robustness.py",
+            *map(str, normal_paths),
+            "--fault-telemetry",
+            str(fault_path),
+            "--output-dir",
+            str(output),
+        ],
+    )
+    assert analysis.main() == 0
+    json_path = output / "workload-robustness.json"
+    markdown_path = output / "workload-robustness.md"
+    first_json = json_path.read_bytes()
+    first_markdown = markdown_path.read_bytes()
+    report = json.loads(first_json)
+    assert report["feature_contract"]["detector_features"] == [
+        "avg_latency_ms",
+        "error_rate_pct",
+    ]
+    assert report["feature_contract"]["context_only_metrics"] == ["request_rate_rps"]
+    assert len(report["pairwise_normal_workload_comparisons"]) == 3
+    assert report["fault_workload_confounding"]["status"] == "available"
+    profile = report["fault_workload_confounding"]["source_level_effects"][0][
+        "configured_fault_profile"
+    ]
+    assert (profile["fault_latency_ms"], profile["fault_error_rate_pct"]) == (500.0, 0.0)
+    assert "causal estimate" in report["fault_workload_confounding"]["interpretation"]
+    assert "LOW" in first_markdown.decode("utf-8")
+    assert analysis.main() == 0
+    assert json_path.read_bytes() == first_json
+    assert markdown_path.read_bytes() == first_markdown
+
+
+def test_fault_audit_is_explicitly_unavailable_when_not_requested(tmp_path):
+    normal = write_source(tmp_path / "normal.jsonl", [make_observation(0)])
+    report = analysis.analyze_workload_robustness([normal])
+    assert report["fault_workload_confounding"] == {"status": "not_requested"}
 
 
 def test_data_quality_counts_malformed_and_blank_lines(tmp_path):
