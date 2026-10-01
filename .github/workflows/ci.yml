@@ -32,7 +32,7 @@ jobs:
           python -m pip install ruff pytest
 
       - name: Run Ruff
-        run: ruff check services/
+        run: ruff check services/ scripts/
 
       - name: Run tests
         run: pytest

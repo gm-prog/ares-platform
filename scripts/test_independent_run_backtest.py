@@ -116,6 +116,13 @@ def test_run_backtest_isolation_determinism_and_provenance(tmp_path, monkeypatch
                 method["training_errors"]["mean"] + 3 * method["training_errors"]["population_sd"]
             )
             assert method["degraded"]["n"] == 2
+        for method_name in ("autoencoder", "mean_baseline"):
+            method_result = fold[method_name]
+            assert len(method_result["validation_decisions"]) == fold["validation_rows"]
+            assert len(method_result["degraded_decisions"]) == method_result["degraded"]["n"]
+            for decision in method_result["validation_decisions"] + method_result["degraded_decisions"]:
+                assert decision["method"] == method_name
+                assert decision["is_anomaly"] == (decision["score"] > decision["threshold"])
     # Degraded results remain per fold; there is deliberately no aggregate degraded row count.
     assert "degraded_count" not in first["aggregate"]["autoencoder"]
     assert len(first["aggregate"]["autoencoder"]["degraded_results_by_fold"]) == 2

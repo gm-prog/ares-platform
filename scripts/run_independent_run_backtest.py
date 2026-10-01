@@ -64,6 +64,27 @@ def _method_result(
     return result
 
 
+def _decision_records(
+    rows: Sequence[Candidate], scores: Sequence[float], threshold: float, method: str
+) -> list[dict[str, Any]]:
+    """Keep chronological per-observation evidence alongside existing summaries."""
+    if len(rows) != len(scores):
+        raise ValueError("decision rows and scores must have matching lengths")
+    return [
+        {
+            "timestamp": row.timestamp.isoformat(),
+            "source": row.source,
+            "line_number": row.line_number,
+            "method": method,
+            "score": score,
+            "threshold": threshold,
+            "verdict": "ANOMALOUS" if score > threshold else "NORMAL",
+            "is_anomaly": score > threshold,
+        }
+        for row, score in zip(rows, scores, strict=True)
+    ]
+
+
 def _group_metadata(source: str, rows: Sequence[Candidate]) -> dict[str, Any]:
     return {
         "source": source,
@@ -138,13 +159,28 @@ def run_backtest(candidate_path: Path, telemetry_paths: Sequence[Path]) -> dict[
         degraded_vectors = normalized_vectors(degraded, normalization)
 
         model = train_autoencoder(train)
-        ae = _method_result(
-            autoencoder_errors(model, train), autoencoder_errors(model, validation),
-            autoencoder_errors(model, degraded_vectors),
+        ae_train_errors = autoencoder_errors(model, train)
+        ae_validation_errors = autoencoder_errors(model, validation)
+        ae_degraded_errors = autoencoder_errors(model, degraded_vectors)
+        ae = _method_result(ae_train_errors, ae_validation_errors, ae_degraded_errors)
+        ae["validation_decisions"] = _decision_records(
+            validation_rows, ae_validation_errors, ae["threshold"], "autoencoder"
         )
+        ae["degraded_decisions"] = _decision_records(
+            degraded, ae_degraded_errors, ae["threshold"], "autoencoder"
+        )
+
+        baseline_train_errors = mean_baseline_errors(train, train)
+        baseline_validation_errors = mean_baseline_errors(train, validation)
+        baseline_degraded_errors = mean_baseline_errors(train, degraded_vectors)
         baseline = _method_result(
-            mean_baseline_errors(train, train), mean_baseline_errors(train, validation),
-            mean_baseline_errors(train, degraded_vectors),
+            baseline_train_errors, baseline_validation_errors, baseline_degraded_errors
+        )
+        baseline["validation_decisions"] = _decision_records(
+            validation_rows, baseline_validation_errors, baseline["threshold"], "mean_baseline"
+        )
+        baseline["degraded_decisions"] = _decision_records(
+            degraded, baseline_degraded_errors, baseline["threshold"], "mean_baseline"
         )
         records.append({
             "fold": index,
