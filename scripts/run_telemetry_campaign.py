@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import math
 from pathlib import Path
 import sys
 
@@ -55,13 +56,27 @@ def campaign(
     windows_per_phase: int,
     request_count: int,
     interval_seconds: float,
+    degraded_latency_ms: float = 500.0,
+    degraded_error_rate_pct: float = 50.0,
 ) -> dict[str, int | float | bool | None]:
+    if not math.isfinite(degraded_latency_ms) or degraded_latency_ms < 0:
+        raise ValueError("degraded latency must be finite and nonnegative")
+    if (
+        not math.isfinite(degraded_error_rate_pct)
+        or not 0 <= degraded_error_rate_pct <= 100
+    ):
+        raise ValueError("degraded error rate must be between 0 and 100")
     check_services(payment_url, anomaly_url)
     if output.exists() and output.stat().st_size:
         raise FileExistsError(f"Refusing to append a campaign to existing data: {output}")
 
     try:
-        for phase, latency_ms, error_rate_pct in PHASES:
+        phases = (
+            PHASES[0],
+            ("degraded", degraded_latency_ms, degraded_error_rate_pct),
+            PHASES[2],
+        )
+        for phase, latency_ms, error_rate_pct in phases:
             configure_faults(payment_url, latency_ms, error_rate_pct)
             for index in range(windows_per_phase):
                 observation = collect_observation(
@@ -117,10 +132,19 @@ def main() -> int:
     parser.add_argument("--windows-per-phase", type=int, default=10)
     parser.add_argument("--requests", type=int, default=10, dest="request_count")
     parser.add_argument("--interval", type=float, default=0.1, dest="interval_seconds")
+    parser.add_argument("--degraded-latency-ms", type=float, default=500.0)
+    parser.add_argument("--degraded-error-rate-pct", type=float, default=50.0)
     parser.add_argument("--output")
     args = parser.parse_args()
     if args.windows_per_phase < 1 or args.request_count < 1 or args.interval_seconds < 0:
         parser.error("windows and requests must be positive; interval must be nonnegative")
+    if not math.isfinite(args.degraded_latency_ms) or args.degraded_latency_ms < 0:
+        parser.error("--degraded-latency-ms must be finite and nonnegative")
+    if (
+        not math.isfinite(args.degraded_error_rate_pct)
+        or not 0 <= args.degraded_error_rate_pct <= 100
+    ):
+        parser.error("--degraded-error-rate-pct must be between 0 and 100")
 
     output = Path(args.output) if args.output else new_run_path()
     try:
@@ -131,6 +155,8 @@ def main() -> int:
             windows_per_phase=args.windows_per_phase,
             request_count=args.request_count,
             interval_seconds=args.interval_seconds,
+            degraded_latency_ms=args.degraded_latency_ms,
+            degraded_error_rate_pct=args.degraded_error_rate_pct,
         )
     except (requests.RequestException, OSError, RuntimeError) as exc:
         print(f"Campaign failed: {exc}", file=sys.stderr)

@@ -26,7 +26,7 @@ def sample_observation(phase):
     )
 
 
-def test_campaign_propagates_phase_and_writes_inventory(tmp_path, monkeypatch):
+def test_campaign_propagates_configured_profile_and_writes_inventory(tmp_path, monkeypatch):
     output = tmp_path / "campaign.jsonl"
     configured = []
     observed_phases = []
@@ -49,10 +49,12 @@ def test_campaign_propagates_phase_and_writes_inventory(tmp_path, monkeypatch):
         windows_per_phase=2,
         request_count=4,
         interval_seconds=0,
+        degraded_latency_ms=725,
+        degraded_error_rate_pct=12.5,
     )
 
     assert observed_phases == ["normal"] * 2 + ["degraded"] * 2 + ["recovery"] * 2
-    assert configured[-1] == (0.0, 0.0)
+    assert configured == [(0.0, 0.0), (725, 12.5), (0.0, 0.0), (0.0, 0.0)]
     assert inventory["total_observations"] == 6
     assert inventory["phase_metadata_present"] is True
     assert inventory["average_request_rate_rps"] == 2.0
@@ -88,3 +90,28 @@ def test_campaign_restores_faults_when_collection_fails(tmp_path, monkeypatch):
         )
 
     assert configured == [(0.0, 0.0), (500.0, 50.0), (0.0, 0.0)]
+
+
+@pytest.mark.parametrize(
+    ("latency", "errors", "message"),
+    [(-1, 0, "latency"), (0, -0.1, "error rate"), (0, 100.1, "error rate")],
+)
+def test_campaign_rejects_invalid_degraded_profile_before_service_checks(
+    tmp_path, monkeypatch, latency, errors, message
+):
+    monkeypatch.setattr(
+        campaign_module,
+        "check_services",
+        lambda *_args: pytest.fail("services should not be checked for invalid input"),
+    )
+    with pytest.raises(ValueError, match=message):
+        campaign_module.campaign(
+            payment_url="http://payment",
+            anomaly_url="http://anomaly",
+            output=tmp_path / "invalid.jsonl",
+            windows_per_phase=1,
+            request_count=1,
+            interval_seconds=0,
+            degraded_latency_ms=latency,
+            degraded_error_rate_pct=errors,
+        )
