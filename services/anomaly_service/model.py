@@ -2,8 +2,15 @@
 import torch.nn as nn
 from collections import deque
 import statistics
-from typing import Deque
+from pathlib import Path
+from typing import Any, Deque
 
+from services.anomaly_service.artifact import (
+    ArtifactError,
+    DetectorArtifactManifest,
+    RUNTIME_BASELINE_MAX_OBSERVATIONS,
+    load_detector_artifact,
+)
 from services.anomaly_service.schemas import (
     FEATURE_ORDER,
     AnomalyResponse,
@@ -45,9 +52,60 @@ class AnomalyDetector:
         # No trained weights are available in this prototype baseline.
         self.is_ready = False
         self.normalization: DetectorNormalization | None = None
+        # Set only by a successful, explicitly configured artifact load.
+        self.artifact_manifest: DetectorArtifactManifest | None = None
         self.criterion = nn.MSELoss(reduction='none')
         # Prototype state is process-local and resets when this process restarts.
-        self.baseline_losses: Deque[float] = deque(maxlen=1000)
+        self.baseline_losses: Deque[float] = deque(maxlen=RUNTIME_BASELINE_MAX_OBSERVATIONS)
+
+    def load_artifact(
+        self,
+        *,
+        manifest_path: str | Path,
+        weights_path: str | Path | None = None,
+    ) -> DetectorArtifactManifest:
+        """Load an explicitly configured, approved artifact; fail closed.
+
+        Weights are never adopted implicitly: the caller must name the manifest
+        (and, optionally, the weights file). A successful load also clears the
+        process-local baseline, because losses from another model are not
+        comparable. Any validation failure leaves the detector not ready — a
+        previously loaded model is discarded rather than kept serving stale
+        weights — and the failure is re-raised to the caller.
+        """
+        try:
+            loaded = load_detector_artifact(
+                manifest_path=manifest_path,
+                weights_path=weights_path,
+            )
+        except ArtifactError:
+            self.reset_artifact()
+            raise
+        self.model = loaded.model
+        self.normalization = loaded.normalization
+        self.artifact_manifest = loaded.manifest
+        self.reset_baseline()
+        self.is_ready = True
+        return loaded.manifest
+
+    def reset_artifact(self) -> None:
+        """Drop all loaded artifact state; the detector serves nothing."""
+        self.model = MetricAutoencoder(input_dim=len(FEATURE_ORDER))
+        self.model.eval()
+        self.is_ready = False
+        self.normalization = None
+        self.artifact_manifest = None
+
+    def status(self) -> dict[str, Any]:
+        """Readiness plus safe artifact metadata; never exposes file paths."""
+        return {
+            "ready": bool(self.is_ready),
+            "artifact": (
+                None
+                if self.artifact_manifest is None
+                else self.artifact_manifest.safe_metadata()
+            ),
+        }
 
     def calculate_dynamic_threshold(self) -> float:
         """Return a threshold from current state without changing the baseline."""
