@@ -33,8 +33,8 @@ from scripts.train_runtime_detector import (
     read_git_commit,
     run_pipeline,
     train_runtime_autoencoder,
-    working_tree_dirty,
 )
+from scripts.code_provenance import working_tree_dirty
 from services.anomaly_service.artifact import (
     ARTIFACT_FORMAT_VERSION,
     RUNTIME_ARCHITECTURE,

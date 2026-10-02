@@ -63,7 +63,6 @@ import json
 import math
 from pathlib import Path
 import statistics
-import subprocess
 import sys
 from typing import Any, Sequence
 
@@ -74,6 +73,18 @@ if str(PROJECT_ROOT) not in sys.path:
 import torch  # noqa: E402
 from torch import nn  # noqa: E402
 
+from scripts.code_provenance import (  # noqa: E402
+    PROVENANCE_NOTE,
+    code_provenance,
+    read_git_commit,
+)
+from scripts.dataset_evidence import (  # noqa: E402
+    DatasetEvidenceError,
+    load_manifest,
+    portable_path,
+    resolve_portable,
+    verify_manifest,
+)
 from scripts.payment_telemetry import load_observations_detailed  # noqa: E402
 from scripts.prepare_training_data import expand_inputs, prepare  # noqa: E402
 from scripts.run_anomaly_experiment import (  # noqa: E402
@@ -90,6 +101,7 @@ from scripts.run_independent_run_backtest import (  # noqa: E402
 )
 from services.anomaly_service.artifact import (  # noqa: E402
     ARTIFACT_FORMAT_VERSION,
+    sha256_file as _sha256_file_artifact,
     DEFAULT_WEIGHTS_FILENAME,
     RUNTIME_ARCHITECTURE,
     RUNTIME_BASELINE_MAX_OBSERVATIONS,
@@ -137,15 +149,6 @@ THRESHOLD_PARTICIPATION_NOTE = (
     "while they are scored."
 )
 
-#: Honest commit semantics for generated artifacts and evidence.
-PROVENANCE_NOTE = (
-    "training_execution_commit is the commit checked out when this pipeline "
-    "ran; it is not asserted to be the final commit of the training "
-    "implementation. artifact_source_commit stays null unless a later commit is "
-    "explicitly recorded, and no future commit SHA is ever inferred. "
-    "working_tree_dirty reports whether `git status --porcelain` was non-empty "
-    "at execution time, or null when Git could not be queried."
-)
 
 
 class TrainingError(RuntimeError):
@@ -277,6 +280,14 @@ def load_phase_rows(paths: Sequence[str | Path], phase: str) -> list[Candidate]:
                 )
             )
     return sorted(rows, key=lambda row: (row.timestamp, row.source, row.line_number))
+
+
+def _portable_label(path: str | Path, base: Path) -> str:
+    """Portable label for evidence output; falls back to the file name."""
+    try:
+        return portable_path(path, base)
+    except DatasetEvidenceError:
+        return Path(path).name
 
 
 def corpus_hash(paths: Sequence[str | Path]) -> str:
@@ -1123,6 +1134,44 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(f"- Code commit recorded in evidence: `{report['code_commit']}`")
     lines.append(f"- Provenance note: {provenance.get('note')}")
     lines.append("")
+    dataset = report.get("dataset", {})
+    lines.append("## Dataset identity")
+    lines.append("")
+    lines.append(
+        "- dataset_manifest_version: "
+        f"`{dataset.get('dataset_manifest_version')}` · dataset_manifest_sha256: "
+        f"`{dataset.get('dataset_manifest_sha256')}` · dataset_id: "
+        f"`{dataset.get('dataset_id')}`"
+    )
+    lines.append(
+        f"- corpus_sha256 ({dataset.get('corpus_sha256_kind')}): "
+        f"`{dataset.get('corpus_sha256')}`"
+    )
+    lines.append(
+        f"- input_file_count: {dataset.get('input_file_count')} · "
+        "training_execution_commit: "
+        f"`{report.get('code_provenance', {}).get('training_execution_commit')}` · "
+        "working_tree_dirty: "
+        f"{report.get('code_provenance', {}).get('working_tree_dirty')}"
+    )
+    verification = dataset.get("verification")
+    if verification:
+        lines.append(
+            "- manifest verification: "
+            f"verified={str(verification['verified']).lower()}, "
+            f"checked_file_count={verification['checked_file_count']}, "
+            f"mismatches={len(verification['mismatches'])}"
+        )
+    else:
+        lines.append(
+            "- manifest verification: none (no `--dataset-manifest` was supplied)"
+        )
+    lines.append(
+        "- A verified manifest proves the identity/integrity of the dataset "
+        "available to the verifier; it does not prove that a dataset which no "
+        "longer exists still exists."
+    )
+    lines.append("")
     lines.append("## Corpus inventory")
     lines.append("")
     lines.append(
@@ -1468,13 +1517,98 @@ def run_pipeline(
     evidence_markdown: Path,
     config: TrainConfig,
     code_commit: str | None = None,
+    dataset_manifest: Path | None = None,
+    dataset_base_dir: Path | None = None,
     progress=lambda message: None,
 ) -> dict[str, Any]:
-    """Load data, run walk-forward evaluation, and emit the draft artifact."""
-    files = [source.path for source in expand_inputs([Path(item) for item in input_paths])]
-    if not files:
-        raise DataError("no input files were found (directories must contain *.jsonl)")
-    input_paths = files
+    """Load data, run walk-forward evaluation, and emit the draft artifact.
+
+    When ``dataset_manifest`` is supplied the pipeline fails closed unless the
+    supplied inputs verify against it, and then trains on exactly the files the
+    manifest records — never on a silently different dataset.
+    """
+    base_dir = Path(dataset_base_dir) if dataset_base_dir else PROJECT_ROOT
+    dataset_evidence: dict[str, Any] = {
+        "dataset_manifest_version": None,
+        "dataset_manifest_sha256": None,
+        "dataset_id": None,
+        "corpus_sha256": None,
+        "corpus_sha256_kind": "legacy_absolute_path_v1",
+        "input_file_count": None,
+        "input_files": [],
+        "verification": None,
+        "note": (
+            "No dataset manifest was supplied, so this run records only the "
+            "legacy local corpus hash (which mixes absolute paths with file "
+            "bytes). Supply --dataset-manifest for a portable, independently "
+            "verifiable dataset identity."
+        ),
+    }
+    if dataset_manifest is not None:
+        try:
+            manifest = load_manifest(dataset_manifest)
+            manifest_sha256 = _sha256_file_artifact(dataset_manifest)
+            supplied = [Path(item) for item in input_paths]
+            outcome = verify_manifest(
+                manifest,
+                base=base_dir,
+                roots=supplied,
+                manifest_sha256=manifest_sha256,
+            )
+        except DatasetEvidenceError as exc:
+            raise DataError(
+                f"dataset manifest could not be used ({exc.category}): {exc}"
+            ) from exc
+        if not outcome["verified"]:
+            kinds = ", ".join(sorted(set(outcome["categories"])))
+            raise DataError(
+                "dataset manifest verification failed for the supplied inputs "
+                f"({kinds}); refusing to train on unverified data"
+            )
+        recorded = [str(entry["source"]) for entry in manifest["source_files"]]
+        input_paths = [resolve_portable(item, base_dir) for item in recorded]
+        dataset_evidence = {
+            "dataset_manifest_version": manifest["manifest_format_version"],
+            "dataset_manifest_sha256": manifest_sha256,
+            "dataset_id": manifest["dataset_id"],
+            "corpus_sha256": manifest["corpus_sha256"],
+            "corpus_sha256_kind": "portable_dataset_manifest_v1",
+            "input_file_count": len(recorded),
+            "input_files": [
+                {
+                    "source": entry["source"],
+                    "sha256": entry["sha256"],
+                    "size_bytes": entry["size_bytes"],
+                    "row_count": entry["row_count"],
+                    "phase_counts": entry["phase_counts"],
+                    "earliest_timestamp_utc": entry["earliest_timestamp_utc"],
+                    "latest_timestamp_utc": entry["latest_timestamp_utc"],
+                    "source_runs": entry["source_runs"],
+                }
+                for entry in manifest["source_files"]
+            ],
+            "verification": {
+                "verified": True,
+                "category": outcome["category"],
+                "checked_file_count": outcome["checked_file_count"],
+                "mismatches": outcome["mismatches"],
+                "manifest_format_version": manifest["manifest_format_version"],
+            },
+            "manifest_location": _portable_label(dataset_manifest, base_dir),
+            "note": (
+                "identity/integrity of the dataset available to the verifier; a "
+                "manifest does not prove that a dataset which no longer exists "
+                "still exists"
+            ),
+        }
+    else:
+        files = [
+            source.path
+            for source in expand_inputs([Path(item) for item in input_paths])
+        ]
+        if not files:
+            raise DataError("no input files were found (directories must contain *.jsonl)")
+        input_paths = files
     normal_rows = load_normal_rows(input_paths)
     groups = group_source_runs(normal_rows)
     if len(groups) < MINIMUM_NORMAL_GROUPS:
@@ -1537,6 +1671,15 @@ def run_pipeline(
         code_provenance_values=provenance,
     )
 
+    dataset_evidence = dict(dataset_evidence)
+    dataset_evidence["legacy_local_corpus_sha256"] = digest
+    dataset_evidence["input_file_count"] = (
+        dataset_evidence["input_file_count"] or len(input_paths)
+    )
+    if dataset_evidence["dataset_manifest_version"] is None:
+        # No manifest: report the legacy local hash under an explicitly labelled
+        # kind rather than leaving the field null.
+        dataset_evidence["corpus_sha256"] = digest
     inventory = {
         "normal_rows": len(normal_rows),
         "normal_sources": len({row.source for row in normal_rows}),
@@ -1562,6 +1705,7 @@ def run_pipeline(
         ),
         "code_commit": code_commit,
         "code_provenance": provenance,
+        "dataset": dataset_evidence,
         "configuration": {
             "runtime_architecture": list(RUNTIME_ARCHITECTURE),
             "feature_order": list(FEATURE_ORDER),
@@ -1641,65 +1785,6 @@ def run_pipeline(
     return report
 
 
-def working_tree_dirty() -> bool | None:
-    """Whether the working tree had changes when the pipeline ran.
-
-    Best effort: returns None when Git cannot be queried instead of guessing.
-    """
-    try:
-        result = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=PROJECT_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode != 0:
-        return None
-    return bool(result.stdout.strip())
-
-
-def code_provenance(execution_commit: str | None) -> dict[str, Any]:
-    """Distinguish the training execution commit from the artifact source commit.
-
-    ``training_execution_commit`` is what HEAD pointed at when the pipeline ran
-    (``None`` when it could not be read). ``artifact_source_commit`` is never
-    inferred: a later commit must not be claimed retroactively. Missing values
-    stay ``None`` rather than being fabricated.
-    """
-    return {
-        "training_execution_commit": execution_commit,
-        "working_tree_dirty": working_tree_dirty(),
-        "artifact_source_commit": None,
-        "note": PROVENANCE_NOTE,
-    }
-
-
-def read_git_commit() -> str | None:
-    """Best-effort HEAD SHA without shelling out; None when unavailable."""
-    try:
-        head = (PROJECT_ROOT / ".git" / "HEAD").read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-    if head.startswith("ref: "):
-        ref = head[5:].strip()
-        try:
-            return (PROJECT_ROOT / ".git" / ref).read_text(encoding="utf-8").strip()
-        except OSError:
-            packed = PROJECT_ROOT / ".git" / "packed-refs"
-            try:
-                for line in packed.read_text(encoding="utf-8").splitlines():
-                    if line.endswith(ref) and not line.startswith("#"):
-                        return line.split(" ", 1)[0]
-            except OSError:
-                return None
-            return None
-    return head or None
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", nargs="+", required=True, type=Path)
@@ -1714,6 +1799,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--learning-rate", type=float, default=DEFAULT_LEARNING_RATE)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--code-commit", default=None)
+    parser.add_argument(
+        "--dataset-manifest",
+        type=Path,
+        default=None,
+        help=(
+            "Phase 0.22 dataset evidence manifest; when supplied, the inputs are "
+            "verified against it and training fails closed on any mismatch"
+        ),
+    )
+    parser.add_argument(
+        "--dataset-base-dir",
+        type=Path,
+        default=None,
+        help=(
+            "directory the manifest's portable paths resolve against "
+            "(default: repository root)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1730,6 +1833,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             evidence_markdown=args.evidence_dir / "runtime-detector-evaluation.md",
             config=config,
             code_commit=args.code_commit or read_git_commit(),
+            dataset_manifest=args.dataset_manifest,
+            dataset_base_dir=args.dataset_base_dir,
             progress=print,
         )
     except DataError as exc:
@@ -1760,6 +1865,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "runtime_policy_comparison_validity": report["aggregate"][
                     "comparison"
                 ]["runtime_policy"]["comparison_validity"],
+                "dataset_manifest_sha256": report["dataset"][
+                    "dataset_manifest_sha256"
+                ],
+                "dataset_corpus_sha256": report["dataset"]["corpus_sha256"],
+                "input_file_count": report["dataset"]["input_file_count"],
                 "training_execution_commit": report["code_provenance"][
                     "training_execution_commit"
                 ],
