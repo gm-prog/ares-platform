@@ -14,27 +14,83 @@ Any outcome — useful, not useful, or inconclusive — is an acceptable result 
 this phase. The pipeline exists to produce auditable evidence, not to reach a
 particular conclusion.
 
-## Headline observed result (first run)
+## Headline result
 
-On the 120-window / 15-source normal corpus with 48 degraded and 48 recovery
-windows (14 source-held-out folds), the trained runtime autoencoder did **not**
-demonstrate an advantage over the mean-vector baseline:
+> The runtime-compatible training pipeline produced an auditable **draft**
+> artifact, but the experiment did **not** demonstrate a detector-quality
+> advantage over the established mean-vector baseline.
 
-* under the Phase 0.13 per-method training-error rule the autoencoder flagged
-  *more* held-out normal windows than the baseline (14/112 vs 10/112) and more
-  recovery windows (87/672 vs 30/672) — the comparison verdict is
-  `inconclusive`, leaning against the autoencoder;
-* degraded detection was saturated for both methods (672/672 in every fold), so
-  that axis could not separate them;
-* under the frozen runtime policy the autoencoder looked better on normal
-  specificity (3/112 vs 112/112), but the baseline's threshold never left the
-  0.5 fallback because its scores are of order 1–8, so that view measures the
-  policy/score-scale interaction rather than detection quality.
+Read in this order:
+
+1. **Runtime-policy result.** Under the frozen runtime threshold policy the
+   autoencoder flagged far fewer held-out normal windows than the baseline
+   (3/112 vs 112/112) and far fewer recovery windows (31/672 vs 672/672), with
+   both methods at 672/672 on degraded windows. These numbers are reported as
+   raw measurements only.
+2. **Score-scale interaction — why that is not a win.** The runtime policy
+   starts every stream at the 0.5 fallback threshold and only accepts
+   sub-threshold observations into its baseline. The mean-vector baseline's
+   scores on normalized normal windows are of order 1–8, i.e. far above the
+   fallback, so its baseline never accumulates and its threshold stays **pinned
+   at the fallback in 14/14 folds**; the autoencoder's much smaller scores adapt.
+   The runtime-policy view is therefore labeled
+   `not_comparable_due_to_score_scale` and
+   `invalid_for_model_quality_comparison`: it measures the interaction between
+   each score distribution and the frozen threshold state machine, and it is
+   **not evidence of better anomaly detection** by the autoencoder.
+3. **Comparable result (Phase 0.13 rule).** Scoring each method against
+   `mean + 3 × population SD` of *its own* training reconstruction errors — the
+   rule used by the earlier phases — the autoencoder flagged **14/112** held-out
+   normal windows vs **10/112** for the baseline, and **87/672** recovery
+   windows vs **30/672**. The verdict is `inconclusive`, leaning against the
+   autoencoder; the model-quality conclusion is **no demonstrated advantage**.
+4. **Degraded saturation.** Both methods flagged **672/672** degraded row
+   evaluations under both rules, so degraded detection cannot separate the
+   methods. This is saturation of the evaluation, not shared model quality.
+5. **Recovery behavior.** Recovery windows inflate the autoencoder's flag rate
+   under the comparable rule; 13 of its runtime-policy recovery flags fell
+   outside its training feature range, consistent with a distribution shift
+   rather than a measured service fault.
+6. **Workload confounding.** Normal, degraded, and recovery windows were
+   collected in different source/runs at different achieved request rates
+   (LOW/MEDIUM/HIGH bands), so phase differences co-vary with workload context
+   here. Request rate is diagnostic context only: it is not a detector feature
+   and it does not influence normalization, weights, or thresholds.
 
 The draft artifact is stored at `data/telemetry/training/phase-0.21/artifact/`
 (weights SHA-256 `6c7c7f8e…`, `promotion_status = "draft"`), the runtime still
 returns `503 detector_not_ready`, and the full numeric record is in
 `data/telemetry/training/phase-0.21/runtime-detector-evaluation.{json,md}`.
+
+**Repetition qualifier.** The 14 folds score the *same* 48 degraded and 48
+recovery windows, so aggregate counts such as `48 × 14 = 672` are repeated,
+nested row evaluations — not 672 independent experiments. Source/run is the
+analysis unit.
+
+## Corrective pass (Phase 0.21.1)
+
+A corrective pass hardened this phase's evidence semantics, provenance, tests,
+and wording. It did **not** retrain anything and did **not** change the frozen
+training configuration (500 epochs, batch size 32, learning rate 0.01, seed 42).
+
+* The runtime-policy comparison is now formally `not_comparable_due_to_score_scale`
+  / `invalid_for_model_quality_comparison`; the only model-quality verdict is
+  derived from the comparable Phase 0.13 per-method rule.
+* Commit provenance now distinguishes `training_execution_commit`,
+  `working_tree_dirty`, and `artifact_source_commit` (kept `null`; no future SHA
+  is ever inferred).
+* Evidence wording and rendering were rewritten so the policy/score-scale
+  interaction cannot be read as detector superiority.
+
+**Evidence regeneration: none.** The JSON/Markdown evidence committed alongside
+this documentation was produced earlier by the Phase 0.21 implementation before
+the corrective wording changes, and the local telemetry corpus used to produce it
+was lost in a sandbox rollback, so it could not be regenerated here. Its
+measurements remain the measurements of record; re-running the documented
+command with an equivalent corpus reproduces the corrected rendering. The
+generated file keeps its own `code_provenance` block, which records the commit
+checked out at execution time rather than asserting the final implementation
+commit.
 
 ## What this pipeline does not do
 
@@ -88,23 +144,29 @@ The pipeline reuses the Phase 0.12/0.13/0.18 methodology:
   shuffled across runs;
 * each fold trains its own model and fits its own `DetectorNormalization` from
   its training rows only;
-* two comparison views are reported:
+* two comparison views are reported, and they are **not** interchangeable:
   * **Offline comparability rule** (Phase 0.13/0.18): each method's threshold is
     `mean + 3 × population SD` of *that method's own* training reconstruction
     errors, so the autoencoder and the mean-vector baseline are scored on equal
     terms;
-  * **Runtime policy**: the autoencoder is replayed through the real
-    `AnomalyDetector.detect` with the shipped warm-up/fallback/multiplier rule,
-    and the mean-vector baseline is replayed through an identical state machine
-    (equivalence is asserted against the detector in the test suite).
+  * **Runtime policy (measurements only)**: the autoencoder is replayed through
+    the real `AnomalyDetector.detect` with the shipped warm-up/fallback/
+    multiplier rule, and the mean-vector baseline is replayed through an
+    identical state machine (equivalence is asserted against the detector in
+    the test suite). These results are preserved for auditability but are
+    reported as `not_comparable_due_to_score_scale` /
+    `invalid_for_model_quality_comparison` and are never used as a
+    model-quality verdict, because each score distribution interacts
+    differently with the frozen fallback threshold.
 * results are reported per fold and per source/run — reconstruction-loss
   distributions, threshold crossings, normal false positives, degraded
   detections, and recovery behaviour — never collapsed into one accuracy number.
 
-The Phase 0.13 advantage rule applies unchanged: an autoencoder advantage is
-called *repeated* only when it improves the observed trade-off in at least two
-folds without increasing normal false positives in any fold; otherwise the
-report says no advantage was demonstrated.
+The Phase 0.13 advantage rule applies unchanged **to the comparable per-method
+rule only**: an autoencoder advantage is called repeated only when it improves
+the observed trade-off in at least two folds without increasing normal false
+positives in any fold; otherwise the report says no advantage was demonstrated.
+It is deliberately **not** applied to the runtime-policy view.
 
 ## Determinism and provenance
 
@@ -113,8 +175,23 @@ environment: one CPU thread, seeded initialization, and a seeded per-epoch
 shuffle. Bit-for-bit identity across different PyTorch builds is **not**
 claimed. Each run records the seed, epochs, batch size, learning rate,
 optimizer/loss, training sample and source counts, source/run identities, the
-training timestamp, the corpus SHA-256, the exact Git commit of the
-implementation, the final training loss, and the per-fold validation loss.
+training timestamp, the corpus SHA-256, commit provenance, the final training
+loss, and the per-fold validation loss.
+
+Commit provenance is deliberately explicit about what is and is not known:
+
+```text
+code_commit                    commit recorded with the evidence
+training_execution_commit      commit checked out when the pipeline ran
+working_tree_dirty             true/false/null from `git status --porcelain`
+artifact_source_commit         null unless a later commit is explicitly recorded
+```
+
+The pipeline cannot know the SHA of a commit that does not exist yet, so
+`artifact_source_commit` stays `null` and no future commit is ever inserted
+retroactively. `training_execution_commit` is a statement about the execution
+environment only; it is **not** a claim that training ran from the final commit
+of the implementation.
 
 The manifest uses the Phase 0.20 contract: `format_version = 1`,
 `model_type = "metric_autoencoder"`, `architecture = [2, 8, 2, 8, 2]`,

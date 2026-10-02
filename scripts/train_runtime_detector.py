@@ -26,6 +26,20 @@ observations, fallback 0.5, ``mean + 3.0 x population_stdev``, sub-threshold-onl
 baseline updates, at most 1000 baseline observations. Degraded and recovery rows
 never fit normalization, weights, or any threshold.
 
+Two evaluation views are reported, and they are **not** interchangeable:
+
+* the *comparable* view applies the Phase 0.13 per-method training-error rule
+  (each method scored against ``mean + 3 x population SD`` of its own training
+  errors) and is the only view used for model-quality conclusions;
+* the *runtime-policy* view replays both score distributions through the frozen
+  runtime threshold state machine. It is preserved as raw measurements but is
+  labeled ``not_comparable_due_to_score_scale`` and
+  ``invalid_for_model_quality_comparison``: the mean-vector baseline's scores for
+  normal windows sit far above the frozen 0.5 fallback, so its baseline never
+  accumulates and its threshold stays pinned at the fallback while the
+  autoencoder's much smaller scores adapt. A difference under that view measures
+  a policy/score-scale interaction, not detection quality.
+
 Exit codes: 0 success, 1 training/evaluation/artifact failure, 2 data problems
 (missing, unreadable, invalid, or insufficient normal data).
 
@@ -46,6 +60,7 @@ import json
 import math
 from pathlib import Path
 import statistics
+import subprocess
 import sys
 from typing import Any, Sequence
 
@@ -100,6 +115,16 @@ EXIT_DATA_ERROR = 2
 
 #: Threshold rule recorded in the manifest comes from the artifact contract.
 RUNTIME_RULE = dict(RUNTIME_THRESHOLD_RULE)
+
+#: Honest commit semantics for generated artifacts and evidence.
+PROVENANCE_NOTE = (
+    "training_execution_commit is the commit checked out when this pipeline "
+    "ran; it is not asserted to be the final commit of the training "
+    "implementation. artifact_source_commit stays null unless a later commit is "
+    "explicitly recorded, and no future commit SHA is ever inferred. "
+    "working_tree_dirty reports whether `git status --porcelain` was non-empty "
+    "at execution time, or null when Git could not be queried."
+)
 
 
 class TrainingError(RuntimeError):
@@ -725,6 +750,7 @@ def write_draft_artifact(
     training_timestamp: str,
     corpus_sources: Sequence[str],
     code_commit: str | None,
+    code_provenance_values: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Write an explicitly draft artifact and prove its validation status.
 
@@ -738,6 +764,7 @@ def write_draft_artifact(
     weights_path = directory / DEFAULT_WEIGHTS_FILENAME
     torch.save(_detector_state_dict(model), weights_path)
     digest = sha256_file(weights_path)
+    recorded = code_provenance_values or code_provenance(code_commit)
     provenance = {
         "source": "Phase 0.21 runtime-compatible training pipeline",
         "created_utc": training_timestamp,
@@ -745,6 +772,10 @@ def write_draft_artifact(
         "training_sources": list(corpus_sources),
         "training_config": config.as_dict(),
         "code_commit": code_commit,
+        "training_execution_commit": recorded.get("training_execution_commit"),
+        "working_tree_dirty": recorded.get("working_tree_dirty"),
+        "artifact_source_commit": recorded.get("artifact_source_commit"),
+        "provenance_note": recorded.get("note", PROVENANCE_NOTE),
         "phase": "0.21",
     }
     manifest = DetectorArtifactManifest(
@@ -794,68 +825,146 @@ def write_draft_artifact(
 # --- comparison and aggregation ---------------------------------------------
 
 
-def _tradeoff_counts(
-    folds: Sequence[dict[str, Any]], rule: str
-) -> dict[str, int]:
-    """Count folds per the Phase 0.13 trade-off rule for one scoring rule."""
+TRADEOFF_RULE = (
+    "a trade-off improvement counts only when the autoencoder flags more "
+    "degraded observations than the mean-vector baseline without flagging more "
+    "normals, or matches degraded recall with strictly fewer normal false "
+    "positives; an improvement is called repeated only when it appears in at "
+    "least two folds without a normal-false-positive regression in any fold. "
+    "This Phase 0.13 rule is applied only to the comparable per-method "
+    "training-error rule below."
+)
+
+#: Why the runtime-policy view cannot be read as a model-quality comparison.
+RUNTIME_POLICY_SCORE_SCALE_REASON = (
+    "This view is a policy/score-scale interaction, not a model-quality "
+    "comparison: the frozen runtime policy starts every stream at the 0.5 "
+    "fallback threshold and only accumulates sub-threshold observations into "
+    "its baseline, the mean-vector baseline's scores for normal windows sit far "
+    "above that fallback, so its baseline never accumulates and its threshold "
+    "stays pinned at the fallback, while the autoencoder's much smaller scores "
+    "adapt. Any difference therefore measures the interaction between each "
+    "score distribution and the frozen threshold state machine; it is not "
+    "evidence of better anomaly detection by the autoencoder."
+)
+
+
+def _offline_tradeoff_counts(folds: Sequence[dict[str, Any]]) -> dict[str, int]:
+    """Phase 0.13 trade-off counts under the comparable per-method rule."""
     better = 0
     regression = 0
     for fold in folds:
-        if rule == "runtime_policy":
-            streams = fold["runtime_policy"]["streams"]
-            ae = streams["autoencoder"]
-            base = streams["mean_vector_baseline"]
-            ae_fp = ae["validation_normal"]["flagged"]
-            base_fp = base["validation_normal"]["flagged"]
-            ae_deg = ae["degraded"]["flagged"]
-            base_deg = base["degraded"]["flagged"]
-        else:
-            offline = fold["offline_training_error_rule"]
-            ae_fp = offline["autoencoder"]["validation_normal"]["flagged"]
-            base_fp = offline["mean_vector_baseline"]["validation_normal"]["flagged"]
-            ae_deg = offline["autoencoder"]["degraded"]["flagged"]
-            base_deg = offline["mean_vector_baseline"]["degraded"]["flagged"]
+        offline = fold["offline_training_error_rule"]
+        ae_fp = offline["autoencoder"]["validation_normal"]["flagged"]
+        base_fp = offline["mean_vector_baseline"]["validation_normal"]["flagged"]
+        ae_deg = offline["autoencoder"]["degraded"]["flagged"]
+        base_deg = offline["mean_vector_baseline"]["degraded"]["flagged"]
         if ae_deg > base_deg and ae_fp <= base_fp:
             better += 1  # higher degraded recall at no worse normal specificity
         elif ae_deg == base_deg and ae_fp < base_fp:
             better += 1  # equal recall with fewer normal false positives
         if ae_fp > base_fp:
             regression += 1
-    return {"better_folds": better, "normal_regression_folds": regression}
+    return {
+        "autoencoder_better_folds": better,
+        "autoencoder_normal_regression_folds": regression,
+    }
+
+
+def _fallback_pinned_folds(folds: Sequence[dict[str, Any]], method: str) -> int:
+    """Folds where a method's runtime threshold never left the fallback value."""
+    return sum(
+        1
+        for fold in folds
+        if fold["runtime_policy"]["streams"][method]["validation_normal"][
+            "threshold_max"
+        ]
+        == AnomalyDetector.FALLBACK_THRESHOLD
+    )
+
+
+def _runtime_policy_fold_counts(folds: Sequence[dict[str, Any]]) -> dict[str, int]:
+    """Raw fold counts for the runtime-policy view; measurements only."""
+    fewer_fp = 0
+    more_fp = 0
+    more_degraded = 0
+    for fold in folds:
+        streams = fold["runtime_policy"]["streams"]
+        ae_fp = streams["autoencoder"]["validation_normal"]["flagged"]
+        base_fp = streams["mean_vector_baseline"]["validation_normal"]["flagged"]
+        if ae_fp < base_fp:
+            fewer_fp += 1
+        elif ae_fp > base_fp:
+            more_fp += 1
+        if (
+            streams["autoencoder"]["degraded"]["flagged"]
+            > streams["mean_vector_baseline"]["degraded"]["flagged"]
+        ):
+            more_degraded += 1
+    return {
+        "autoencoder_fewer_normal_false_positives_folds": fewer_fp,
+        "autoencoder_more_normal_false_positives_folds": more_fp,
+        "autoencoder_more_degraded_flags_folds": more_degraded,
+    }
 
 
 def compare_methods(folds: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Apply the Phase 0.13 trade-off rule under both scoring rules."""
-    result: dict[str, Any] = {
-        "rule": (
-            "a trade-off improvement counts only when the runtime autoencoder "
-            "flags more degraded observations than the mean-vector baseline "
-            "without flagging more normals, or matches degraded recall with "
-            "strictly fewer normal false positives; an advantage is called "
-            "repeated only when it appears in at least two folds without a "
-            "normal-false-positive regression in any fold (Phase 0.13 rule)"
-        ),
+    """Report the comparable model comparison and the non-comparable policy view.
+
+    Only the Phase 0.13 per-method training-error rule is treated as a
+    model-quality comparison. The runtime-policy view is preserved as raw
+    measurements and explicitly labeled invalid for model-quality comparison,
+    because its difference is driven by the score-scale interaction described
+    in ``RUNTIME_POLICY_SCORE_SCALE_REASON`` rather than by detection quality.
+    """
+    counts = _offline_tradeoff_counts(folds)
+    better = counts["autoencoder_better_folds"]
+    regression = counts["autoencoder_normal_regression_folds"]
+    if better >= 2 and regression == 0:
+        offline_verdict = "repeated_tradeoff_improvement"
+    elif better == 0 and regression == 0:
+        offline_verdict = "no_demonstrated_advantage"
+    else:
+        offline_verdict = "inconclusive"
+    if offline_verdict == "repeated_tradeoff_improvement":
+        conclusion = "repeated_tradeoff_improvement_under_comparable_rule"
+        statement = (
+            "the autoencoder showed a repeated trade-off improvement under the "
+            "comparable per-method rule; this is a comparative measurement, not "
+            "a production-quality claim"
+        )
+    else:
+        conclusion = "no_demonstrated_advantage"
+        statement = (
+            "the runtime-compatible autoencoder did not demonstrate a detection "
+            "advantage over the established mean-vector baseline under the "
+            "comparable per-method training-error rule"
+        )
+    return {
         "folds": len(folds),
+        "rule": TRADEOFF_RULE,
+        "model_quality_conclusion": {
+            "verdict": conclusion,
+            "basis": "offline_training_error_rule",
+            "statement": statement,
+        },
+        "offline_training_error_rule": {
+            "comparison_validity": "valid_for_model_comparison",
+            "verdict": offline_verdict,
+            **counts,
+        },
+        "runtime_policy": {
+            "comparison_validity": "invalid_for_model_quality_comparison",
+            "verdict": "not_comparable_due_to_score_scale",
+            "is_superiority_evidence": False,
+            "reason": RUNTIME_POLICY_SCORE_SCALE_REASON,
+            "observed_fold_counts": _runtime_policy_fold_counts(folds),
+            "fallback_pinned_folds": {
+                method: _fallback_pinned_folds(folds, method)
+                for method in ("autoencoder", "mean_vector_baseline")
+            },
+        },
     }
-    for name, rule in (
-        ("runtime_policy", "runtime_policy"),
-        ("offline_training_error_rule", "offline"),
-    ):
-        counts = _tradeoff_counts(folds, rule)
-        better = counts["better_folds"]
-        regression = counts["normal_regression_folds"]
-        if better >= 2 and regression == 0:
-            verdict = "repeated_tradeoff_advantage"
-        elif better == 0 and regression == 0:
-            verdict = "no_demonstrated_advantage"
-        else:
-            verdict = "inconclusive"
-        result[name] = {
-            "autoencoder_better_folds": better,
-            "autoencoder_normal_regression_folds": regression,
-            "verdict": verdict,
-        }
-    return result
 
 
 def aggregate(folds: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -910,15 +1019,8 @@ def aggregate(folds: Sequence[dict[str, Any]]) -> dict[str, Any]:
             }
             for method in ("autoencoder", "mean_vector_baseline")
         },
-        "runtime_policy_thresholds_never_adapted": {
-            method: sum(
-                1
-                for fold in folds
-                if fold["runtime_policy"]["streams"][method]["validation_normal"][
-                    "threshold_max"
-                ]
-                == AnomalyDetector.FALLBACK_THRESHOLD
-            )
+        "runtime_policy_fallback_pinned_folds": {
+            method: _fallback_pinned_folds(folds, method)
             for method in ("autoencoder", "mean_vector_baseline")
         },
     }
@@ -929,12 +1031,54 @@ def aggregate(folds: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
 def render_markdown(report: dict[str, Any]) -> str:
     lines: list[str] = []
+    comparison = report["aggregate"]["comparison"]
+    conclusion = comparison["model_quality_conclusion"]
+    offline = comparison["offline_training_error_rule"]
+    runtime_view = comparison["runtime_policy"]
+    offline_totals = report["aggregate"]["offline_training_error_rule"]
+    inventory = report["corpus_inventory"]
+    repetition = report["evaluation_repetition"]
+    provenance = report.get("code_provenance", {})
+
     lines.append("# Phase 0.21 — Runtime-Compatible Detector Training Evidence")
     lines.append("")
     lines.append(
-        "Draft-artifact pipeline evidence. No model was promoted; the runtime "
-        "detector remains `503 detector_not_ready` without an explicitly "
-        "approved artifact. Descriptive evidence only — no causal claims."
+        "**Scope.** The runtime-compatible training pipeline produced an "
+        "auditable draft artifact, but the experiment did not demonstrate a "
+        "detector-quality advantage over the established mean-vector baseline. "
+        "No model was promoted; the runtime detector remains "
+        "`503 detector_not_ready` without an explicitly approved artifact. "
+        "Descriptive evidence only — no causal claims."
+    )
+    lines.append("")
+    lines.append("## Conclusion (read first)")
+    lines.append("")
+    lines.append(f"- **No demonstrated advantage.** {conclusion['statement']}.")
+    lines.append(
+        "- **Comparable rule (Phase 0.13).** Verdict "
+        f"`{offline['verdict']}`: autoencoder better in "
+        f"{offline['autoencoder_better_folds']} of {comparison['folds']} folds, "
+        f"{offline['autoencoder_normal_regression_folds']} folds with more normal "
+        "false positives. Held-out normal flagged "
+        f"{offline_totals['autoencoder']['validation_normal']['flagged']}/"
+        f"{offline_totals['autoencoder']['validation_normal']['rows']} by the "
+        "autoencoder vs "
+        f"{offline_totals['mean_vector_baseline']['validation_normal']['flagged']}/"
+        f"{offline_totals['mean_vector_baseline']['validation_normal']['rows']} by "
+        "the baseline."
+    )
+    lines.append(
+        "- **Degraded detection was saturated.** Both methods flagged "
+        f"{offline_totals['autoencoder']['degraded']['flagged']}/"
+        f"{offline_totals['autoencoder']['degraded']['rows']} degraded row "
+        "evaluations; that axis cannot separate the methods."
+    )
+    lines.append(
+        "- **The runtime-policy view is not a model-quality comparison.** "
+        f"Verdict `{runtime_view['verdict']}`, comparison_validity "
+        f"`{runtime_view['comparison_validity']}`, "
+        f"is_superiority_evidence={str(runtime_view['is_superiority_evidence']).lower()}. "
+        "It must not be read as the autoencoder winning."
     )
     lines.append("")
     lines.append("## Configuration")
@@ -943,10 +1087,18 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(f"- Runtime architecture: `{config['runtime_architecture']}`")
     lines.append(f"- Feature order: `{config['feature_order']}`")
     lines.append(f"- Training: `{json.dumps(config['training'], sort_keys=True)}`")
-    lines.append(f"- Threshold rule: `{json.dumps(config['threshold_rule'], sort_keys=True)}`")
-    lines.append(f"- Code commit: `{report['code_commit']}`")
+    lines.append(
+        f"- Threshold rule: `{json.dumps(config['threshold_rule'], sort_keys=True)}`"
+    )
+    lines.append(
+        "- Training execution commit: "
+        f"`{provenance.get('training_execution_commit')}` "
+        f"(working_tree_dirty={provenance.get('working_tree_dirty')}, "
+        f"artifact_source_commit={provenance.get('artifact_source_commit')})"
+    )
+    lines.append(f"- Code commit recorded in evidence: `{report['code_commit']}`")
+    lines.append(f"- Provenance note: {provenance.get('note')}")
     lines.append("")
-    inventory = report["corpus_inventory"]
     lines.append("## Corpus inventory")
     lines.append("")
     lines.append(
@@ -957,6 +1109,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Degraded rows: {inventory['degraded_rows']} · "
         f"Recovery rows: {inventory['recovery_rows']}"
     )
+    lines.append(f"- Evaluation repetition: {repetition['note']}")
     lines.append(
         "- Deployed normalization (fitted from all eligible normal rows): "
         f"`{json.dumps(report['normalization'])}`"
@@ -966,7 +1119,54 @@ def render_markdown(report: dict[str, Any]) -> str:
         "are in the evidence JSON under each fold's `normalization`."
     )
     lines.append("")
-    lines.append("## Runtime-policy evaluation by fold")
+    lines.append(
+        "## Comparable evaluation — Phase 0.13 per-method training-error rule"
+    )
+    lines.append("")
+    lines.append(
+        "Each method is scored against the mean + 3 x population SD of *its own* "
+        "training reconstruction errors, the rule used by the earlier phases."
+    )
+    lines.append("")
+    lines.append(
+        "| fold | AE normal FP /8 | base normal FP /8 | AE degraded /48 | "
+        "base degraded /48 | AE recovery /48 | base recovery /48 | AE threshold | "
+        "base threshold |"
+    )
+    lines.append("|---|---|---|---|---|---|---|---|---|")
+    for fold in report["folds"]:
+        fold_offline = fold["offline_training_error_rule"]
+        lines.append(
+            "| {fold} | {aefp} | {bfp} | {aedeg} | {bdeg} | {aerec} | {brec} | "
+            "{aethr:.2e} | {bthr:.2e} |".format(
+                fold=fold["fold"],
+                aefp=fold_offline["autoencoder"]["validation_normal"]["flagged"],
+                bfp=fold_offline["mean_vector_baseline"]["validation_normal"][
+                    "flagged"
+                ],
+                aedeg=fold_offline["autoencoder"]["degraded"]["flagged"],
+                bdeg=fold_offline["mean_vector_baseline"]["degraded"]["flagged"],
+                aerec=fold_offline["autoencoder"]["recovery"]["flagged"],
+                brec=fold_offline["mean_vector_baseline"]["recovery"]["flagged"],
+                aethr=fold_offline["thresholds"]["autoencoder"],
+                bthr=fold_offline["thresholds"]["mean_vector_baseline"],
+            )
+        )
+    lines.append("")
+    lines.append(
+        f"Verdict: `{offline['verdict']}` ({offline['autoencoder_better_folds']} "
+        f"better folds, {offline['autoencoder_normal_regression_folds']} folds "
+        "with more normal false positives)."
+    )
+    lines.append("")
+    lines.append("## Runtime-policy measurements — not comparable due to score scale")
+    lines.append("")
+    lines.append(
+        "Raw measurements only. This comparison is **not comparable due to score "
+        "scale** and is `invalid_for_model_quality_comparison`; it is **not "
+        "evidence of better anomaly detection** by the autoencoder. "
+        + runtime_view["reason"]
+    )
     lines.append("")
     lines.append(
         "| fold | train rows | val normal FP (AE/base) | degraded flagged "
@@ -993,41 +1193,48 @@ def render_markdown(report: dict[str, Any]) -> str:
             )
         )
     lines.append("")
-    lines.append("## Phase 0.13 offline training-error rule by fold")
-    lines.append("")
     lines.append(
-        "| fold | AE normal FP /8 | base normal FP /8 | AE degraded /48 | "
-        "base degraded /48 | AE recovery /48 | base recovery /48 | AE threshold | "
-        "base threshold |"
-    )
-    lines.append("|---|---|---|---|---|---|---|---|---|")
-    for fold in report["folds"]:
-        offline = fold["offline_training_error_rule"]
-        lines.append(
-            "| {fold} | {aefp} | {bfp} | {aedeg} | {bdeg} | {aerec} | {brec} | "
-            "{aethr:.2e} | {bthr:.2e} |".format(
-                fold=fold["fold"],
-                aefp=offline["autoencoder"]["validation_normal"]["flagged"],
-                bfp=offline["mean_vector_baseline"]["validation_normal"]["flagged"],
-                aedeg=offline["autoencoder"]["degraded"]["flagged"],
-                bdeg=offline["mean_vector_baseline"]["degraded"]["flagged"],
-                aerec=offline["autoencoder"]["recovery"]["flagged"],
-                brec=offline["mean_vector_baseline"]["recovery"]["flagged"],
-                aethr=offline["thresholds"]["autoencoder"],
-                bthr=offline["thresholds"]["mean_vector_baseline"],
-            )
-        )
-    lines.append("")
-    lines.append("## Aggregate")
-    lines.append("")
-    lines.append(
-        "- Comparison: "
-        f"{json.dumps(report['aggregate']['comparison'], sort_keys=True)}"
+        "- Fallback-pinned folds (threshold never left "
+        f"{AnomalyDetector.FALLBACK_THRESHOLD}): "
+        f"{json.dumps(runtime_view['fallback_pinned_folds'])}"
     )
     lines.append(
-        "- Runtime thresholds that never adapted beyond the fallback in "
-        "validation: "
-        f"{json.dumps(report['aggregate']['runtime_policy_thresholds_never_adapted'])}"
+        "- Observed fold counts (raw measurements, no verdict): "
+        f"{json.dumps(runtime_view['observed_fold_counts'], sort_keys=True)}"
+    )
+    lines.append("")
+    lines.append("## Degraded saturation and recovery behavior")
+    lines.append("")
+    lines.append(
+        "- Degraded: both methods detected "
+        f"{offline_totals['autoencoder']['degraded']['flagged']}/"
+        f"{offline_totals['autoencoder']['degraded']['rows']} row evaluations "
+        "(comparable rule and runtime policy alike), so degraded detection is "
+        "saturated and cannot rank the methods."
+    )
+    lines.append(
+        "- Recovery (comparable rule): autoencoder "
+        f"{offline_totals['autoencoder']['recovery']['flagged']}/"
+        f"{offline_totals['autoencoder']['recovery']['rows']} vs baseline "
+        f"{offline_totals['mean_vector_baseline']['recovery']['flagged']}/"
+        f"{offline_totals['mean_vector_baseline']['recovery']['rows']} row "
+        "evaluations; the autoencoder flagged more recovery windows."
+    )
+    lines.append(
+        "- Recovery rows are the same source windows scored in every fold "
+        "(repeated, nested observations; not independent samples)."
+    )
+    lines.append("")
+    lines.append("## Workload context (diagnostic only)")
+    lines.append("")
+    workload = report.get("workload_context", {})
+    lines.append(
+        f"- Bands: {json.dumps((workload.get('bands') or {}).get('source_counts', {}))} "
+        f"({(workload.get('bands') or {}).get('definition', '')})"
+    )
+    lines.append(
+        "- Request rate is context only: it is not a detector feature and does "
+        "not influence normalization, weights, or thresholds."
     )
     lines.append("")
     lines.append("## Report questions")
@@ -1045,22 +1252,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         "- Validated with `--allow-unapproved` (compatible) and rejected by "
         "approved-only validation (`unapproved_artifact`)."
     )
-    lines.append("")
-    lines.append("## Interpretation caveat")
-    lines.append("")
     lines.append(
-        "The two scoring rules disagree, and the reason is measurable: the "
-        "frozen runtime rule starts every detector at the 0.5 fallback threshold "
-        "until 50 sub-threshold observations accumulate. The mean-vector "
-        "baseline's mean squared error on normalized features is of order 1-8 "
-        "for normal windows, so its observations are flagged and never enter the "
-        "baseline; its threshold therefore stayed at the fallback in every fold. "
-        "The autoencoder's reconstruction error is far smaller, so its threshold "
-        "adapts. The runtime-policy view is a property of applying that policy to "
-        "a mean-vector score, not a demonstration that the autoencoder detects "
-        "anomalies better; the Phase 0.13 per-method training-error rule is the "
-        "comparability view, and there the autoencoder did not improve on the "
-        "baseline."
+        "- This artifact is deliberately draft-only: it is not approved, not "
+        "promoted, and never auto-loaded by the runtime."
     )
     lines.append("")
     lines.append("## Limitations")
@@ -1075,7 +1269,22 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 
 def _phase_answer(folds: Sequence[dict[str, Any]]) -> str:
-    def totals(method: str, stream: str) -> tuple[int, int]:
+    def offline_totals(method: str, stream: str) -> tuple[int, int]:
+        flagged = sum(
+            int(fold["offline_training_error_rule"][method][stream]["flagged"])
+            for fold in folds
+        )
+        rows = sum(
+            int(
+                fold["offline_training_error_rule"][method][stream]["distribution"][
+                    "n"
+                ]
+            )
+            for fold in folds
+        )
+        return flagged, rows
+
+    def runtime_totals(method: str, stream: str) -> tuple[int, int]:
         flagged = sum(
             int(fold["runtime_policy"]["streams"][method][stream]["flagged"])
             for fold in folds
@@ -1086,12 +1295,16 @@ def _phase_answer(folds: Sequence[dict[str, Any]]) -> str:
         )
         return flagged, rows
 
-    ae_deg, deg_rows = totals("autoencoder", "degraded")
-    base_deg, _ = totals("mean_vector_baseline", "degraded")
-    ae_rec, rec_rows = totals("autoencoder", "recovery")
-    base_rec, _ = totals("mean_vector_baseline", "recovery")
-    ae_norm, norm_rows = totals("autoencoder", "validation_normal")
-    base_norm, _ = totals("mean_vector_baseline", "validation_normal")
+    ae_deg, deg_rows = offline_totals("autoencoder", "degraded")
+    base_deg, _ = offline_totals("mean_vector_baseline", "degraded")
+    ae_rec, rec_rows = offline_totals("autoencoder", "recovery")
+    base_rec, _ = offline_totals("mean_vector_baseline", "recovery")
+    ae_norm, norm_rows = offline_totals("autoencoder", "validation_normal")
+    base_norm, _ = offline_totals("mean_vector_baseline", "validation_normal")
+    runtime_ae_norm, runtime_norm_rows = runtime_totals(
+        "autoencoder", "validation_normal"
+    )
+    runtime_base_norm, _ = runtime_totals("mean_vector_baseline", "validation_normal")
     outside = sum(
         int(
             fold["runtime_policy"]["streams"]["autoencoder"]["recovery"][
@@ -1102,17 +1315,19 @@ def _phase_answer(folds: Sequence[dict[str, Any]]) -> str:
         for fold in folds
     )
     return (
-        "Measured under the frozen runtime policy across "
-        f"{len(folds)} folds (identical evaluation rows scored in each fold): "
-        f"degraded detected {ae_deg}/{deg_rows} by the autoencoder and "
-        f"{base_deg}/{deg_rows} by the baseline; recovery flagged {ae_rec}/{rec_rows} "
-        f"vs {base_rec}/{rec_rows}; held-out normal flagged {ae_norm}/{norm_rows} vs "
-        f"{base_norm}/{norm_rows}. Degraded detection is saturated for both methods, "
-        "so the discriminating axis in this corpus is normal specificity. "
-        f"{outside} of the autoencoder's recovery flags fell outside its training "
-        "feature range, consistent with a distribution shift rather than a "
-        "measured service fault; recovery windows were collected in source/runs "
-        "and workload bands different from the fold's training normals."
+        "Comparable per-method training-error rule (Phase 0.13): across "
+        f"{len(folds)} folds the autoencoder flagged {ae_norm}/{norm_rows} held-out "
+        f"normal window evaluations vs {base_norm}/{norm_rows} for the baseline, "
+        f"{ae_deg}/{deg_rows} degraded vs {base_deg}/{deg_rows} (saturated for both "
+        f"methods, so that axis cannot separate them), and {ae_rec}/{rec_rows} "
+        f"recovery vs {base_rec}/{rec_rows}. Raw runtime-policy measurements for the "
+        f"same rows: held-out normal flagged {runtime_ae_norm}/{runtime_norm_rows} vs "
+        f"{runtime_base_norm}/{runtime_norm_rows}; that view is not comparable due to "
+        "score scale (policy/score-scale interaction) and is not evidence of better "
+        f"anomaly detection. {outside} of the autoencoder's recovery flags fell "
+        "outside its training feature range, consistent with a distribution shift "
+        "rather than a measured service fault; recovery windows were collected in "
+        "source/runs and workload bands different from the fold's training normals."
     )
 
 
@@ -1161,31 +1376,26 @@ def answer_questions(
         ),
         "D_phase_behavior": _phase_answer(folds),
         "E_advantage_vs_baseline": (
-            "Under the runtime policy: "
-            f"{comparison['runtime_policy']['verdict']} "
-            f"({comparison['runtime_policy']['autoencoder_better_folds']}/{len(folds)} "
-            "folds better, "
-            f"{comparison['runtime_policy']['autoencoder_normal_regression_folds']} "
-            "with more normal false positives). Under the Phase 0.13 offline "
-            "training-error rule: "
-            f"{comparison['offline_training_error_rule']['verdict']} "
-            f"({comparison['offline_training_error_rule']['autoencoder_better_folds']}"
-            f"/{len(folds)} folds better, "
+            "No demonstrated detection advantage. "
+            f"{comparison['model_quality_conclusion']['statement'].capitalize()}. "
+            "Under the comparable per-method training-error rule the verdict is "
+            f"'{comparison['offline_training_error_rule']['verdict']}' "
+            f"({comparison['offline_training_error_rule']['autoencoder_better_folds']}/"
+            f"{len(folds)} folds better, "
             f"{comparison['offline_training_error_rule']['autoencoder_normal_regression_folds']} "
-            "with more normal false positives). No degraded-detection advantage "
-            "was observed: both methods flagged every degraded window in every "
-            "fold, so detection is saturated and cannot separate the methods. "
-            "Caveat: the runtime-policy difference is consistent with the frozen "
-            "0.5 fallback threshold never adapting for the mean-vector baseline, "
-            "whose z-scored reconstruction errors are far above the fallback; the "
-            "baseline threshold remained at the fallback in every fold, while the "
-            "autoencoder threshold adapted in most folds. That comparison is "
-            "therefore not evidence of better anomaly detection by the autoencoder."
+            "folds with more normal false positives). The runtime-policy view is "
+            "confounded by score-scale interaction with the frozen fallback "
+            "threshold and is therefore not used as evidence of detector-quality "
+            "advantage: "
+            f"{comparison['runtime_policy']['reason']}"
         ),
         "F_repetition_across_runs": (
             "Results are reported per fold, so each validation source/run is "
             "separately visible; the verdict counts folds rather than averaging "
-            "them."
+            "them. Degraded and recovery rows are the same source windows scored "
+            "in every fold, so aggregate row counts are repeated, nested "
+            "observations rather than independent experiments; source/run is the "
+            "analysis unit."
         ),
         "G_workload_confounding": _workload_answer(inventory),
     }
@@ -1257,6 +1467,7 @@ def run_pipeline(
     )
     training_timestamp = datetime.now(timezone.utc).isoformat()
     sources = sorted({row.source for row in normal_rows})
+    provenance = code_provenance(code_commit)
     artifact = write_draft_artifact(
         output_dir=output_dir,
         model=model,
@@ -1267,6 +1478,7 @@ def run_pipeline(
         training_timestamp=training_timestamp,
         corpus_sources=sources,
         code_commit=code_commit,
+        code_provenance_values=provenance,
     )
 
     inventory = {
@@ -1286,10 +1498,14 @@ def run_pipeline(
     report: dict[str, Any] = {
         "phase": "0.21",
         "objective": (
-            "Train the runtime 2-8-2-8-2 autoencoder on eligible normal data and "
-            "evaluate it against the established baseline; emit a draft artifact."
+            "Train the runtime 2-8-2-8-2 autoencoder on eligible normal data, "
+            "compare it against the established mean-vector baseline under the "
+            "comparable Phase 0.13 rule, and emit a draft artifact. The "
+            "runtime-policy view is reported as measurements only and is not a "
+            "model-quality comparison."
         ),
         "code_commit": code_commit,
+        "code_provenance": provenance,
         "configuration": {
             "runtime_architecture": list(RUNTIME_ARCHITECTURE),
             "feature_order": list(FEATURE_ORDER),
@@ -1302,6 +1518,18 @@ def run_pipeline(
             "promotion_status": "draft",
         },
         "corpus_inventory": inventory,
+        "evaluation_repetition": {
+            "note": (
+                "degraded and recovery rows are the same source windows scored "
+                "in every fold; 48 rows x 14 folds = 672 row evaluations is not "
+                "672 independent experiments. Source/run is the analysis unit."
+            ),
+            "folds": len(folds),
+            "degraded_rows_per_fold": len(degraded_rows),
+            "recovery_rows_per_fold": len(recovery_rows),
+            "degraded_row_evaluations": len(degraded_rows) * len(folds),
+            "recovery_row_evaluations": len(recovery_rows) * len(folds),
+        },
         "workload_context": workload_context(input_paths),
         "normalization": deployed_normalization.to_dict(),
         "deployed_training": {
@@ -1322,6 +1550,43 @@ def run_pipeline(
         render_markdown(report), encoding="utf-8", newline="\n"
     )
     return report
+
+
+def working_tree_dirty() -> bool | None:
+    """Whether the working tree had changes when the pipeline ran.
+
+    Best effort: returns None when Git cannot be queried instead of guessing.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return bool(result.stdout.strip())
+
+
+def code_provenance(execution_commit: str | None) -> dict[str, Any]:
+    """Distinguish the training execution commit from the artifact source commit.
+
+    ``training_execution_commit`` is what HEAD pointed at when the pipeline ran
+    (``None`` when it could not be read). ``artifact_source_commit`` is never
+    inferred: a later commit must not be claimed retroactively. Missing values
+    stay ``None`` rather than being fabricated.
+    """
+    return {
+        "training_execution_commit": execution_commit,
+        "working_tree_dirty": working_tree_dirty(),
+        "artifact_source_commit": None,
+        "note": PROVENANCE_NOTE,
+    }
 
 
 def read_git_commit() -> str | None:
@@ -1394,10 +1659,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "weights_sha256": artifact["weights_sha256"],
                 "manifest_path": artifact["manifest_path"],
                 "folds": report["aggregate"]["comparison"]["folds"],
-                "comparison_verdicts": {
-                    name: report["aggregate"]["comparison"][name]["verdict"]
-                    for name in ("runtime_policy", "offline_training_error_rule")
-                },
+                "model_quality_conclusion": report["aggregate"]["comparison"][
+                    "model_quality_conclusion"
+                ]["verdict"],
+                "offline_rule_verdict": report["aggregate"]["comparison"][
+                    "offline_training_error_rule"
+                ]["verdict"],
+                "runtime_policy_verdict": report["aggregate"]["comparison"][
+                    "runtime_policy"
+                ]["verdict"],
+                "runtime_policy_comparison_validity": report["aggregate"][
+                    "comparison"
+                ]["runtime_policy"]["comparison_validity"],
+                "training_execution_commit": report["code_provenance"][
+                    "training_execution_commit"
+                ],
+                "working_tree_dirty": report["code_provenance"][
+                    "working_tree_dirty"
+                ],
             },
             indent=2,
             sort_keys=True,

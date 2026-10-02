@@ -19,19 +19,24 @@ from scripts.train_runtime_detector import (
     DEFAULT_EPOCHS,
     DEFAULT_LEARNING_RATE,
     DEFAULT_SEED,
+    PROVENANCE_NOTE,
     DataError,
     RuntimeThresholdReplay,
     TrainConfig,
     TrainingError,
     assert_output_dir_untracked,
+    code_provenance,
+    compare_methods,
     main,
     read_git_commit,
     run_pipeline,
     train_runtime_autoencoder,
+    working_tree_dirty,
 )
 from services.anomaly_service.artifact import (
     ARTIFACT_FORMAT_VERSION,
     RUNTIME_ARCHITECTURE,
+    RUNTIME_THRESHOLD_RULE as CONTRACT_THRESHOLD_RULE,
     RUNTIME_BASELINE_MAX_OBSERVATIONS,
     RUNTIME_THRESHOLD_RULE,
     ArtifactPromotionError,
@@ -333,6 +338,13 @@ def test_manifest_matches_runtime_contract_and_is_always_draft(tmp_path):
     assert provenance["code_commit"] == "test-commit"
     assert provenance["training_config"]["seed"] == TEST_CONFIG.seed
     assert provenance["corpus_sha256"] == report["corpus_inventory"]["corpus_sha256"]
+    # Commit semantics must be honest: the execution commit is recorded, a
+    # future "source commit" is never inferred, and the note says so.
+    assert provenance["training_execution_commit"] == "test-commit"
+    assert provenance["artifact_source_commit"] is None
+    assert provenance["provenance_note"] == PROVENANCE_NOTE
+    assert provenance["working_tree_dirty"] in (True, False, None)
+    assert manifest["threshold_rule"] == CONTRACT_THRESHOLD_RULE
 
 
 def test_artifact_loads_only_with_allow_unapproved(tmp_path):
@@ -394,7 +406,15 @@ def test_evidence_document_records_required_provenance(tmp_path):
     assert "[2, 8, 2, 8, 2]" in text
     assert report["artifact"]["weights_sha256"] in text
     assert "draft" in text
-    for section in ("Configuration", "Corpus inventory", "Aggregate", "Limitations"):
+    for section in (
+        "Conclusion (read first)",
+        "Configuration",
+        "Corpus inventory",
+        "Comparable evaluation",
+        "Runtime-policy measurements",
+        "Workload context",
+        "Limitations",
+    ):
         assert section in text
     assert set(report["answers"]) == {
         "A_normal_data_used",
@@ -448,6 +468,212 @@ def test_replay_policy_matches_runtime_detector_exactly():
     assert replay.threshold() == pytest.approx(
         detector.calculate_dynamic_threshold(), abs=2e-6
     )
+
+
+# --- Phase 0.21.1 corrective tests -------------------------------------------
+
+
+def _synthetic_fold(
+    fold: int,
+    *,
+    offline_ae_normal_fp: int,
+    offline_base_normal_fp: int,
+    offline_ae_degraded: int = 48,
+    offline_base_degraded: int = 48,
+    runtime_ae_normal_fp: int,
+    runtime_base_normal_fp: int,
+    runtime_ae_degraded: int = 48,
+    runtime_base_degraded: int = 48,
+    runtime_ae_threshold_max: float = 0.5,
+    runtime_base_threshold_max: float = 0.5,
+) -> dict:
+    """Minimal fold record shaped exactly like the pipeline's fold output."""
+    return {
+        "fold": fold,
+        "offline_training_error_rule": {
+            "autoencoder": {
+                "validation_normal": {"flagged": offline_ae_normal_fp},
+                "degraded": {"flagged": offline_ae_degraded},
+            },
+            "mean_vector_baseline": {
+                "validation_normal": {"flagged": offline_base_normal_fp},
+                "degraded": {"flagged": offline_base_degraded},
+            },
+        },
+        "runtime_policy": {
+            "streams": {
+                "autoencoder": {
+                    "validation_normal": {
+                        "flagged": runtime_ae_normal_fp,
+                        "threshold_max": runtime_ae_threshold_max,
+                    },
+                    "degraded": {"flagged": runtime_ae_degraded},
+                },
+                "mean_vector_baseline": {
+                    "validation_normal": {
+                        "flagged": runtime_base_normal_fp,
+                        "threshold_max": runtime_base_threshold_max,
+                    },
+                    "degraded": {"flagged": runtime_base_degraded},
+                },
+            }
+        },
+    }
+
+
+def _score_scale_folds(count: int = 14) -> list[dict]:
+    """The observed Phase 0.21 shape: autoencoder better only under the policy view."""
+    return [
+        _synthetic_fold(
+            index + 1,
+            offline_ae_normal_fp=1,
+            offline_base_normal_fp=0,
+            runtime_ae_normal_fp=0,
+            runtime_base_normal_fp=8,
+        )
+        for index in range(count)
+    ]
+
+
+def test_runtime_policy_cannot_yield_a_model_quality_advantage_verdict():
+    folds = _score_scale_folds()
+    comparison = compare_methods(folds)
+    policy = comparison["runtime_policy"]
+    assert policy["verdict"] == "not_comparable_due_to_score_scale"
+    assert policy["comparison_validity"] == "invalid_for_model_quality_comparison"
+    assert policy["is_superiority_evidence"] is False
+    assert "fallback" in policy["reason"]
+    assert comparison["model_quality_conclusion"]["verdict"] == "no_demonstrated_advantage"
+    assert comparison["model_quality_conclusion"]["basis"] == "offline_training_error_rule"
+    # Raw measurements survive even though they never become a verdict.
+    assert policy["observed_fold_counts"]["autoencoder_more_degraded_flags_folds"] == 0
+    assert policy["fallback_pinned_folds"]["mean_vector_baseline"] == len(folds)
+    assert policy["fallback_pinned_folds"]["autoencoder"] == len(folds)
+    # The banned formal verdict never appears anywhere in the comparison payload.
+    assert "repeated_tradeoff_advantage" not in json.dumps(comparison)
+
+
+def test_offline_rule_still_reports_no_demonstrated_advantage_conservatively():
+    comparison = compare_methods(_score_scale_folds())
+    offline = comparison["offline_training_error_rule"]
+    assert offline["comparison_validity"] == "valid_for_model_comparison"
+    assert offline["verdict"] in (
+        "no_demonstrated_advantage",
+        "inconclusive",
+        "repeated_tradeoff_improvement",
+    )
+    # More normal false positives in every fold means no advantage, not a win.
+    assert offline["verdict"] != "repeated_tradeoff_improvement"
+    assert offline["autoencoder_normal_regression_folds"] == 14
+
+
+def test_runtime_policy_measurements_are_preserved(tmp_path):
+    _, _, _, report = run_test_pipeline(tmp_path)
+    aggregate = report["aggregate"]
+    for method in ("autoencoder", "mean_vector_baseline"):
+        for stream in ("validation_normal", "degraded", "recovery"):
+            entry = aggregate["runtime_policy"][method][stream]
+            assert entry["rows"] > 0
+            assert "flagged" in entry
+    assert "runtime_policy_fallback_pinned_folds" in aggregate
+    for fold in report["folds"]:
+        for method in ("autoencoder", "mean_vector_baseline"):
+            stream = fold["runtime_policy"]["streams"][method]["validation_normal"]
+            assert "threshold_min" in stream and "threshold_max" in stream
+            assert stream["scores"]["n"] == stream["n"]
+
+
+def test_evidence_wording_is_not_misleading(tmp_path):
+    _, _, _, report = run_test_pipeline(tmp_path)
+    markdown = (tmp_path / "evidence.md").read_text(encoding="utf-8")
+    payload = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    combined = markdown + json.dumps(payload)
+
+    # Required corrective language.
+    assert "not_comparable_due_to_score_scale" in combined
+    assert "invalid_for_model_quality_comparison" in combined
+    assert "not comparable due to score scale" in markdown
+    assert "policy/score-scale interaction" in markdown
+    assert "not evidence of better anomaly detection" in markdown
+    assert "no demonstrated advantage" in markdown.lower()
+
+    # The misleading formal verdict must be gone entirely, and the policy view
+    # must never be headlined as a win.
+    assert "repeated_tradeoff_advantage" not in combined
+    assert "autoencoder wins" not in markdown.lower()
+    assert payload["aggregate"]["comparison"]["runtime_policy"][
+        "is_superiority_evidence"
+    ] is False
+    assert payload["aggregate"]["comparison"]["model_quality_conclusion"][
+        "verdict"
+    ] == "no_demonstrated_advantage"
+
+
+def test_evaluation_repetition_is_qualified(tmp_path):
+    _, inputs, _, report = run_test_pipeline(tmp_path)
+    repetition = report["evaluation_repetition"]
+    assert repetition["folds"] == len(report["folds"])
+    assert repetition["degraded_rows_per_fold"] == 6
+    assert repetition["degraded_row_evaluations"] == 6 * repetition["folds"]
+    assert "not" in repetition["note"] and "independent experiments" in repetition["note"]
+    markdown = (tmp_path / "evidence.md").read_text(encoding="utf-8")
+    assert "repeated, nested observations" in markdown
+    assert "source/run is the" in markdown.lower()
+    assert any("degraded" in row.name for row in inputs)
+
+
+def test_provenance_distinguishes_execution_commit_from_source_commit():
+    baseline = code_provenance("deadbeef")
+    assert baseline["training_execution_commit"] == "deadbeef"
+    assert baseline["artifact_source_commit"] is None
+    assert baseline["note"] == PROVENANCE_NOTE
+    # The execution commit is echoed, never replaced by a guessed or future SHA.
+    assert code_provenance(None)["training_execution_commit"] is None
+    assert code_provenance(None)["artifact_source_commit"] is None
+    assert working_tree_dirty() in (True, False, None)
+
+
+def test_artifact_provenance_does_not_fabricate_a_source_commit(tmp_path):
+    _, _, output, report = run_test_pipeline(tmp_path)
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    provenance = manifest["training_provenance"]
+    assert provenance["training_execution_commit"] == "test-commit"
+    assert provenance["artifact_source_commit"] is None
+    assert provenance["code_commit"] == provenance["training_execution_commit"]
+    assert report["code_provenance"]["artifact_source_commit"] is None
+    assert report["code_provenance"]["training_execution_commit"] == "test-commit"
+
+
+def test_manifest_threshold_rule_is_the_authoritative_phase_0_20_rule(tmp_path):
+    _, _, output, _ = run_test_pipeline(tmp_path)
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["threshold_rule"] == CONTRACT_THRESHOLD_RULE
+    assert manifest["threshold_rule"]["max_observations"] == 1000
+    # The pipeline defines no second threshold constant of its own.
+    source = (PROJECT_ROOT / "scripts" / "train_runtime_detector.py").read_text(
+        encoding="utf-8"
+    )
+    assert "RUNTIME_BASELINE_MAX_OBSERVATIONS =" not in source
+    assert "RUNTIME_THRESHOLD_RULE =" not in source
+    assert "from services.anomaly_service.artifact import" in source
+
+
+def test_no_duplicate_phase_0_20_implementation_is_introduced():
+    """The 0.21 branch must reuse the authoritative Phase 0.20 contract files."""
+    artifact_module = (
+        PROJECT_ROOT / "services" / "anomaly_service" / "artifact.py"
+    ).read_text(encoding="utf-8")
+    # Single definition of the constants; no shadow copies in the 0.21 pipeline.
+    assert artifact_module.count("RUNTIME_BASELINE_MAX_OBSERVATIONS = 1000") == 1
+    assert artifact_module.count('RUNTIME_THRESHOLD_RULE: dict[str, Any] = {') == 1
+    pipeline = (PROJECT_ROOT / "scripts" / "train_runtime_detector.py").read_text(
+        encoding="utf-8"
+    )
+    assert "load_detector_artifact" in pipeline  # reuses the Phase 0.20 loader
+    assert "class DetectorArtifactManifest" not in pipeline
+    assert "class DetectorNormalization" not in pipeline
+    assert "def sha256_file" not in pipeline
+    assert "from services.anomaly_service.artifact import" in pipeline
 
 
 def test_runtime_policy_values_are_the_frozen_constants():

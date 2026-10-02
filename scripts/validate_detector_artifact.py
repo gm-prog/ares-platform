@@ -12,7 +12,7 @@ Exit codes:
 
     0  artifact is valid (and approved, unless --allow-unapproved is given)
     1  artifact failed validation (see "category" in the JSON output)
-    2  the artifact could not be read at all (missing manifest/weights)
+    2  the manifest could not be read at all (for example, missing/unreadable manifest)
 
 Usage:
 

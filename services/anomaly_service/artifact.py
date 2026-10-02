@@ -67,7 +67,6 @@ KNOWN_PROMOTION_STATUSES = ("draft", "candidate", "approved", "rejected")
 
 DEFAULT_WEIGHTS_FILENAME = "weights.pt"
 
-#: Upper bound on the process-local dynamic-baseline window (Phase 0.20 contract).
 RUNTIME_BASELINE_MAX_OBSERVATIONS = 1000
 
 #: Threshold policy the runtime detector implements. An artifact that declares

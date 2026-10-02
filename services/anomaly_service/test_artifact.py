@@ -894,3 +894,21 @@ def test_manifest_hash_of_weights_is_sha256_of_file_bytes(tmp_path: Path):
     manifest = load_manifest(manifest_path)
     expected = hashlib.sha256(weights_path.read_bytes()).hexdigest()
     assert manifest.weights_sha256 == expected
+
+
+
+def test_threshold_contract_freezes_the_baseline_window_bound():
+    assert RUNTIME_THRESHOLD_RULE["max_observations"] == 1000
+    detector = AnomalyDetector()
+    assert detector.baseline_losses.maxlen == RUNTIME_THRESHOLD_RULE["max_observations"]
+
+
+def test_reset_artifact_replaces_the_loaded_model(tmp_path: Path, restored_detector):
+    manifest_path, _ = _write_artifact(tmp_path)
+    restored_detector.load_artifact(manifest_path=manifest_path)
+    loaded_model = restored_detector.model
+    restored_detector.reset_artifact()
+    assert restored_detector.model is not loaded_model
+    assert restored_detector.is_ready is False
+    assert restored_detector.normalization is None
+    assert restored_detector.artifact_manifest is None

@@ -41,7 +41,7 @@ The manifest contains at minimum:
 | `architecture` | Must be `[2, 8, 2, 8, 2]` |
 | `feature_order` | Must equal the frozen feature order exactly |
 | `normalization` | Produced by `DetectorNormalization.to_dict()`; parsed by `from_dict()` |
-| `threshold_rule` | Must equal the runtime threshold policy |
+| `threshold_rule` | Must equal the runtime threshold policy, including warm-up 50, fallback `0.5`, `mean + 3.0 × population_stdev`, sub-threshold-only updates, and `max_observations=1000` |
 | `promotion_status` | `draft`, `candidate`, `approved`, or `rejected` |
 | `training_provenance` | Non-empty object with `source` and a timezone-aware `created_utc` |
 | `weights_sha256` | Lowercase SHA-256 hex digest of the weights file bytes |
