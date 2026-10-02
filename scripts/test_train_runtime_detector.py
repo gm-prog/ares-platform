@@ -16,6 +16,8 @@ import torch
 from scripts.payment_telemetry import TelemetryObservation
 from scripts.train_runtime_detector import (
     DEFAULT_BATCH_SIZE,
+    SOURCE_SEPARATION_NOTE,
+    THRESHOLD_PARTICIPATION_NOTE,
     DEFAULT_EPOCHS,
     DEFAULT_LEARNING_RATE,
     DEFAULT_SEED,
@@ -424,6 +426,7 @@ def test_evidence_document_records_required_provenance(tmp_path):
         "E_advantage_vs_baseline",
         "F_repetition_across_runs",
         "G_workload_confounding",
+        "H_evidence_availability",
     }
     for fold in report["folds"]:
         for method in ("autoencoder", "mean_vector_baseline"):
@@ -432,6 +435,96 @@ def test_evidence_document_records_required_provenance(tmp_path):
             assert streams["recovery"]["n"] == 6
             assert streams["validation_normal"]["by_source"]
             assert "true_positives" in streams["degraded"]
+
+
+# --- Phase 0.21.2 wording truthfulness ---------------------------------------
+
+
+def test_no_false_claim_of_committed_raw_evidence(tmp_path):
+    """Raw evidence is Git-ignored: rendered evidence must not claim otherwise."""
+    _, _, _, report = run_test_pipeline(tmp_path)
+    markdown = (tmp_path / "evidence.md").read_text(encoding="utf-8")
+    assert "committed alongside" not in markdown
+    availability = report["evidence_availability"]
+    assert availability["raw_evidence_tracked_in_git"] is False
+    assert availability["generated_this_run"] is True
+    assert "not tracked by Git" in availability["note"]
+    assert "not equivalent to" in availability["note"]
+    assert "Evidence availability" in markdown
+    assert "Raw evidence tracked by Git: false" in markdown
+    # Repository truth: no raw 0.21 evidence is tracked.
+    tracked = subprocess.run(
+        ["git", "ls-files", "data/telemetry"],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    assert tracked == ""
+
+
+def test_documentation_does_not_claim_git_holds_raw_evidence():
+    doc = (PROJECT_ROOT / "docs" / "phase-0.21-runtime-detector-training.md").read_text(
+        encoding="utf-8"
+    )
+    assert "committed alongside" not in doc
+    assert "not present in the Git tree" in doc
+    assert "neither regenerated nor reconstructed" in doc
+    assert "historical" in doc
+    # A summary must never be presented as raw evidence.
+    assert "not a substitute for raw" in doc
+
+def test_source_separation_wording_distinguishes_held_out_from_reused(tmp_path):
+    _, _, _, report = run_test_pipeline(tmp_path)
+    separation = report["source_separation"]
+    assert separation["held_out"] == "normal windows only, by whole source/run (walk-forward)"
+    assert "degraded and recovery" in separation["reused_evaluation_rows"]
+    assert separation["analysis_unit"] == "source/run"
+    assert separation["note"] == SOURCE_SEPARATION_NOTE
+    markdown = (tmp_path / "evidence.md").read_text(encoding="utf-8")
+    assert "reused across folds" in markdown
+    assert "not independent" in markdown or "nested" in markdown
+    doc = (PROJECT_ROOT / "docs" / "phase-0.21-runtime-detector-training.md").read_text(
+        encoding="utf-8"
+    )
+    assert "applies to normal data" in doc
+    assert "reused in every" in doc
+    # The over-broad phrasing must be gone.
+    assert "held-out, source-separated normal, degraded, and recovery" not in doc
+
+
+def test_threshold_wording_is_precise_about_runtime_replay(tmp_path):
+    _, _, _, report = run_test_pipeline(tmp_path)
+    participation = report["threshold_participation"]
+    assert set(participation["excluded_from"]) == {
+        "normalization fitting",
+        "model-weight training",
+        "threshold selection",
+    }
+    assert "state machine" in participation["runtime_policy_replay"]
+    assert participation["note"] == THRESHOLD_PARTICIPATION_NOTE
+    assert "do not participate in normalization fitting" in participation["note"]
+    assert "passed through the frozen state machine" in participation["note"]
+    markdown = (tmp_path / "evidence.md").read_text(encoding="utf-8")
+    assert "do not participate in normalization fitting" in markdown
+    for source in (
+        PROJECT_ROOT / "docs" / "phase-0.21-runtime-detector-training.md",
+        PROJECT_ROOT / "scripts" / "train_runtime_detector.py",
+    ):
+        text = source.read_text(encoding="utf-8")
+        # Too-broad claim: degraded/recovery never affect any runtime threshold.
+        assert "never influence any threshold" not in text
+        assert "never fit normalization, weights, or any threshold" not in text
+        assert "never influence fitting, threshold selection" not in text
+
+
+def test_evidence_answer_reports_availability(tmp_path):
+    _, _, _, report = run_test_pipeline(tmp_path)
+    answer = report["answers"]["H_evidence_availability"]
+    assert "not tracked by Git" in answer
+    assert "not regenerated" in answer
+    markdown = (tmp_path / "evidence.md").read_text(encoding="utf-8")
+    assert "H_evidence_availability" in markdown
 
 
 # --- runtime policy equivalence ---------------------------------------------

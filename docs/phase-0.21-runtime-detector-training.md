@@ -8,7 +8,8 @@ follow-up question:
 > Does a freshly trained autoencoder using the **actual runtime architecture**
 > (`2 → 8 → 2 → 8 → 2`, i.e. `MetricAutoencoder(input_dim=2, latent_dim=2)`)
 > show any measurable advantage over the existing mean-vector baseline on
-> held-out, source-separated normal, degraded, and recovery data?
+> source/run-held-out normal evaluation, plus evaluation-only degraded and
+> recovery windows reused across folds?
 
 Any outcome — useful, not useful, or inconclusive — is an acceptable result of
 this phase. The pipeline exists to produce auditable evidence, not to reach a
@@ -82,15 +83,19 @@ training configuration (500 epochs, batch size 32, learning rate 0.01, seed 42).
 * Evidence wording and rendering were rewritten so the policy/score-scale
   interaction cannot be read as detector superiority.
 
-**Evidence regeneration: none.** The JSON/Markdown evidence committed alongside
-this documentation was produced earlier by the Phase 0.21 implementation before
-the corrective wording changes, and the local telemetry corpus used to produce it
-was lost in a sandbox rollback, so it could not be regenerated here. Its
-measurements remain the measurements of record; re-running the documented
-command with an equivalent corpus reproduces the corrected rendering. The
-generated file keeps its own `code_provenance` block, which records the commit
-checked out at execution time rather than asserting the final implementation
-commit.
+**Evidence availability: the original raw evidence is not in Git.** The original
+Phase 0.21 generated JSON/Markdown evidence is not present in the Git tree, and
+this corrective phase does not regenerate or reconstruct the raw experiment. The
+underlying telemetry corpus was lost during a sandbox rollback (the sandbox
+returned to a pre-Phase-0.21 commit and `data/telemetry/` — which is Git-ignored
+— was empty), so no re-run was possible without collecting a new corpus, which
+this task deliberately did not do. The documented measurements below are retained
+as **historical summary evidence** from the original execution; they are not raw
+evidence, and this document does not claim that the repository contains the raw
+evidence. Re-running the documented command against an equivalent corpus
+regenerates both the measurements and the corrected rendering. Each generated
+run records its own `code_provenance` block, including the commit checked out at
+execution time, rather than asserting the final implementation commit.
 
 ## What this pipeline does not do
 
@@ -108,6 +113,9 @@ commit.
   (0.5), the multiplier (3.0), the population-standard-deviation statistic, the
   sub-threshold-only baseline update, and the 1000-observation baseline cap are
   exactly the shipped runtime rule and are declared verbatim in the manifest.
+  Degraded and recovery rows do not participate in normalization fitting, weight
+  training, or threshold selection; during runtime-policy replay they are passed
+  through the frozen state machine as evaluation observations.
 * It does not add detector features. Only the frozen features `avg_latency_ms`
   and `error_rate_pct` are used; request rate, CPU, packet loss, scheduler
   lateness, event-loop lag, concurrency, and fault configuration are never
@@ -127,10 +135,15 @@ definition, reused rather than re-derived:
 * prepared candidate files (`scripts/prepare_training_data.py --output …`) are
   accepted directly and their provenance is re-checked against the source rows.
 
-Degraded and recovery rows are loaded for evaluation only. They never fit
-normalization parameters, weights, or any threshold, and the test suite asserts
-this by training twice — with and without the evaluation phases present — and
-requiring byte-identical weights.
+Degraded and recovery rows are loaded for evaluation only. They do not
+participate in normalization fitting, weight training, or threshold selection,
+and no checkpoint is chosen from them; the test suite asserts the training part
+of this by training twice — with and without the evaluation phases present — and
+requiring byte-identical weights. During runtime-policy replay they are passed
+through the frozen state machine as evaluation observations, so the
+process-local runtime baseline can evolve under the real runtime update rule
+while they are scored. That is scoring behavior, not fitting: no artifact,
+normalization value, or threshold is selected from those rows.
 
 ## Evaluation design
 
@@ -141,7 +154,9 @@ The pipeline reuses the Phase 0.12/0.13/0.18 methodology:
 * expanding walk-forward folds hold out one **whole later** source/run as
   validation while all strictly earlier groups train (`walk_forward_folds`); a
   source/run is never split between training and validation, and rows are never
-  shuffled across runs;
+  shuffled across runs. **This source-held-out treatment applies to normal data
+  only**: degraded and recovery windows are evaluation-only rows reused in every
+  fold, so fold results for those phases are correlated by construction;
 * each fold trains its own model and fits its own `DetectorNormalization` from
   its training rows only;
 * two comparison views are reported, and they are **not** interchangeable:
@@ -230,8 +245,9 @@ The run emits `runtime-detector-evaluation.json` and
 `runtime-detector-evaluation.md` next to the artifact, covering the corpus
 inventory, per-fold and per-source/run results for both methods under both
 scoring rules, normalization parameters, training/validation losses, the
-artifact identifier, its weights SHA-256, the promotion status, and the code
-commit.
+artifact identifier, its weights SHA-256, the promotion status, commit
+provenance, and an explicit `evidence_availability` block stating where the
+generated evidence was written and that it is not tracked by Git.
 
 Language in the report stays descriptive (`observed`, `measured`, `consistent
 with`, `not demonstrated`, `inconclusive`). Source/run is the analysis unit and
@@ -239,3 +255,28 @@ windows are nested observations: degraded and recovery rows repeat across folds
 and are not independent samples. Workload bands are context only. A draft
 artifact is not a production-approved detector, and this phase deliberately
 does not build promotion or deployment tooling.
+
+## Evidence availability
+
+* Raw Phase 0.21 evidence (the JSON/Markdown produced by a run) is written to
+  the local, Git-ignored paths given on the command line
+  (`data/telemetry/training/phase-0.21/` by default). It is **not tracked by
+  Git**, and the repository does not claim to contain the original raw evidence.
+* The original Phase 0.21 raw evidence is **absent** from the Git tree. The
+  telemetry corpus that produced it was lost in a sandbox rollback, so this
+  corrective phase neither regenerated nor reconstructed it.
+* The measurements quoted in this document are retained as a **historical
+  summary** from the original execution. A summary is not a substitute for raw
+  evidence; treat these numbers as reported results, not as an artifact this
+  repository can currently re-derive.
+* Re-running the documented command against an equivalent corpus regenerates the
+  evidence with the corrected rendering and records its own `code_provenance`,
+  including the commit checked out at execution time.
+
+## Limitations
+
+Source/run is the analysis unit and windows are nested observations. Only normal
+data is source/run-held-out; degraded and recovery windows are evaluation-only
+rows reused across folds and are not independent samples. Workload bands are
+context, not detector inputs. A draft artifact is not a production-approved
+detector.

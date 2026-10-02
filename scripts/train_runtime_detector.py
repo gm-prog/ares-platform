@@ -24,7 +24,10 @@ This module is a training/evaluation pipeline only:
 Thresholds are not tuned here. The runtime policy is frozen: warm-up 50
 observations, fallback 0.5, ``mean + 3.0 x population_stdev``, sub-threshold-only
 baseline updates, at most 1000 baseline observations. Degraded and recovery rows
-never fit normalization, weights, or any threshold.
+do not participate in normalization fitting, weight training, or threshold
+selection. During runtime-policy replay they are passed through the frozen state
+machine as evaluation observations, so the process-local baseline may evolve
+according to the real runtime update rule while they are scored.
 
 Two evaluation views are reported, and they are **not** interchangeable:
 
@@ -115,6 +118,24 @@ EXIT_DATA_ERROR = 2
 
 #: Threshold rule recorded in the manifest comes from the artifact contract.
 RUNTIME_RULE = dict(RUNTIME_THRESHOLD_RULE)
+
+#: Precise statement of what is held out and what is reused.
+SOURCE_SEPARATION_NOTE = (
+    "Only normal rows are held out by source/run: folds train on all strictly "
+    "earlier normal source groups and validate on one whole later normal group. "
+    "Degraded and recovery windows are evaluation-only rows reused across folds, "
+    "so aggregate row counts are repeated, nested row evaluations rather than "
+    "independent experiments; source/run remains the analysis unit."
+)
+
+#: Precise statement of how degraded/recovery rows interact with thresholds.
+THRESHOLD_PARTICIPATION_NOTE = (
+    "Degraded and recovery rows do not participate in normalization fitting, "
+    "weight training, or threshold selection. During runtime-policy replay they "
+    "are passed through the frozen state machine as evaluation observations, so "
+    "the process-local runtime baseline can evolve under the real update rule "
+    "while they are scored."
+)
 
 #: Honest commit semantics for generated artifacts and evidence.
 PROVENANCE_NOTE = (
@@ -542,7 +563,10 @@ def evaluate_fold(
 
     Normalization and weights are fitted from ``training_rows`` only. Validation,
     degraded, and recovery rows are transformed with that training normalization
-    and never influence fitting, threshold selection, or checkpoint choice.
+    and do not participate in normalization fitting, weight training, or
+    threshold selection. No checkpoint is chosen from them. When they are
+    replayed through the runtime detector they are merely scored as evaluation
+    observations, which lets the frozen runtime baseline update itself.
     """
     if len(training_rows) < 2:
         raise DataError(f"fold {fold_index}: fewer than two normal training rows")
@@ -1110,6 +1134,15 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"Recovery rows: {inventory['recovery_rows']}"
     )
     lines.append(f"- Evaluation repetition: {repetition['note']}")
+    separation = report.get("source_separation", {})
+    lines.append(
+        "- Separation: held out = "
+        f"{separation.get('held_out', 'n/a')}; reused = "
+        f"{separation.get('reused_evaluation_rows', 'n/a')}; analysis unit = "
+        f"{separation.get('analysis_unit', 'n/a')}"
+    )
+    participation = report.get("threshold_participation", {})
+    lines.append(f"- Threshold participation: {participation.get('note', '')}")
     lines.append(
         "- Deployed normalization (fitted from all eligible normal rows): "
         f"`{json.dumps(report['normalization'])}`"
@@ -1257,6 +1290,24 @@ def render_markdown(report: dict[str, Any]) -> str:
         "promoted, and never auto-loaded by the runtime."
     )
     lines.append("")
+    lines.append("## Evidence availability")
+    lines.append("")
+    availability = report.get("evidence_availability", {})
+    lines.append(f"- {availability.get('note', '')}")
+    lines.append(
+        "- Raw evidence tracked by Git: "
+        f"{str(availability.get('raw_evidence_tracked_in_git', False)).lower()}"
+    )
+    lines.append(
+        "- Generated this run at: "
+        f"`{json.dumps(availability.get('generated_paths', {}), sort_keys=True)}`"
+    )
+    lines.append(
+        "- The original Phase 0.21 raw JSON/Markdown evidence is **not** present "
+        "in the Git tree, and this pipeline does not reconstruct it; the "
+        "documented measurements are a historical summary, not raw evidence."
+    )
+    lines.append("")
     lines.append("## Limitations")
     lines.append("")
     lines.append(
@@ -1391,13 +1442,18 @@ def answer_questions(
         ),
         "F_repetition_across_runs": (
             "Results are reported per fold, so each validation source/run is "
-            "separately visible; the verdict counts folds rather than averaging "
-            "them. Degraded and recovery rows are the same source windows scored "
-            "in every fold, so aggregate row counts are repeated, nested "
-            "observations rather than independent experiments; source/run is the "
-            "analysis unit."
+            "separately visible and the verdict counts folds rather than "
+            "averaging them. " + SOURCE_SEPARATION_NOTE
         ),
         "G_workload_confounding": _workload_answer(inventory),
+        "H_evidence_availability": (
+            "This run wrote its generated evidence to the local paths recorded "
+            "in `evidence_availability.generated_paths`; raw Phase 0.21 evidence "
+            "is not tracked by Git. The original Phase 0.21 raw evidence is "
+            "absent from the repository and was not regenerated here, so the "
+            "documented measurements remain a historical summary rather than raw "
+            "evidence."
+        ),
     }
 
 
@@ -1518,6 +1574,39 @@ def run_pipeline(
             "promotion_status": "draft",
         },
         "corpus_inventory": inventory,
+        "source_separation": {
+            "held_out": "normal windows only, by whole source/run (walk-forward)",
+            "reused_evaluation_rows": "degraded and recovery windows, every fold",
+            "analysis_unit": "source/run",
+            "note": SOURCE_SEPARATION_NOTE,
+        },
+        "threshold_participation": {
+            "excluded_from": [
+                "normalization fitting",
+                "model-weight training",
+                "threshold selection",
+            ],
+            "runtime_policy_replay": (
+                "scored as evaluation observations through the frozen state machine"
+            ),
+            "note": THRESHOLD_PARTICIPATION_NOTE,
+        },
+        "evidence_availability": {
+            "raw_evidence_tracked_in_git": False,
+            "generated_this_run": True,
+            "generated_paths": {
+                "json": evidence_json.as_posix(),
+                "markdown": evidence_markdown.as_posix(),
+            },
+            "note": (
+                "Generated evidence is written to the local paths above. Raw "
+                "Phase 0.21 evidence is not tracked by Git: data/telemetry/ is "
+                "ignored, and the repository does not claim to contain the "
+                "original raw evidence. Where raw evidence is absent, documented "
+                "measurements are a historical summary and are not equivalent to "
+                "raw evidence."
+            ),
+        },
         "evaluation_repetition": {
             "note": (
                 "degraded and recovery rows are the same source windows scored "
