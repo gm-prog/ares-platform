@@ -13,6 +13,11 @@ detector = AnomalyDetector()
 def health_check():
     return {"status": "healthy", "service": "anomaly_service"}
 
+@app.get("/api/v1/detector/status", status_code=status.HTTP_200_OK)
+def detector_status():
+    """Read-only readiness and safe artifact metadata (never file paths)."""
+    return detector.status()
+
 @app.post("/api/v1/detect", response_model=AnomalyResponse, status_code=status.HTTP_200_OK)
 def detect_anomaly(payload: MetricVectorPayload):
     if not detector.is_ready:
