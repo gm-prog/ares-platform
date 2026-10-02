@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Deque
 
 from services.anomaly_service.artifact import (
+    RUNTIME_BASELINE_MAX_OBSERVATIONS,
     ArtifactError,
     DetectorArtifactManifest,
     load_detector_artifact,
@@ -55,7 +56,9 @@ class AnomalyDetector:
         self.artifact_manifest: DetectorArtifactManifest | None = None
         self.criterion = nn.MSELoss(reduction='none')
         # Prototype state is process-local and resets when this process restarts.
-        self.baseline_losses: Deque[float] = deque(maxlen=1000)
+        self.baseline_losses: Deque[float] = deque(
+            maxlen=RUNTIME_BASELINE_MAX_OBSERVATIONS
+        )
 
     def load_artifact(
         self,

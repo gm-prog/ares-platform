@@ -67,6 +67,9 @@ KNOWN_PROMOTION_STATUSES = ("draft", "candidate", "approved", "rejected")
 
 DEFAULT_WEIGHTS_FILENAME = "weights.pt"
 
+#: Upper bound on the process-local dynamic-baseline window (Phase 0.20 contract).
+RUNTIME_BASELINE_MAX_OBSERVATIONS = 1000
+
 #: Threshold policy the runtime detector implements. An artifact that declares
 #: any other rule is rejected rather than silently served with runtime defaults.
 RUNTIME_THRESHOLD_RULE: dict[str, Any] = {
@@ -76,6 +79,7 @@ RUNTIME_THRESHOLD_RULE: dict[str, Any] = {
     "fallback_threshold": 0.5,
     "multiplier": 3.0,
     "baseline_update": "sub_threshold_only",
+    "max_observations": RUNTIME_BASELINE_MAX_OBSERVATIONS,
 }
 
 MANIFEST_REQUIRED_KEYS = (
