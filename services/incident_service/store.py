@@ -315,6 +315,25 @@ class IncidentStore:
         else:
             connection.execute("COMMIT")
 
+    @contextmanager
+    def _read(self, connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+        """One deferred read transaction: every statement sees one snapshot.
+
+        Without this, each ``SELECT`` would be its own implicit transaction and a
+        concurrent commit could land between them, so a detail response could mix
+        an incident row from one version with events from another. A deferred
+        transaction takes its read snapshot at the first read and holds it until
+        ``COMMIT``, which is exactly the coherence a detail response needs.
+        """
+        connection.execute("BEGIN DEFERRED")
+        try:
+            yield connection
+        except BaseException:
+            connection.execute("ROLLBACK")
+            raise
+        else:
+            connection.execute("COMMIT")
+
     def initialize(self) -> None:
         """Create the schema if absent; idempotent and safe to call repeatedly."""
         try:
@@ -802,7 +821,36 @@ class IncidentStore:
     def get_incident(self, incident_id: str) -> dict[str, Any] | None:
         self._ensure_initialized()
         with self._connect() as connection:
-            return self._fetch_incident(connection, incident_id)
+            with self._read(connection):
+                return self._fetch_incident(connection, incident_id)
+
+    def get_incident_detail(
+        self, incident_id: str, *, event_limit: int = DEFAULT_EVENT_LIMIT
+    ) -> dict[str, Any] | None:
+        """Everything one incident-detail response needs, from one read snapshot.
+
+        This is the single retrieval boundary for ``GET /api/v1/incidents/{id}``:
+        the incident row, its events, the true event count, and the referenced
+        observation identifiers are read inside one deferred transaction, so a
+        concurrent transition can never be half-visible. Returns ``None`` when the
+        incident does not exist.
+        """
+        self._ensure_initialized()
+        with self._connect() as connection:
+            with self._read(connection):
+                incident = self._fetch_incident(connection, incident_id)
+                if incident is None:
+                    return None
+                return {
+                    "incident": incident,
+                    "events": self._fetch_events(
+                        connection, incident_id, limit=event_limit
+                    ),
+                    "event_count": self._count_events(connection, incident_id),
+                    "referenced_observation_ids": self._fetch_referenced_observation_ids(
+                        connection, incident_id
+                    ),
+                }
 
     def list_incidents(
         self,
@@ -845,39 +893,21 @@ class IncidentStore:
     ) -> list[dict[str, Any]]:
         self._ensure_initialized()
         with self._connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT * FROM incident_events
-                 WHERE incident_id = ?
-                 ORDER BY sequence ASC
-                 LIMIT ?
-                """,
-                (incident_id, int(limit)),
-            ).fetchall()
-        return [_event_row_to_dict(row) for row in rows]
+            with self._read(connection):
+                return self._fetch_events(connection, incident_id, limit=limit)
 
     def count_incident_events(self, incident_id: str) -> int:
         self._ensure_initialized()
         with self._connect() as connection:
-            row = connection.execute(
-                "SELECT COUNT(*) AS total FROM incident_events WHERE incident_id = ?",
-                (incident_id,),
-            ).fetchone()
-        return int(row["total"])
+            with self._read(connection):
+                return self._count_events(connection, incident_id)
 
     def referenced_observation_ids(self, incident_id: str) -> list[str]:
         """Observation references reachable from the incident through its alerts."""
         self._ensure_initialized()
         with self._connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT DISTINCT observation_id FROM alerts
-                 WHERE incident_id = ? AND observation_id IS NOT NULL
-                 ORDER BY observation_id ASC
-                """,
-                (incident_id,),
-            ).fetchall()
-        return [row["observation_id"] for row in rows]
+            with self._read(connection):
+                return self._fetch_referenced_observation_ids(connection, incident_id)
 
     def transition_incident(
         self,
@@ -988,6 +1018,46 @@ class IncidentStore:
             "SELECT * FROM alerts WHERE alert_id = ?", (alert_id,)
         ).fetchone()
         return _alert_row_to_dict(row)
+
+    def _fetch_events(
+        self,
+        connection: sqlite3.Connection,
+        incident_id: str,
+        *,
+        limit: int = DEFAULT_EVENT_LIMIT,
+    ) -> list[dict[str, Any]]:
+        rows = connection.execute(
+            """
+            SELECT * FROM incident_events
+             WHERE incident_id = ?
+             ORDER BY sequence ASC
+             LIMIT ?
+            """,
+            (incident_id, int(limit)),
+        ).fetchall()
+        return [_event_row_to_dict(row) for row in rows]
+
+    def _count_events(
+        self, connection: sqlite3.Connection, incident_id: str
+    ) -> int:
+        row = connection.execute(
+            "SELECT COUNT(*) AS total FROM incident_events WHERE incident_id = ?",
+            (incident_id,),
+        ).fetchone()
+        return int(row["total"])
+
+    def _fetch_referenced_observation_ids(
+        self, connection: sqlite3.Connection, incident_id: str
+    ) -> list[str]:
+        rows = connection.execute(
+            """
+            SELECT DISTINCT observation_id FROM alerts
+             WHERE incident_id = ? AND observation_id IS NOT NULL
+             ORDER BY observation_id ASC
+            """,
+            (incident_id,),
+        ).fetchall()
+        return [row["observation_id"] for row in rows]
 
     def _fetch_event(
         self, connection: sqlite3.Connection, incident_id: str, sequence: int

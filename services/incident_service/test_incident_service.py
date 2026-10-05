@@ -13,11 +13,13 @@ writes must be atomic even when the second write of a transaction fails.
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
 import json
 from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sqlite3
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -28,6 +30,7 @@ from services.incident_service.schemas import ALLOWED_TRANSITIONS
 from services.incident_service.store import (
     DEFAULT_DB_ENV,
     IncidentStore,
+    StoreError,
     default_db_path,
 )
 
@@ -833,7 +836,9 @@ def test_firing_after_a_resolved_first_delivery_opens_the_incident(client, store
         "/api/v1/alerts", json=alert_payload(status="firing", observation_id=None)
     )
 
-    assert second.status_code == 201
+    # The alert was already recorded, so this delivery created no new alert
+    # resource: 200, not 201. The incident creation is still reported in the body.
+    assert second.status_code == 200
     body = second.json()
     assert body["alert_recorded"] is False
     assert body["incident_created"] is True
@@ -1127,7 +1132,9 @@ def test_resolved_alert_resolves_only_when_the_lifecycle_permits(client):
 
     response = client.post("/api/v1/alerts", json=alert_payload(status="resolved"))
 
-    assert response.status_code == 201
+    # Redelivery of the already-recorded alert: no new alert row, so 200.
+    assert response.status_code == 200
+    assert response.json()["alert_recorded"] is False
     body = response.json()
     assert body["incident_transition"] == {
         "applied": True,
@@ -1147,8 +1154,10 @@ def test_resolved_alert_from_open_is_reported_not_repaired(client):
 
     response = client.post("/api/v1/alerts", json=alert_payload(status="resolved"))
 
-    assert response.status_code == 201
+    # The alert row already existed (the firing delivery created it), so 200.
+    assert response.status_code == 200
     body = response.json()
+    assert body["alert_recorded"] is False
     assert body["incident_transition"] == {
         "applied": False,
         "reason": "transition_not_permitted",
@@ -1306,6 +1315,388 @@ def test_incident_events_never_cross_linked_by_id(store):
     assert store.count_incident_events(first) == 1
     assert store.count_incident_events(second) == 1
     assert store.get_incident_events(first)[0]["incident_id"] == first
+
+
+# --- snapshot-consistent incident detail (Objective A) --------------------------
+
+
+def _assert_detail_is_internally_coherent(detail: dict) -> None:
+    """The invariants that only hold when every part came from one snapshot.
+
+    ``detail`` is the store shape returned by ``IncidentStore.get_incident_detail``:
+    the incident, its events, the true event count, and the observations it
+    references.
+    """
+    incident = detail["incident"]
+    sequences = [event["sequence"] for event in detail["events"]]
+    assert sequences == list(range(1, detail["event_count"] + 1))
+    assert len(detail["events"]) == detail["event_count"]
+    # version starts at 1 with the creation event and advances once per event.
+    assert detail["event_count"] == incident["version"]
+    assert detail["events"][-1]["status_after"] == incident["status"]
+    assert all(
+        event["incident_id"] == incident["incident_id"] for event in detail["events"]
+    )
+
+
+def _api_detail_as_store_shape(body: dict) -> dict:
+    """View a flat detail response body through the store's detail shape."""
+    return {
+        "incident": body,
+        "events": body["events"],
+        "event_count": body["event_count"],
+        "referenced_observation_ids": body["referenced_observation_ids"],
+    }
+
+
+def test_detail_response_is_internally_coherent(client):
+    created = start_incident(client)
+    incident_id = created["incident"]["incident_id"]
+    for target in ("INVESTIGATING", "ESCALATED"):
+        assert transition_to(client, incident_id, target).status_code == 200
+
+    detail = client.get(f"/api/v1/incidents/{incident_id}").json()
+
+    _assert_detail_is_internally_coherent(_api_detail_as_store_shape(detail))
+    assert detail["status"] == "ESCALATED"
+    assert [event["status_after"] for event in detail["events"]] == [
+        "OPEN",
+        "INVESTIGATING",
+        "ESCALATED",
+    ]
+    assert detail["referenced_observation_ids"] == ["obs-0001"]
+
+
+def test_detail_event_limit_returns_a_coherent_prefix(client):
+    created = start_incident(client)
+    incident_id = created["incident"]["incident_id"]
+    for target in ("INVESTIGATING", "ESCALATED"):
+        assert transition_to(client, incident_id, target).status_code == 200
+
+    detail = client.get(
+        f"/api/v1/incidents/{incident_id}", params={"event_limit": 1}
+    ).json()
+
+    assert detail["event_count"] == 3  # the true total, from the same snapshot
+    assert detail["version"] == 3
+    assert [event["sequence"] for event in detail["events"]] == [1]
+    assert len(detail["events"]) == min(detail["event_count"], 1)
+
+
+def test_detail_read_uses_one_store_connection(client, store, monkeypatch):
+    """One connection means one read transaction, hence one snapshot."""
+    created = start_incident(client)
+    incident_id = created["incident"]["incident_id"]
+    assert transition_to(client, incident_id, "INVESTIGATING").status_code == 200
+
+    original_connect = IncidentStore._connect
+    opened: list[Path] = []
+
+    @contextmanager
+    def counting_connect(self):
+        opened.append(self.db_path)
+        with original_connect(self) as connection:
+            yield connection
+
+    monkeypatch.setattr(IncidentStore, "_connect", counting_connect)
+    response = client.get(f"/api/v1/incidents/{incident_id}")
+
+    assert response.status_code == 200
+    assert len(opened) == 1
+    _assert_detail_is_internally_coherent(_api_detail_as_store_shape(response.json()))
+
+
+def test_detail_route_reads_only_through_the_detail_boundary(client, store):
+    """The route must not assemble a detail response from independent reads."""
+    created = start_incident(client)
+    incident_id = created["incident"]["incident_id"]
+    assert transition_to(client, incident_id, "INVESTIGATING").status_code == 200
+
+    class DetailBoundaryStore:
+        def __init__(self, inner: IncidentStore) -> None:
+            self._inner = inner
+            self.calls: list[tuple[str, Any]] = []
+
+        def get_incident_detail(self, incident_id_arg, *, event_limit=50):
+            self.calls.append(("get_incident_detail", incident_id_arg))
+            return self._inner.get_incident_detail(
+                incident_id_arg, event_limit=event_limit
+            )
+
+        def _forbidden(self, name):  # pragma: no cover - must never run
+            raise AssertionError(f"detail route called {name} outside the boundary")
+
+        def get_incident(self, *args, **kwargs):
+            self._forbidden("get_incident")
+
+        def get_incident_events(self, *args, **kwargs):
+            self._forbidden("get_incident_events")
+
+        def count_incident_events(self, *args, **kwargs):
+            self._forbidden("count_incident_events")
+
+        def referenced_observation_ids(self, *args, **kwargs):
+            self._forbidden("referenced_observation_ids")
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    proxy = DetailBoundaryStore(store)
+    app.dependency_overrides[get_store] = lambda: proxy
+    try:
+        response = client.get(f"/api/v1/incidents/{incident_id}")
+    finally:
+        app.dependency_overrides[get_store] = lambda: store
+
+    assert response.status_code == 200
+    assert proxy.calls == [("get_incident_detail", incident_id)]
+    _assert_detail_is_internally_coherent(_api_detail_as_store_shape(response.json()))
+
+
+def test_detail_read_is_not_mixed_with_a_concurrent_transition(store, monkeypatch):
+    """A transition committed mid-read must be invisible to that response.
+
+    The concurrent write happens after the incident row has been read and before
+    the events/count/references are read, which is exactly the window that a
+    non-snapshot read pattern would expose.
+    """
+    seed_observation(store)
+    store.ingest_alert(alert=store_alert(), now=moment(0))
+    incident_id = store.get_alert("alert-0001")["incident_id"]
+    concurrent = IncidentStore(store.db_path)
+    triggered: list[bool] = []
+
+    original_fetch_events = IncidentStore._fetch_events
+
+    def fetch_events_after_concurrent_write(self, connection, incident, *, limit=50):
+        if not triggered:
+            triggered.append(True)
+            try:
+                concurrent.transition_incident(
+                    incident_id=incident,
+                    target_status="INVESTIGATING",
+                    actor="operator",
+                    reason="concurrent writer",
+                    now=moment(5),
+                )
+            except StoreError:  # pragma: no cover - platform without WAL readers
+                pytest.skip("platform does not allow a concurrent writer during a read")
+        return original_fetch_events(self, connection, incident, limit=limit)
+
+    monkeypatch.setattr(
+        IncidentStore, "_fetch_events", fetch_events_after_concurrent_write
+    )
+    detail = store.get_incident_detail(incident_id)
+
+    # The response is the pre-transition snapshot, in every component.
+    assert detail["incident"]["version"] == 1
+    assert detail["incident"]["status"] == "OPEN"
+    assert detail["event_count"] == 1
+    assert [event["sequence"] for event in detail["events"]] == [1]
+    assert [event["status_after"] for event in detail["events"]] == ["OPEN"]
+    _assert_detail_is_internally_coherent(detail)
+
+    # The concurrent transition did commit, so the reader really was isolated.
+    assert triggered == [True]
+    assert store.get_incident(incident_id)["version"] == 2
+    assert store.get_incident(incident_id)["status"] == "INVESTIGATING"
+    assert store.count_incident_events(incident_id) == 2
+
+
+def test_detail_response_fields_are_unchanged(client):
+    detail = client.get(
+        f"/api/v1/incidents/{start_incident(client)['incident']['incident_id']}"
+    ).json()
+
+    assert set(detail) == {
+        "incident_id",
+        "service_name",
+        "severity",
+        "status",
+        "trigger",
+        "first_seen_at",
+        "last_seen_at",
+        "created_at",
+        "updated_at",
+        "version",
+        "events",
+        "event_count",
+        "referenced_observation_ids",
+    }
+    assert set(detail["events"][0]) == {
+        "event_id",
+        "incident_id",
+        "sequence",
+        "event_type",
+        "status_before",
+        "status_after",
+        "actor",
+        "reason",
+        "created_at",
+        "metadata",
+    }
+
+
+def test_unknown_incident_detail_still_404s(client):
+    response = client.get("/api/v1/incidents/inc_does-not-exist")
+
+    assert response.status_code == 404
+    assert response.json()["incident_id"] == "inc_does-not-exist"
+
+
+# --- alert creation status semantics (Objective B) ------------------------------
+
+
+def test_post_alert_status_reflects_whether_a_new_alert_was_created(client, store):
+    client.post("/api/v1/telemetry/observations", json=observation_payload())
+    payload = alert_payload()
+
+    first = client.post("/api/v1/alerts", json=payload)
+    second = client.post("/api/v1/alerts", json=payload)
+
+    assert first.status_code == 201
+    assert first.json()["alert_recorded"] is True
+    assert first.json()["incident_created"] is True
+    assert second.status_code == 200
+    assert second.json()["alert_recorded"] is False
+    assert second.json()["incident_created"] is False
+    assert second.json()["alert"]["alert_id"] == "alert-0001"
+    assert store.count_incidents() == 1
+
+
+def test_duplicate_firing_alert_returns_200_and_creates_one_incident(client, store):
+    client.post("/api/v1/telemetry/observations", json=observation_payload())
+    payload = alert_payload()
+    incident_id = client.post("/api/v1/alerts", json=payload).json()["incident"][
+        "incident_id"
+    ]
+
+    statuses = [
+        client.post("/api/v1/alerts", json=payload).status_code for _ in range(3)
+    ]
+
+    assert statuses == [200, 200, 200]
+    assert store.count_incidents() == 1
+    assert store.count_incident_events(incident_id) == 1
+
+
+def test_repeated_resolved_alert_is_a_non_creation_response(client, store):
+    incident_id = start_incident(client)["incident"]["incident_id"]
+    assert transition_to(client, incident_id, "INVESTIGATING").status_code == 200
+
+    first = client.post("/api/v1/alerts", json=alert_payload(status="resolved"))
+    second = client.post("/api/v1/alerts", json=alert_payload(status="resolved"))
+
+    assert first.status_code == 200  # the firing delivery already recorded it
+    assert first.json()["incident_transition"]["applied"] is True
+    assert second.status_code == 200
+    assert second.json()["alert_recorded"] is False
+    assert second.json()["incident_transition"] == {
+        "applied": False,
+        "reason": "already_resolved",
+    }
+    assert store.get_incident(incident_id)["version"] == 3
+
+
+def test_new_resolved_alert_still_creates_the_alert_resource(client, store):
+    response = client.post(
+        "/api/v1/alerts", json=alert_payload(status="resolved", observation_id=None)
+    )
+
+    assert response.status_code == 201
+    assert response.json()["alert_recorded"] is True
+    assert response.json()["incident"] is None
+    assert store.get_alert("alert-0001")["status"] == "resolved"
+
+
+def test_conflicting_alert_reuse_remains_409_and_never_overwrites(client, store):
+    client.post("/api/v1/telemetry/observations", json=observation_payload())
+    assert client.post("/api/v1/alerts", json=alert_payload()).status_code == 201
+
+    conflict = client.post(
+        "/api/v1/alerts",
+        json=alert_payload(service_name="inventory_service", observation_id=None),
+    )
+
+    assert conflict.status_code == 409
+    assert store.get_alert("alert-0001")["service_name"] == "payment_service"
+    assert store.count_incidents() == 1
+
+
+# --- Docker build context boundary (Objective C) --------------------------------
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _dockerignore_rules() -> list[str]:
+    """Non-comment, non-blank rules from the repository `.dockerignore`."""
+    lines = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    return [line.strip() for line in lines if line.strip() and not line.strip().startswith("#")]
+
+
+def _excluded_from_docker_context(path: str) -> bool:
+    """Whether a repository-relative path is excluded by `.dockerignore`.
+
+    Implements the pattern forms this repository uses (directory prefixes and
+    ``*.extension`` suffixes) so the boundary is regression-checked at test
+    speed. It is not a reimplementation of Docker's matcher; the authoritative
+    check for the shipped image is the container build in CI.
+    """
+    normalized = path.strip("/")
+    for rule in _dockerignore_rules():
+        candidate = rule.strip("/")
+        if normalized == candidate or normalized.startswith(candidate + "/"):
+            return True
+        if candidate.startswith("*.") and normalized.endswith(candidate[1:]):
+            return True
+    return False
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "data/telemetry/run-2026-10-05.jsonl",
+        "data/telemetry/training/phase-0.21/artifact/manifest.json",
+        "data/runtime/ares.db",
+        "data/runtime/ares.db-wal",
+        "data/runtime/ares.db-shm",
+    ],
+)
+def test_docker_context_excludes_local_telemetry_and_runtime_state(path):
+    assert _excluded_from_docker_context(path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "services/incident_service/main.py",
+        "services/incident_service/store.py",
+        "services/incident_service/schemas.py",
+        "services/incident_service/__init__.py",
+        "services/incident_service/requirements.txt",
+        "services/anomaly_service/main.py",
+        "scripts/payment_telemetry.py",
+        "docker-compose.yml",
+    ],
+)
+def test_docker_context_keeps_everything_the_images_need(path):
+    assert _excluded_from_docker_context(path) is False
+
+
+def test_dockerignore_has_no_catch_all_rule():
+    assert "*" not in _dockerignore_rules()
+    assert "**" not in _dockerignore_rules()
+
+
+def test_dockerignore_covers_the_git_ignored_local_data_directories():
+    rules = _dockerignore_rules()
+
+    assert "data/telemetry/" in rules
+    assert "data/runtime/" in rules
+    # Both are also Git-ignored, so a local copy never becomes committed content.
+    gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert "/data/telemetry/" in gitignore
+    assert "/data/runtime/" in gitignore
 
 
 # --- metrics -------------------------------------------------------------------

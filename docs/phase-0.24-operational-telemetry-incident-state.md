@@ -161,6 +161,13 @@ When `observation_id` is supplied it must already be stored: an alert cannot
 reference evidence that does not exist (`404`, and nothing is written). When it
 is omitted, the incident records no observation reference — nothing is invented.
 
+Responses: `201` when this request created a new alert row; `200` for an
+identical redelivery, with `alert_recorded: false` (even when that delivery is
+the one that first opens the incident, which the body still reports through
+`incident_created`); `409` for conflicting reuse of an `alert_id`; `404` for an
+`observation_id` that is not stored. A non-creation response never claims to
+have created anything.
+
 Alerts are the only creation path. The service never infers an alert from fault
 configuration, `experiment_phase`, an HTTP 500 by itself, or a latency
 threshold. An alert `summary` is data: it is stored as a string and is never
@@ -214,6 +221,14 @@ OPEN ──► INVESTIGATING ──► RESOLVED        (terminal)
   conflicting reuse of an `observation_id` is `409`.
 
 ## 9. Incident events and audit trail
+
+Incident detail reads are snapshot-consistent: `GET /api/v1/incidents/{id}`
+assembles the incident row, its events, the true event count, and the
+referenced observation identifiers inside one deferred read transaction
+(`IncidentStore.get_incident_detail`), so a concurrent transition can never
+produce a response that mixes versions, half-sees an event, or reports an event
+count that disagrees with the returned history. Reads never take the write path,
+and `BEGIN IMMEDIATE` remains the write-side transaction.
 
 Every creation and every valid transition appends exactly one event, in the
 same transaction as the state change. Sequence numbers are monotonic per
@@ -385,15 +400,23 @@ paths on the same ports:
 | alert with unknown `observation_id` | `404`, no incident created |
 | collector with unreachable `--incident-service-url` | exit `1`, failure printed, previously written JSONL bytes unchanged |
 | service restart (same database file) | incident still `RESOLVED`, `version 4`, 4 events, trigger and observation references intact, 2 observations present |
+| identical alert redelivery | `200` with `alert_recorded: false` (the first delivery was `201`); one incident, `version` unchanged; conflicting reuse still `409` |
+| incident detail while a transition commits concurrently | one snapshot: the response is entirely pre-transition (`version 1`, `event_count 1`, one event) even though the transition committed during the read |
 
-**Test coverage.** 130 tests in `services/incident_service/test_incident_service.py`
-and 12 new collector tests in `scripts/test_telemetry.py` (151 tests in the
-focused run) cover validation refusal for every field class, non-finite and
+**Test coverage.** 157 tests in `services/incident_service/test_incident_service.py`
+and 21 collector tests in `scripts/test_telemetry.py` (178 tests in the focused
+run) cover validation refusal for every field class, non-finite and
 coerced inputs, timezone handling, redelivery and conflict handling, the
 lifecycle table and every refusal path, append-only history, transactional
 rollback under an injected event-write failure, restart persistence, filters and
 bounded limits, metrics deltas, and the collector's projection, failure
 visibility, bounded single attempt, and JSONL preservation.
+
+**Packaging boundary.** The root-context container builds (every Compose service
+uses `context: .`) exclude local working data through the repository
+`.dockerignore`: `data/telemetry/` and `data/runtime/` are never sent to the
+Docker daemon, so a developer's local datasets and SQLite file cannot enter the
+incident-manager image. `.gitignore` does not provide this protection.
 
 **Limitations.** SQLite with WAL and a busy timeout is a local prototype store:
 single host, single writer, process-local counters, no backup/retention policy,

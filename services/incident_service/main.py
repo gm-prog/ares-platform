@@ -349,6 +349,15 @@ def get_observation(
     "/api/v1/alerts",
     response_model=AlertIngestOut,
     status_code=status.HTTP_201_CREATED,
+    responses={
+        200: {
+            "model": AlertIngestOut,
+            "description": (
+                "Idempotent redelivery of an already-recorded alert_id: no new "
+                "alert resource was created (alert_recorded is false)."
+            ),
+        }
+    },
     tags=["alerts"],
 )
 def post_alert(
@@ -360,6 +369,12 @@ def post_alert(
     idempotent and may refresh ``last_seen_at``. A resolved alert resolves the
     linked incident only where the lifecycle permits it: resolving an ``OPEN``
     incident is reported as ``transition_not_permitted`` and changes no state.
+
+    Status semantics: ``201 Created`` only when this request created a new alert
+    row. An identical redelivery creates nothing and returns ``200 OK`` with
+    ``alert_recorded`` false, even when that delivery is what first opens the
+    incident; the body still reports ``incident_created``. Conflicting reuse of an
+    ``alert_id`` remains ``409``.
     """
     counters.increment("ares_incident_alerts_received_total")
     counters.increment(f"ares_incident_alerts_received_by_severity.{payload.severity}")
@@ -399,6 +414,9 @@ def post_alert(
     except StoreError:
         counters.increment("ares_incident_alert_rejections_total")
         raise
+    if not outcome["alert_recorded"]:
+        # Idempotent redelivery: no new alert resource, so not a 201.
+        response.status_code = status.HTTP_200_OK
     if outcome["action"] == "incident_created":
         counters.increment("ares_incident_incidents_created_total")
     if outcome["action"] == "incident_resolved":
@@ -454,19 +472,24 @@ def get_incident(
     event_limit: int = Query(default=50, ge=1, le=MAX_EVENT_LIMIT),
     store: IncidentStore = Depends(get_store),
 ) -> IncidentDetail:
-    """Incident metadata, lifecycle history, and referenced observation ids."""
-    incident = store.get_incident(incident_id)
-    if incident is None:
+    """Incident metadata, lifecycle history, and referenced observation ids.
+
+    The whole response comes from one store read snapshot
+    (``IncidentStore.get_incident_detail``) rather than from four independent
+    queries, so a concurrent transition can never produce a response that mixes
+    versions or half-sees an event.
+    """
+    detail = store.get_incident_detail(incident_id, event_limit=event_limit)
+    if detail is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"detail": "unknown incident_id", "incident_id": incident_id},
         )
-    events = store.get_incident_events(incident_id, limit=event_limit)
     return IncidentDetail(
-        **incident,
-        events=events,
-        event_count=store.count_incident_events(incident_id),
-        referenced_observation_ids=store.referenced_observation_ids(incident_id),
+        **detail["incident"],
+        events=detail["events"],
+        event_count=detail["event_count"],
+        referenced_observation_ids=detail["referenced_observation_ids"],
     )
 
 
