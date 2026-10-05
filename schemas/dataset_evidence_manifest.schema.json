@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://ares-platform.local/schemas/dataset_evidence_manifest.schema.json",
   "title": "ARES Dataset Evidence Manifest",
-  "description": "Phase 0.22 dataset evidence manifest. Records the identity and integrity of the telemetry JSONL files an experiment consumed, using portable base-relative paths, per-file SHA-256 over raw file bytes, row/phase counts, timestamp bounds, source/run identities, and a canonical aggregate corpus hash. It contains no observations, no model weights, no secrets, and no absolute local paths. A manifest proves the identity of a dataset that is available to a verifier; it does not prove that a dataset which no longer exists still exists.",
+  "description": "Phase 0.22 dataset evidence manifest. Records the identity and integrity of the telemetry JSONL files an experiment consumed, using portable base-relative paths, per-file SHA-256 over raw file bytes, row/phase counts, timestamp bounds, source/run identities, and a canonical aggregate corpus hash. It contains no observations, no model weights, no secrets, and no absolute local paths. A manifest proves the identity of a dataset that is available to a verifier; it does not prove that a dataset which no longer exists still exists. The Python loader in scripts/dataset_evidence.py enforces this schema plus the integrity invariants JSON Schema cannot express: dataset_id is derived from corpus_sha256, the aggregate block agrees with the source_files inventory (file count, row counts, per-phase sums, and timestamp bounds), phase counts sum to each entry's row_count, entries are ordered by portable path and unique, code_provenance commit ids are hexadecimal or null, and generation_command contains no absolute path token. Those invariants are covered by tests that compare the schema and the loader.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -36,7 +36,8 @@
     },
     "feature_order": {
       "type": "array",
-      "items": { "type": "string" },
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 },
       "description": "Frozen detector feature order this dataset is valid for."
     },
     "code_provenance": {
@@ -62,7 +63,7 @@
           "pattern": "^[0-9a-f]{7,40}$",
           "description": "Always null here: a later source commit is never inferred retroactively."
         },
-        "note": { "type": "string" }
+        "note": { "type": "string", "minLength": 1 }
       }
     },
     "input_roots": {
@@ -75,8 +76,8 @@
       "type": "object",
       "required": ["rule"],
       "properties": {
-        "rule": { "type": "string" },
-        "row_kind_detection": { "type": "string" }
+        "rule": { "type": "string", "minLength": 1 },
+        "row_kind_detection": { "type": "string", "minLength": 1 }
       },
       "additionalProperties": false
     },
@@ -169,9 +170,10 @@
       "description": "Canonical aggregate hash: sha256 of the 'ares-dataset-corpus-v1' prefix plus one '<portable_path>\\t<file_sha256>\\t<size_bytes>\\n' line per file, ordered by portable path."
     },
     "hash_algorithm": { "type": "string", "enum": ["sha256"] },
-    "canonicalization": { "type": "string" },
+    "canonicalization": { "type": "string", "minLength": 1 },
     "generation_command": {
       "type": "string",
+      "minLength": 1,
       "description": "Reproducible command line containing only portable paths. The Python loader additionally rejects any absolute path token (a token starting with '/' or a Windows drive letter), because JSON Schema cannot express token-level portability."
     }
   }
