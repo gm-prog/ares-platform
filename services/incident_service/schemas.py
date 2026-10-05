@@ -48,6 +48,33 @@ ALLOWED_TRANSITIONS: tuple[tuple[str, str], ...] = (
 EVENT_INCIDENT_CREATED = "incident_created"
 EVENT_STATUS_TRANSITION = "status_transition"
 
+#: Evidence snapshot contract version (Phase 0.25). Bumped only when the evidence
+#: schema changes, so a consumer can fail clearly instead of guessing.
+EVIDENCE_FORMAT_VERSION = 1
+
+#: Bounded telemetry evidence window around the incident's first trigger time.
+DEFAULT_EVIDENCE_BEFORE_SECONDS = 300
+DEFAULT_EVIDENCE_AFTER_SECONDS = 300
+MAX_EVIDENCE_WINDOW_SECONDS = 900
+DEFAULT_EVIDENCE_LIMIT = 50
+MAX_EVIDENCE_LIMIT = 100
+
+#: Reason codes for evidence sources this phase deliberately does not collect.
+EVIDENCE_NOT_COLLECTED = "not_collected_by_phase_0_25"
+EVIDENCE_NOT_IMPLEMENTED = "not_implemented_in_phase_0_25"
+
+#: Correlation verdicts. ``unknown`` means a check could not be evaluated from the
+#: stored data; it is never treated as a pass.
+CORRELATION_VALID = "valid"
+CORRELATION_INVALID = "invalid"
+CORRELATION_UNKNOWN = "unknown"
+
+#: Trigger-observation states, so a missing reference is never silently hidden.
+TRIGGER_OBSERVATION_IN_WINDOW = "present_in_window"
+TRIGGER_OBSERVATION_OUTSIDE_WINDOW = "present_outside_window"
+TRIGGER_OBSERVATION_NOT_FOUND = "referenced_not_found"
+TRIGGER_OBSERVATION_NOT_REFERENCED = "not_referenced"
+
 #: Bounds that keep operational queries and payloads finite.
 MAX_LABELS = 32
 MAX_LABEL_LENGTH = 128
@@ -292,3 +319,189 @@ class AlertIngestOut(StrictModel):
 class AlertStateMachineOut(StrictModel):
     allowed_transitions: list[dict[str, str]]
     terminal_statuses: list[str]
+
+
+#: A correlation check either passes, fails, or cannot be evaluated.
+CheckResult = bool | Literal["unknown"]
+
+
+class EvidenceIncident(StrictModel):
+    """Incident identity, exactly the operational metadata Phase 0.24 stores.
+
+    Deliberately no diagnosis, confidence, or recommended-action field: this
+    phase assembles evidence and stops there.
+    """
+
+    incident_id: str
+    service_name: str
+    severity: AlertSeverity
+    status: IncidentStatus
+    first_seen_at: datetime
+    last_seen_at: datetime
+    created_at: datetime
+    updated_at: datetime
+    version: int
+
+
+class EvidenceTrigger(StrictModel):
+    """The alert that created the incident; the only incident-creation mechanism.
+
+    An observation reference is preserved when present and explicit ``None`` when
+    the alert carried none. It is never inferred from nearby telemetry.
+    """
+
+    alert_id: str
+    alert_status: str | None = None
+    condition: str | None = None
+    summary: str | None = None
+    severity: str | None = None
+    fired_at: datetime | None = None
+    observation_id: str | None = None
+
+
+class EvidenceTimelineEvent(StrictModel):
+    """One append-only incident event, without internal row identifiers."""
+
+    sequence: int
+    event_type: str
+    status_before: str | None = None
+    status_after: str
+    actor: str
+    reason: str | None = None
+    created_at: datetime
+
+
+class EvidenceTimeline(StrictModel):
+    events: list[EvidenceTimelineEvent]
+    event_count: int
+    truncated: bool = False
+
+
+class EvidenceTelemetryObservation(StrictModel):
+    """Operational telemetry only.
+
+    The experimental/evidence fields of the Phase 0.15-0.23 pipelines
+    (``experiment_phase``, ``fault_latency_ms``, ``fault_error_rate_pct``,
+    ``cpu_usage_pct``, ``packet_loss_pct``, ``detector_result``,
+    ``detector_skip_reason``) are not part of this contract and cannot appear here.
+    """
+
+    observation_id: str
+    observed_at: datetime
+    service_name: str
+    window_seconds: float
+    request_count: int
+    error_count: int
+    error_rate_pct: float
+    avg_latency_ms: float
+    avg_success_latency_ms: float | None = None
+    avg_error_latency_ms: float | None = None
+    source_run: str | None = None
+
+
+class EvidenceTelemetryWindow(StrictModel):
+    """The explicit, bounded window the observations were selected from."""
+
+    anchor: str
+    before_seconds: int
+    after_seconds: int
+    window_start: datetime
+    window_end: datetime
+
+
+class EvidenceTelemetrySummary(StrictModel):
+    """Descriptive measurements over the selected observations.
+
+    These are arithmetic summaries of stored values. They carry no anomaly,
+    root-cause, or causal semantics. A statistic over zero observations is
+    ``None`` rather than ``0``, so absence is never reported as a measurement.
+    """
+
+    observation_count: int
+    total_requests: int
+    total_errors: int
+    min_error_rate_pct: float | None = None
+    max_error_rate_pct: float | None = None
+    mean_error_rate_pct: float | None = None
+    min_avg_latency_ms: float | None = None
+    max_avg_latency_ms: float | None = None
+    mean_avg_latency_ms: float | None = None
+
+
+class EvidenceTelemetry(StrictModel):
+    window: EvidenceTelemetryWindow
+    observations: list[EvidenceTelemetryObservation]
+    observation_count: int
+    limit: int
+    truncated: bool = False
+    summary: EvidenceTelemetrySummary
+    trigger_observation: EvidenceTelemetryObservation | None = None
+
+
+class EvidenceCorrelation(StrictModel):
+    """How the incident, its trigger alert, and the referenced observation line up.
+
+    ``status`` is ``invalid`` when a stored check definitively fails, ``unknown``
+    when a check cannot be evaluated from stored data, and ``valid`` only when
+    every applicable check passes. ``valid_for_investigation`` is true only for
+    ``valid``: inconsistent stored data is reported, never repaired.
+    """
+
+    incident_service_matches_trigger: CheckResult
+    trigger_observation_matches_incident_service: CheckResult
+    observation_count: int
+    trigger_observation_present: bool
+    trigger_observation_in_window: bool
+    trigger_observation_state: str
+    status: Literal["valid", "invalid", "unknown"]
+    valid_for_investigation: bool
+    details: list[str]
+
+
+class EvidenceSource(StrictModel):
+    """Availability of one evidence source; absence is explicit, never implied."""
+
+    available: bool
+    reason: str | None = None
+    count: int | None = None
+
+
+class EvidenceAvailability(StrictModel):
+    metrics: EvidenceSource
+    incident_events: EvidenceSource
+    alerts: EvidenceSource
+    logs: EvidenceSource
+    traces: EvidenceSource
+    service_topology: EvidenceSource
+    deployment_history: EvidenceSource
+    runbooks: EvidenceSource
+
+
+class EvidenceLimitations(StrictModel):
+    notes: list[str]
+    not_collected: list[str]
+    telemetry_truncated: bool = False
+    timeline_truncated: bool = False
+
+
+class IncidentEvidenceBody(StrictModel):
+    """The canonical evidence content, before the integrity hash is attached."""
+
+    evidence_format_version: int
+    incident: EvidenceIncident
+    trigger: EvidenceTrigger
+    timeline: EvidenceTimeline
+    telemetry: EvidenceTelemetry
+    correlation: EvidenceCorrelation
+    availability: EvidenceAvailability
+    limitations: EvidenceLimitations
+
+
+class IncidentEvidenceSnapshot(IncidentEvidenceBody):
+    """The evidence body plus its deterministic integrity identifier.
+
+    ``evidence_sha256`` detects accidental change; it is not an authenticity
+    signature and proves nothing about who produced the document.
+    """
+
+    evidence_sha256: str

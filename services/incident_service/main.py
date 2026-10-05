@@ -20,6 +20,7 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -31,13 +32,42 @@ from fastapi.responses import JSONResponse
 
 from services.incident_service import __version__
 from services.incident_service.schemas import (
+    CORRELATION_INVALID,
+    CORRELATION_UNKNOWN,
+    CORRELATION_VALID,
+    DEFAULT_EVIDENCE_AFTER_SECONDS,
+    DEFAULT_EVIDENCE_BEFORE_SECONDS,
+    DEFAULT_EVIDENCE_LIMIT,
     DEFAULT_LIST_LIMIT,
+    EVIDENCE_FORMAT_VERSION,
+    EVIDENCE_NOT_COLLECTED,
+    EVIDENCE_NOT_IMPLEMENTED,
     MAX_EVENT_LIMIT,
+    MAX_EVIDENCE_LIMIT,
+    MAX_EVIDENCE_WINDOW_SECONDS,
     MAX_LIST_LIMIT,
+    TRIGGER_OBSERVATION_IN_WINDOW,
+    TRIGGER_OBSERVATION_NOT_FOUND,
+    TRIGGER_OBSERVATION_NOT_REFERENCED,
+    TRIGGER_OBSERVATION_OUTSIDE_WINDOW,
     AlertIn,
     AlertIngestOut,
     AlertStateMachineOut,
+    EvidenceAvailability,
+    EvidenceCorrelation,
+    EvidenceIncident,
+    EvidenceLimitations,
+    EvidenceSource,
+    EvidenceTelemetry,
+    EvidenceTelemetryObservation,
+    EvidenceTelemetrySummary,
+    EvidenceTelemetryWindow,
+    EvidenceTimeline,
+    EvidenceTimelineEvent,
+    EvidenceTrigger,
     IncidentDetail,
+    IncidentEvidenceBody,
+    IncidentEvidenceSnapshot,
     IncidentList,
     IncidentOut,
     IncidentTransitionIn,
@@ -538,6 +568,404 @@ def transition_incident(
     counters.increment("ares_incident_transitions_total")
     counters.increment(f"{METRIC_PREFIX}transitions_{payload.actor}_total")
     return IncidentTransitionOut(incident=result["incident"], event=result["event"])
+
+
+# --- evidence assembly (Phase 0.25) ---------------------------------------------
+
+#: The only operational telemetry fields an evidence observation may carry. This
+#: is an explicit allow-list: internal storage columns (for example `received_at`)
+#: and every experimental/evidence field of the Phase 0.15-0.23 pipelines are
+#: structurally excluded from the evidence contract.
+_EVIDENCE_OBSERVATION_FIELDS = (
+    "observation_id",
+    "observed_at",
+    "service_name",
+    "window_seconds",
+    "request_count",
+    "error_count",
+    "error_rate_pct",
+    "avg_latency_ms",
+    "avg_success_latency_ms",
+    "avg_error_latency_ms",
+    "source_run",
+)
+
+
+#: The only incident fields the evidence snapshot exposes. The Phase 0.24 detail
+#: shape embeds a nested trigger dict; the evidence contract states the incident
+#: and its trigger separately, so the projection is explicit rather than implied.
+_EVIDENCE_INCIDENT_FIELDS = (
+    "incident_id",
+    "service_name",
+    "severity",
+    "status",
+    "first_seen_at",
+    "last_seen_at",
+    "created_at",
+    "updated_at",
+    "version",
+)
+
+
+def evidence_observation(row: dict[str, Any]) -> EvidenceTelemetryObservation:
+    """Project one stored observation onto the evidence contract."""
+    return EvidenceTelemetryObservation(
+        **{field: row[field] for field in _EVIDENCE_OBSERVATION_FIELDS}
+    )
+
+
+def evidence_incident(row: dict[str, Any]) -> EvidenceIncident:
+    """Project one stored incident onto the evidence contract."""
+    return EvidenceIncident(**{field: row[field] for field in _EVIDENCE_INCIDENT_FIELDS})
+
+
+#: Evidence sources this phase does not collect or implement, reported honestly.
+_NOT_COLLECTED_SOURCES = ("logs", "traces")
+_NOT_IMPLEMENTED_SOURCES = ("service_topology", "deployment_history", "runbooks")
+
+#: Documented canonical serialization for the evidence integrity hash.
+EVIDENCE_HASH_ALGORITHM = "sha256"
+EVIDENCE_CANONICAL_SERIALIZATION = (
+    "JSON with sorted keys, UTF-8 encoding, UTF-8 characters preserved, "
+    "compact separators and no insignificant whitespace"
+)
+
+
+def canonical_evidence_json(body: dict[str, Any]) -> str:
+    """Canonical serialization of an evidence body, excluding any hash field.
+
+    Whitespace, key order, and non-ASCII escaping cannot change the result, so two
+    semantically identical snapshots always serialize identically.
+    """
+    content = {key: value for key, value in body.items() if key != "evidence_sha256"}
+    return json.dumps(
+        content, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+
+
+def evidence_sha256(body: dict[str, Any]) -> str:
+    """Deterministic integrity identifier over the canonical evidence content."""
+    return hashlib.sha256(canonical_evidence_json(body).encode("utf-8")).hexdigest()
+
+
+def _telemetry_summary(observation_dicts: list[dict[str, Any]]) -> EvidenceTelemetrySummary:
+    """Descriptive arithmetic over the selected observations; never inference."""
+    if not observation_dicts:
+        return EvidenceTelemetrySummary(
+            observation_count=0, total_requests=0, total_errors=0
+        )
+    error_rates = [row["error_rate_pct"] for row in observation_dicts]
+    latencies = [row["avg_latency_ms"] for row in observation_dicts]
+    count = len(observation_dicts)
+    return EvidenceTelemetrySummary(
+        observation_count=count,
+        total_requests=sum(row["request_count"] for row in observation_dicts),
+        total_errors=sum(row["error_count"] for row in observation_dicts),
+        min_error_rate_pct=round(min(error_rates), 6),
+        max_error_rate_pct=round(max(error_rates), 6),
+        mean_error_rate_pct=round(sum(error_rates) / count, 6),
+        min_avg_latency_ms=round(min(latencies), 6),
+        max_avg_latency_ms=round(max(latencies), 6),
+        mean_avg_latency_ms=round(sum(latencies) / count, 6),
+    )
+
+
+def _build_correlation(
+    *,
+    incident: dict[str, Any],
+    trigger_alert: dict[str, Any] | None,
+    trigger_observation_id: str | None,
+    trigger_observation: dict[str, Any] | None,
+    trigger_observation_in_window: bool,
+    observation_count: int,
+) -> EvidenceCorrelation:
+    """Evaluate the stored linkage between incident, alert, and observation.
+
+    Nothing is repaired and nothing is inferred: a check that cannot be evaluated
+    is reported as ``unknown``, a check that fails is reported as ``invalid``, and
+    the raw mismatch is quoted in ``details`` so the inconsistency is auditable.
+    """
+    details: list[str] = []
+    incident_service = incident["service_name"]
+    checks: list[bool | str] = []
+
+    if trigger_alert is None:
+        service_check: bool | str = "unknown"
+        details.append(
+            "trigger alert "
+            f"{incident['trigger']['alert_id']!r} is not present in stored alerts"
+        )
+    else:
+        service_check = incident_service == trigger_alert["service_name"]
+        if not service_check:
+            details.append(
+                f"incident service_name={incident_service!r} does not match "
+                f"alert service_name={trigger_alert['service_name']!r}"
+            )
+    checks.append(service_check)
+
+    if trigger_observation_id is None:
+        observation_check: bool | str = "unknown"
+        details.append("trigger alert references no observation")
+    elif trigger_observation is None:
+        observation_check = "unknown"
+        details.append(
+            f"referenced observation {trigger_observation_id!r} is not stored"
+        )
+    else:
+        observation_check = trigger_observation["service_name"] == incident_service
+        if not observation_check:
+            details.append(
+                f"referenced observation service_name="
+                f"{trigger_observation['service_name']!r} does not match incident "
+                f"service_name={incident_service!r}"
+            )
+    checks.append(observation_check)
+
+    if any(check is False for check in checks):
+        status = CORRELATION_INVALID
+    elif trigger_observation_id is not None and observation_check == "unknown":
+        # A referenced observation that cannot be resolved leaves the linkage
+        # unproven, which is not the same as valid.
+        status = CORRELATION_UNKNOWN
+    elif service_check == "unknown":
+        status = CORRELATION_UNKNOWN
+    else:
+        status = CORRELATION_VALID
+
+    if trigger_observation_id is None:
+        state = TRIGGER_OBSERVATION_NOT_REFERENCED
+    elif trigger_observation is None:
+        state = TRIGGER_OBSERVATION_NOT_FOUND
+    elif trigger_observation_in_window:
+        state = TRIGGER_OBSERVATION_IN_WINDOW
+    else:
+        state = TRIGGER_OBSERVATION_OUTSIDE_WINDOW
+
+    return EvidenceCorrelation(
+        incident_service_matches_trigger=service_check,
+        trigger_observation_matches_incident_service=observation_check,
+        observation_count=observation_count,
+        trigger_observation_present=trigger_observation is not None,
+        trigger_observation_in_window=trigger_observation_in_window,
+        trigger_observation_state=state,
+        status=status,
+        valid_for_investigation=status == CORRELATION_VALID,
+        details=details,
+    )
+
+
+def _build_availability(
+    *,
+    trigger_alert: dict[str, Any] | None,
+    event_count: int,
+    observation_count: int,
+) -> EvidenceAvailability:
+    """Report what evidence ARES actually has, and why anything else is absent."""
+    return EvidenceAvailability(
+        metrics=EvidenceSource(
+            available=True,
+            reason=(
+                None
+                if observation_count
+                else "no observations within requested evidence window"
+            ),
+            count=observation_count,
+        ),
+        incident_events=EvidenceSource(available=event_count > 0, count=event_count),
+        alerts=EvidenceSource(
+            available=trigger_alert is not None,
+            reason=None if trigger_alert is not None else "trigger_alert_not_found",
+            count=None if trigger_alert is None else 1,
+        ),
+        logs=EvidenceSource(available=False, reason=EVIDENCE_NOT_COLLECTED),
+        traces=EvidenceSource(available=False, reason=EVIDENCE_NOT_COLLECTED),
+        service_topology=EvidenceSource(available=False, reason=EVIDENCE_NOT_IMPLEMENTED),
+        deployment_history=EvidenceSource(
+            available=False, reason=EVIDENCE_NOT_IMPLEMENTED
+        ),
+        runbooks=EvidenceSource(available=False, reason=EVIDENCE_NOT_IMPLEMENTED),
+    )
+
+
+def build_evidence_snapshot(
+    bundle: dict[str, Any],
+    *,
+    before_seconds: int,
+    after_seconds: int,
+    observation_limit: int,
+) -> IncidentEvidenceSnapshot:
+    """Assemble the canonical evidence document from one coherent store read.
+
+    Pure and deterministic: the same store bundle and the same query parameters
+    always produce the same document and the same ``evidence_sha256``. No wall
+    clock value, request identifier, or random value is included.
+    """
+    incident = bundle["incident"]
+    trigger_alert = bundle["trigger_alert"]
+    trigger_observation = bundle["trigger_observation"]
+    observations = bundle["observations"]
+    window_start = bundle["window_start"]
+    window_end = bundle["window_end"]
+
+    observation_models = [evidence_observation(row) for row in observations]
+    trigger_observation_in_window = any(
+        row["observation_id"] == bundle["trigger_observation_id"]
+        for row in observations
+    )
+    event_models = [
+        EvidenceTimelineEvent(
+            sequence=event["sequence"],
+            event_type=event["event_type"],
+            status_before=event["status_before"],
+            status_after=event["status_after"],
+            actor=event["actor"],
+            reason=event["reason"],
+            created_at=event["created_at"],
+        )
+        for event in bundle["events"]
+    ]
+    timeline_truncated = bundle["event_count"] > len(event_models)
+
+    timeline = EvidenceTimeline(
+        events=event_models,
+        event_count=bundle["event_count"],
+        truncated=timeline_truncated,
+    )
+    correlation = _build_correlation(
+        incident=incident,
+        trigger_alert=trigger_alert,
+        trigger_observation_id=bundle["trigger_observation_id"],
+        trigger_observation=trigger_observation,
+        trigger_observation_in_window=trigger_observation_in_window,
+        observation_count=len(observation_models),
+    )
+    telemetry = EvidenceTelemetry(
+        window=EvidenceTelemetryWindow(
+            anchor="incident.first_seen_at",
+            before_seconds=int(before_seconds),
+            after_seconds=int(after_seconds),
+            window_start=window_start,
+            window_end=window_end,
+        ),
+        observations=observation_models,
+        observation_count=len(observation_models),
+        limit=int(observation_limit),
+        truncated=bundle["observations_truncated"],
+        summary=_telemetry_summary(observations),
+        trigger_observation=(
+            None
+            if trigger_observation is None
+            else evidence_observation(trigger_observation)
+        ),
+    )
+    availability = _build_availability(
+        trigger_alert=trigger_alert,
+        event_count=bundle["event_count"],
+        observation_count=len(observation_models),
+    )
+
+    notes = [
+        "evidence is assembled read-only; no root cause is determined and no "
+        "remediation is proposed",
+        "telemetry evidence is bounded to stored operational observations for the "
+        "incident's service within the declared window",
+        "logs, traces, service topology, deployment history, and runbooks are not "
+        "collected by this phase and are never fabricated",
+        "missing telemetry means no matching observation was stored; it is not a "
+        "statement that the service was healthy",
+    ]
+    if telemetry.truncated:
+        notes.append(
+            f"telemetry evidence was truncated at the requested limit of "
+            f"{int(observation_limit)} observations"
+        )
+    if timeline_truncated:
+        notes.append("incident timeline was truncated at the platform event bound")
+    if correlation.status == CORRELATION_INVALID:
+        notes.append(
+            "stored correlation is internally inconsistent; the records are "
+            "reported as-is and were not repaired"
+        )
+    if correlation.status == CORRELATION_UNKNOWN:
+        notes.append("stored correlation could not be fully evaluated")
+
+    body = IncidentEvidenceBody(
+        evidence_format_version=EVIDENCE_FORMAT_VERSION,
+        incident=evidence_incident(incident),
+        trigger=EvidenceTrigger(
+            alert_id=incident["trigger"]["alert_id"],
+            alert_status=None if trigger_alert is None else trigger_alert["status"],
+            condition=(
+                incident["trigger"]["condition"]
+                if trigger_alert is None
+                else trigger_alert["condition"]
+            ),
+            summary=(
+                incident["trigger"]["summary"]
+                if trigger_alert is None
+                else trigger_alert["summary"]
+            ),
+            severity=None if trigger_alert is None else trigger_alert["severity"],
+            fired_at=None if trigger_alert is None else trigger_alert["fired_at"],
+            observation_id=bundle["trigger_observation_id"],
+        ),
+        timeline=timeline,
+        telemetry=telemetry,
+        correlation=correlation,
+        availability=availability,
+        limitations=EvidenceLimitations(
+            notes=notes,
+            not_collected=[*_NOT_COLLECTED_SOURCES, *_NOT_IMPLEMENTED_SOURCES],
+            telemetry_truncated=telemetry.truncated,
+            timeline_truncated=timeline_truncated,
+        ),
+    )
+    return IncidentEvidenceSnapshot(
+        **body.model_dump(), evidence_sha256=evidence_sha256(body.model_dump(mode="json"))
+    )
+
+
+@app.get(
+    "/api/v1/incidents/{incident_id}/evidence",
+    response_model=IncidentEvidenceSnapshot,
+    tags=["incidents"],
+)
+def get_incident_evidence(
+    incident_id: str,
+    before_seconds: int = Query(default=DEFAULT_EVIDENCE_BEFORE_SECONDS, ge=0, le=MAX_EVIDENCE_WINDOW_SECONDS),
+    after_seconds: int = Query(default=DEFAULT_EVIDENCE_AFTER_SECONDS, ge=0, le=MAX_EVIDENCE_WINDOW_SECONDS),
+    limit: int = Query(default=DEFAULT_EVIDENCE_LIMIT, ge=1, le=MAX_EVIDENCE_LIMIT),
+    store: IncidentStore = Depends(get_store),
+) -> IncidentEvidenceSnapshot:
+    """Read-only incident evidence snapshot: what evidence actually existed.
+
+    The response answers what the incident is, which alert triggered it, what
+    operational telemetry was stored around it, what lifecycle transitions
+    happened, how the pieces correlate, and which evidence sources are simply not
+    available. It performs no model inference, no state change, and no diagnosis,
+    and it never fabricates logs, traces, topology, deployment history, or
+    runbooks. Out-of-range window or limit values are rejected (400) rather than
+    silently clamped.
+    """
+    bundle = store.get_incident_evidence(
+        incident_id,
+        before_seconds=before_seconds,
+        after_seconds=after_seconds,
+        observation_limit=limit,
+    )
+    if bundle is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"detail": "unknown incident_id", "incident_id": incident_id},
+        )
+    counters.increment("ares_incident_evidence_reads_total")
+    return build_evidence_snapshot(
+        bundle,
+        before_seconds=before_seconds,
+        after_seconds=after_seconds,
+        observation_limit=limit,
+    )
 
 
 __all__ = ["app", "build_store", "counters", "log_event", "SERVICE_NAME"]
