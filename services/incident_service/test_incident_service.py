@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import ast
 from contextlib import contextmanager
+import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 import sqlite3
@@ -26,12 +27,25 @@ from fastapi.testclient import TestClient
 
 from services.incident_service import main as incident_main
 from services.incident_service.main import app, get_store
-from services.incident_service.schemas import ALLOWED_TRANSITIONS
+from services.incident_service.schemas import (
+    ALLOWED_TRANSITIONS,
+    CORRELATION_INVALID,
+    CORRELATION_UNKNOWN,
+    CORRELATION_VALID,
+    EVIDENCE_FORMAT_VERSION,
+    EVIDENCE_NOT_COLLECTED,
+    EVIDENCE_NOT_IMPLEMENTED,
+    TRIGGER_OBSERVATION_IN_WINDOW,
+    TRIGGER_OBSERVATION_NOT_FOUND,
+    TRIGGER_OBSERVATION_NOT_REFERENCED,
+    TRIGGER_OBSERVATION_OUTSIDE_WINDOW,
+)
 from services.incident_service.store import (
     DEFAULT_DB_ENV,
     IncidentStore,
     StoreError,
     default_db_path,
+    format_utc,
 )
 
 SERVICE_MODULE_DIR = Path(incident_main.__file__).parent
@@ -201,6 +215,7 @@ def test_incident_service_imports_only_allowed_modules():
         "collections",
         "contextlib",
         "datetime",
+        "hashlib",
         "json",
         "logging",
         "os",
@@ -1749,6 +1764,1207 @@ def test_metrics_names_are_namespaced_and_consistent(client):
     assert names
     assert all(name.startswith("ares_incident_") for name in names)
     assert all(re.fullmatch(r"ares_incident_[a-z0-9_.]+", name) for name in names)
+
+
+# --- Phase 0.25: incident evidence snapshot ------------------------------------
+#
+# The evidence endpoint is read-only, deterministic, bounded, and honest about
+# what ARES cannot see. These tests assert those properties rather than only the
+# shape of the payload: coherence under concurrency, an unchanged database, no
+# model or remediation calls, an explicit availability block for every source,
+# and a hash that changes exactly when the evidence content changes.
+
+
+def recent_observation(*, seconds_offset: float = 0.0, **overrides):
+    """Observation payload placed relative to now, so it lands in a live window."""
+    moment = datetime.now(timezone.utc) + timedelta(seconds=seconds_offset)
+    payload = observation_payload(
+        observation_id=f"obs-ev-{abs(int(seconds_offset))}-{overrides.get('service_name', 'payment_service')}",
+        observed_at=moment.isoformat(),
+    )
+    payload.update(overrides)
+    return payload
+
+
+def evidence_for(client, incident_id: str, **params) -> dict:
+    response = client.get(f"/api/v1/incidents/{incident_id}/evidence", params=params)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def incident_with_evidence(client, *, observations=(), alert_overrides=None, **params):
+    """Store observations, open one incident, and return (incident_id, evidence)."""
+    for payload in observations:
+        assert client.post(
+            "/api/v1/telemetry/observations", json=payload
+        ).status_code == 201
+    overrides = dict(alert_overrides or {})
+    if "observation_id" not in overrides and observations:
+        overrides["observation_id"] = observations[0]["observation_id"]
+    result = client.post("/api/v1/alerts", json=alert_payload(**overrides))
+    assert result.status_code == 201, result.text
+    incident_id = result.json()["incident"]["incident_id"]
+    return incident_id, evidence_for(client, incident_id, **params)
+
+
+def _database_content_hash(db_path) -> str:
+    """Deterministic digest of every stored row, used to prove reads change nothing."""
+    digest = hashlib.sha256()
+    with sqlite3.connect(db_path) as connection:
+        connection.row_factory = sqlite3.Row
+        tables = [
+            row["name"]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+            )
+        ]
+        for table in tables:
+            digest.update(table.encode("utf-8"))
+            for row in connection.execute(f"SELECT * FROM {table} ORDER BY rowid"):
+                digest.update(
+                    json.dumps(dict(row), sort_keys=True, default=str).encode("utf-8")
+                )
+    return digest.hexdigest()
+
+
+# --- evidence construction ------------------------------------------------------
+
+
+def test_evidence_snapshot_has_the_versioned_contract(client):
+    incident_id, evidence = incident_with_evidence(
+        client, observations=[recent_observation()]
+    )
+
+    assert set(evidence) == {
+        "evidence_format_version",
+        "incident",
+        "trigger",
+        "timeline",
+        "telemetry",
+        "correlation",
+        "availability",
+        "limitations",
+        "evidence_sha256",
+    }
+    assert evidence["evidence_format_version"] == EVIDENCE_FORMAT_VERSION == 1
+    assert set(evidence["incident"]) == {
+        "incident_id",
+        "service_name",
+        "severity",
+        "status",
+        "first_seen_at",
+        "last_seen_at",
+        "created_at",
+        "updated_at",
+        "version",
+    }
+    assert evidence["incident"]["incident_id"] == incident_id
+    assert evidence["incident"]["status"] == "OPEN"
+    assert evidence["incident"]["version"] == 1
+
+
+def test_evidence_incident_carries_no_diagnosis_fields(client):
+    """No diagnosis concept exists anywhere in the evidence document's keys."""
+    _, evidence = incident_with_evidence(client, observations=[recent_observation()])
+
+    keys: set[str] = set()
+    _collect_field_names(evidence, keys)
+
+    assert keys.isdisjoint(
+        {
+            "root_cause",
+            "confidence",
+            "recommended_action",
+            "remediation",
+            "hypothesis",
+            "diagnosis",
+            "severity_assessment",
+            "causal_evidence",
+        }
+    )
+
+
+def test_evidence_trigger_preserves_the_alert_identity(client):
+    _, evidence = incident_with_evidence(client, observations=[recent_observation()])
+
+    trigger = evidence["trigger"]
+    assert trigger["alert_id"] == "alert-0001"
+    assert trigger["alert_status"] == "firing"
+    assert trigger["condition"] == "error_rate_pct > 5"
+    assert trigger["summary"] == "Elevated error rate observed by the payment monitor"
+    assert trigger["severity"] == "high"
+    assert trigger["fired_at"].startswith("2026-10-05T10:00:05")
+    assert trigger["observation_id"] == "obs-ev-0-payment_service"
+
+
+def test_evidence_trigger_records_absent_observation_reference_as_null(client):
+    _, evidence = incident_with_evidence(
+        client, observations=[], alert_overrides={"observation_id": None}
+    )
+
+    assert evidence["trigger"]["observation_id"] is None
+    assert evidence["correlation"]["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_NOT_REFERENCED
+    )
+    assert evidence["telemetry"]["trigger_observation"] is None
+
+
+# --- timeline -------------------------------------------------------------------
+
+
+def test_evidence_timeline_contains_every_event_in_sequence_order(client):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    for target in ("INVESTIGATING", "ESCALATED"):
+        assert transition_to(client, incident_id, target).status_code == 200
+
+    evidence = evidence_for(client, incident_id)
+    events = evidence["timeline"]["events"]
+
+    assert [event["sequence"] for event in events] == [1, 2, 3]
+    assert [event["status_after"] for event in events] == [
+        "OPEN",
+        "INVESTIGATING",
+        "ESCALATED",
+    ]
+    assert events[0]["status_before"] is None
+    assert events[0]["event_type"] == "incident_created"
+    assert events[0]["actor"] == "system"
+    assert [event["actor"] for event in events[1:]] == ["operator", "operator"]
+    assert evidence["timeline"]["event_count"] == 3
+    assert evidence["timeline"]["truncated"] is False
+    assert evidence["incident"]["version"] == 3
+    # The timeline never exposes internal row identifiers.
+    assert all("event_id" not in event for event in events)
+
+
+def test_evidence_timeline_matches_the_incident_detail_endpoint(client):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    assert transition_to(client, incident_id, "INVESTIGATING").status_code == 200
+
+    detail = client.get(f"/api/v1/incidents/{incident_id}").json()
+    evidence = evidence_for(client, incident_id)
+
+    assert [(e["sequence"], e["status_after"]) for e in evidence["timeline"]["events"]] == [
+        (e["sequence"], e["status_after"]) for e in detail["events"]
+    ]
+    assert evidence["timeline"]["event_count"] == detail["event_count"]
+
+
+# --- telemetry selection --------------------------------------------------------
+
+
+def test_evidence_telemetry_is_selected_by_service_and_window(client):
+    other_service = recent_observation(seconds_offset=-30)
+    other_service["service_name"] = "inventory_service"
+    too_old = recent_observation(seconds_offset=-3600)
+    too_old["observation_id"] = "obs-too-old"
+    in_window_a = recent_observation(seconds_offset=-60)
+    in_window_b = recent_observation(seconds_offset=30)
+    in_window_b["observation_id"] = "obs-second"
+
+    _, evidence = incident_with_evidence(
+        client,
+        observations=[other_service, too_old, in_window_a, in_window_b],
+        alert_overrides={"observation_id": in_window_a["observation_id"]},
+    )
+
+    selected = [row["observation_id"] for row in evidence["telemetry"]["observations"]]
+    assert selected == [in_window_a["observation_id"], "obs-second"]
+    assert evidence["telemetry"]["observation_count"] == 2
+    assert evidence["telemetry"]["window"]["before_seconds"] == 300
+    assert evidence["telemetry"]["window"]["after_seconds"] == 300
+    assert evidence["telemetry"]["window"]["anchor"] == "incident.first_seen_at"
+
+
+def test_evidence_telemetry_ordering_is_deterministic_for_equal_timestamps(client):
+    shared = datetime.now(timezone.utc).isoformat()
+    identifiers = ["obs-c", "obs-a", "obs-b"]
+    observations = [
+        observation_payload(
+            observation_id=identifier,
+            observed_at=shared,
+            service_name="payment_service",
+        )
+        for identifier in identifiers
+    ]
+
+    _, evidence = incident_with_evidence(
+        client, observations=observations, alert_overrides={"observation_id": "obs-a"}
+    )
+    second = evidence_for(client, evidence["incident"]["incident_id"])
+
+    assert [
+        row["observation_id"] for row in evidence["telemetry"]["observations"]
+    ] == ["obs-a", "obs-b", "obs-c"]
+    assert evidence["telemetry"]["observations"] == second["telemetry"]["observations"]
+
+
+def test_evidence_telemetry_observation_fields_are_operational_only(client):
+    _, evidence = incident_with_evidence(client, observations=[recent_observation()])
+
+    observation = evidence["telemetry"]["observations"][0]
+    assert set(observation) == {
+        "observation_id",
+        "observed_at",
+        "service_name",
+        "window_seconds",
+        "request_count",
+        "error_count",
+        "error_rate_pct",
+        "avg_latency_ms",
+        "avg_success_latency_ms",
+        "avg_error_latency_ms",
+        "source_run",
+    }
+    for experimental in (
+        "experiment_phase",
+        "fault_latency_ms",
+        "fault_error_rate_pct",
+        "cpu_usage_pct",
+        "packet_loss_pct",
+        "detector_result",
+        "detector_skip_reason",
+        "detector_evaluated",
+        "received_at",
+    ):
+        assert experimental not in observation
+        assert experimental not in json.dumps(evidence)
+
+
+def test_evidence_summary_is_arithmetic_over_selected_observations(client):
+    first = recent_observation(
+        seconds_offset=-60, error_count=2, error_rate_pct=10.0, avg_latency_ms=40.0
+    )
+    second = recent_observation(
+        seconds_offset=30,
+        observation_id="obs-sum-2",
+        error_count=8,
+        error_rate_pct=40.0,
+        avg_latency_ms=90.0,
+    )
+
+    _, evidence = incident_with_evidence(
+        client,
+        observations=[first, second],
+        alert_overrides={"observation_id": first["observation_id"]},
+    )
+    summary = evidence["telemetry"]["summary"]
+
+    assert summary["observation_count"] == 2
+    assert summary["total_requests"] == 40
+    assert summary["total_errors"] == 10
+    assert summary["min_error_rate_pct"] == 10.0
+    assert summary["max_error_rate_pct"] == 40.0
+    assert summary["mean_error_rate_pct"] == 25.0
+    assert summary["min_avg_latency_ms"] == 40.0
+    assert summary["max_avg_latency_ms"] == 90.0
+    assert summary["mean_avg_latency_ms"] == 65.0
+
+
+def test_evidence_empty_telemetry_is_valid_and_reports_no_measurements(client):
+    old = recent_observation(seconds_offset=-7200)
+    old["observation_id"] = "obs-ancient"
+
+    _, evidence = incident_with_evidence(
+        client, observations=[old], alert_overrides={"observation_id": None}
+    )
+
+    assert evidence["telemetry"]["observations"] == []
+    assert evidence["telemetry"]["observation_count"] == 0
+    summary = evidence["telemetry"]["summary"]
+    assert summary["observation_count"] == 0
+    assert summary["total_requests"] == 0
+    assert summary["total_errors"] == 0
+    # Absence of a measurement is null, never a fabricated zero.
+    assert summary["mean_error_rate_pct"] is None
+    assert summary["mean_avg_latency_ms"] is None
+    assert summary["max_error_rate_pct"] is None
+    assert evidence["availability"]["metrics"]["available"] is True
+    assert (
+        evidence["availability"]["metrics"]["reason"]
+        == "no observations within requested evidence window"
+    )
+    assert evidence["correlation"]["status"] == "valid"
+
+
+# --- trigger observation --------------------------------------------------------
+
+
+def test_evidence_includes_the_trigger_observation_when_it_is_in_window(client):
+    trigger = recent_observation(seconds_offset=-30)
+
+    _, evidence = incident_with_evidence(client, observations=[trigger])
+
+    correlation = evidence["correlation"]
+    assert correlation["trigger_observation_present"] is True
+    assert correlation["trigger_observation_in_window"] is True
+    assert correlation["trigger_observation_state"] == TRIGGER_OBSERVATION_IN_WINDOW
+    assert evidence["telemetry"]["trigger_observation"]["observation_id"] == (
+        trigger["observation_id"]
+    )
+    assert evidence["telemetry"]["trigger_observation"]["observed_at"] == (
+        evidence["telemetry"]["observations"][0]["observed_at"]
+    )
+
+
+def test_evidence_reports_a_trigger_observation_outside_the_window(client):
+    outside = recent_observation(seconds_offset=-3600)
+    outside["observation_id"] = "obs-outside"
+
+    _, evidence = incident_with_evidence(
+        client, observations=[outside], **{"before_seconds": 60}
+    )
+
+    correlation = evidence["correlation"]
+    assert correlation["trigger_observation_present"] is True
+    assert correlation["trigger_observation_in_window"] is False
+    assert correlation["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_OUTSIDE_WINDOW
+    )
+    # The identity is still exposed explicitly, even though it is not in the window.
+    trigger_observation = evidence["telemetry"]["trigger_observation"]
+    assert trigger_observation["observation_id"] == "obs-outside"
+    assert trigger_observation["service_name"] == "payment_service"
+    assert "obs-outside" not in [
+        row["observation_id"] for row in evidence["telemetry"]["observations"]
+    ]
+
+
+def test_evidence_reports_a_referenced_observation_that_is_not_stored(client, store):
+    incident_id, _ = incident_with_evidence(
+        client, observations=[recent_observation()]
+    )
+    # Remove the referenced observation to model a missing referenced record.
+    with sqlite3.connect(store.db_path) as connection:
+        connection.execute(
+            "DELETE FROM telemetry_observations WHERE observation_id = ?",
+            ("obs-ev-0-payment_service",),
+        )
+
+    evidence = evidence_for(client, incident_id)
+
+    correlation = evidence["correlation"]
+    assert correlation["trigger_observation_present"] is False
+    assert correlation["trigger_observation_state"] == TRIGGER_OBSERVATION_NOT_FOUND
+    assert correlation["trigger_observation_matches_incident_service"] == "unknown"
+    assert correlation["status"] == CORRELATION_UNKNOWN
+    assert correlation["valid_for_investigation"] is False
+    assert evidence["telemetry"]["trigger_observation"] is None
+    assert any(
+        "not stored" in detail for detail in correlation["details"]
+    )
+
+
+# --- trigger observation temporal membership ------------------------------------
+#
+# ``trigger_observation_in_window`` reports the referenced observation's own
+# timestamp relative to the evidence window. It must never be derived from
+# membership of the service-filtered telemetry list, because a referenced
+# observation can sit inside the window while being absent from that list:
+# it can belong to another service, or it can be dropped by the requested
+# ``limit``. Those are independent facts and are asserted independently below.
+
+
+def cross_service_observation(*, seconds_offset: float = -30.0, **overrides):
+    """An observation inside the live window but for a different service."""
+    payload = recent_observation(
+        seconds_offset=seconds_offset, service_name="inventory_service"
+    )
+    payload.update(overrides)
+    return payload
+
+
+def reposition_observation(store, observation_id: str, observed_at: datetime) -> None:
+    """Move one stored observation, so window boundaries can be tested exactly."""
+    with sqlite3.connect(store.db_path) as connection:
+        connection.execute(
+            "UPDATE telemetry_observations SET observed_at = ? WHERE observation_id = ?",
+            (format_utc(observed_at), observation_id),
+        )
+
+
+def test_evidence_cross_service_trigger_inside_the_window_is_present_in_window(client):
+    """Cross-service is a correlation failure, not a temporal one."""
+    trigger = cross_service_observation(observation_id="obs-cross-inside")
+
+    _, evidence = incident_with_evidence(client, observations=[trigger])
+
+    correlation = evidence["correlation"]
+    assert correlation["trigger_observation_present"] is True
+    assert correlation["trigger_observation_in_window"] is True
+    assert correlation["trigger_observation_state"] == TRIGGER_OBSERVATION_IN_WINDOW
+    # The service mismatch is still reported, and it still invalidates the linkage.
+    assert correlation["trigger_observation_matches_incident_service"] is False
+    assert correlation["status"] == CORRELATION_INVALID
+    assert correlation["valid_for_investigation"] is False
+    # The mismatch is never repaired and the record is never substituted.
+    assert evidence["telemetry"]["trigger_observation"]["service_name"] == (
+        "inventory_service"
+    )
+    assert "obs-cross-inside" not in [
+        row["observation_id"] for row in evidence["telemetry"]["observations"]
+    ]
+
+
+def test_evidence_cross_service_trigger_outside_the_window_is_present_outside_window(
+    client,
+):
+    trigger = cross_service_observation(
+        seconds_offset=-3600, observation_id="obs-cross-outside"
+    )
+
+    _, evidence = incident_with_evidence(
+        client, observations=[trigger], before_seconds=60
+    )
+
+    correlation = evidence["correlation"]
+    assert correlation["trigger_observation_present"] is True
+    assert correlation["trigger_observation_in_window"] is False
+    assert correlation["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_OUTSIDE_WINDOW
+    )
+    assert correlation["trigger_observation_matches_incident_service"] is False
+    assert correlation["status"] == CORRELATION_INVALID
+    assert correlation["valid_for_investigation"] is False
+
+
+def test_evidence_trigger_window_state_is_independent_of_service_filtering(client):
+    """Same instant, same window: only the service check may differ."""
+    same_service = recent_observation(seconds_offset=-30, observation_id="obs-match")
+    other_service = cross_service_observation(
+        seconds_offset=-30, observation_id="obs-mismatch"
+    )
+
+    _, matched = incident_with_evidence(client, observations=[same_service])
+    _, mismatched = incident_with_evidence(
+        client, observations=[other_service], alert_overrides={"alert_id": "alert-0002"}
+    )
+
+    assert matched["correlation"]["trigger_observation_in_window"] is True
+    assert mismatched["correlation"]["trigger_observation_in_window"] is True
+    assert matched["correlation"]["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_IN_WINDOW
+    )
+    assert mismatched["correlation"]["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_IN_WINDOW
+    )
+    assert matched["correlation"]["trigger_observation_matches_incident_service"] is True
+    assert (
+        mismatched["correlation"]["trigger_observation_matches_incident_service"]
+        is False
+    )
+    assert matched["correlation"]["status"] == CORRELATION_VALID
+    assert mismatched["correlation"]["status"] == CORRELATION_INVALID
+
+
+def test_evidence_trigger_window_state_is_independent_of_the_telemetry_limit(client):
+    """Truncation hides rows from the list; it must not rewrite the trigger's time."""
+    observations = [
+        recent_observation(seconds_offset=offset, observation_id=f"obs-limit-{offset}")
+        for offset in (-40, -30, -20, -10)
+    ]
+
+    _, evidence = incident_with_evidence(
+        client,
+        observations=observations,
+        alert_overrides={"observation_id": "obs-limit--10"},
+        limit=2,
+    )
+
+    telemetry = evidence["telemetry"]
+    assert telemetry["truncated"] is True
+    assert "obs-limit--10" not in [
+        row["observation_id"] for row in telemetry["observations"]
+    ]
+    assert telemetry["trigger_observation"]["observation_id"] == "obs-limit--10"
+    assert evidence["correlation"]["trigger_observation_present"] is True
+    assert evidence["correlation"]["trigger_observation_in_window"] is True
+    assert evidence["correlation"]["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_IN_WINDOW
+    )
+    assert evidence["correlation"]["status"] == CORRELATION_VALID
+
+
+def test_evidence_trigger_window_membership_is_inclusive_at_both_boundaries(
+    client, store
+):
+    """Membership is decided on absolute time, inclusive at both endpoints."""
+    trigger = recent_observation(seconds_offset=-30, observation_id="obs-boundary")
+
+    incident_id, evidence = incident_with_evidence(client, observations=[trigger])
+    window = evidence["telemetry"]["window"]
+    window_start = parse_api_timestamp(window["window_start"])
+    window_end = parse_api_timestamp(window["window_end"])
+
+    assert evidence["correlation"]["trigger_observation_in_window"] is True
+
+    for boundary, expected_in_window in (
+        (window_start, True),
+        (window_end, True),
+        (window_start - timedelta(microseconds=1), False),
+        (window_end + timedelta(microseconds=1), False),
+    ):
+        reposition_observation(store, "obs-boundary", boundary)
+        moved = evidence_for(client, incident_id)
+
+        correlation = moved["correlation"]
+        assert correlation["trigger_observation_in_window"] is expected_in_window, (
+            f"observed_at={boundary.isoformat()} expected in_window="
+            f"{expected_in_window}"
+        )
+        assert correlation["trigger_observation_state"] == (
+            TRIGGER_OBSERVATION_IN_WINDOW
+            if expected_in_window
+            else TRIGGER_OBSERVATION_OUTSIDE_WINDOW
+        )
+        # The SQL selection must agree with the classification, or the document
+        # would contradict itself.
+        selected = [
+            row["observation_id"] for row in moved["telemetry"]["observations"]
+        ]
+        assert ("obs-boundary" in selected) is expected_in_window
+
+
+def test_evidence_trigger_window_membership_uses_absolute_time_not_string_order(
+    client,
+):
+    """A non-UTC offset expressing the same instant stays inside the window."""
+    moment = datetime.now(timezone.utc) - timedelta(seconds=30)
+    offset_moment = moment.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    assert offset_moment.utcoffset() == timedelta(hours=5, minutes=30)
+    assert offset_moment.isoformat() != moment.isoformat()
+
+    trigger = observation_payload(
+        observation_id="obs-offset",
+        observed_at=offset_moment.isoformat(),
+    )
+
+    _, evidence = incident_with_evidence(client, observations=[trigger])
+
+    correlation = evidence["correlation"]
+    assert correlation["trigger_observation_present"] is True
+    assert correlation["trigger_observation_in_window"] is True
+    assert correlation["trigger_observation_state"] == TRIGGER_OBSERVATION_IN_WINDOW
+    # Storage normalises to UTC, so the exposed instant is the same absolute time.
+    exposed = parse_api_timestamp(
+        evidence["telemetry"]["trigger_observation"]["observed_at"]
+    )
+    assert exposed == moment
+
+
+def test_evidence_trigger_observation_state_matrix(client, store):
+    """The adversarial matrix: temporal membership and service match are independent.
+
+    Each row states the two checks separately, so an implementation cannot pass by
+    collapsing them into one another.
+    """
+    for index, (service_matches, in_window) in enumerate(
+        ((True, True), (True, False), (False, True), (False, False))
+    ):
+        service = "payment_service" if service_matches else "inventory_service"
+        observation_id = f"obs-matrix-{index}"
+
+        _, evidence = incident_with_evidence(
+            client,
+            observations=[
+                recent_observation(
+                    seconds_offset=-30.0 if in_window else -3600.0,
+                    observation_id=observation_id,
+                    service_name=service,
+                )
+            ],
+            alert_overrides={"alert_id": f"alert-matrix-{index}"},
+        )
+
+        correlation = evidence["correlation"]
+        assert correlation["trigger_observation_present"] is True
+        assert correlation["trigger_observation_in_window"] is in_window
+        assert correlation["trigger_observation_state"] == (
+            TRIGGER_OBSERVATION_IN_WINDOW
+            if in_window
+            else TRIGGER_OBSERVATION_OUTSIDE_WINDOW
+        )
+        assert (
+            correlation["trigger_observation_matches_incident_service"]
+            is service_matches
+        )
+        assert correlation["status"] == (
+            CORRELATION_VALID if service_matches else CORRELATION_INVALID
+        )
+        assert correlation["valid_for_investigation"] is service_matches
+        assert (
+            evidence["telemetry"]["trigger_observation"]["observation_id"]
+            == observation_id
+        )
+
+    # Referenced but no longer stored: explicit, never substituted.
+    incident_id, _ = incident_with_evidence(
+        client,
+        observations=[recent_observation(observation_id="obs-matrix-missing")],
+        alert_overrides={"alert_id": "alert-matrix-missing"},
+    )
+    with sqlite3.connect(store.db_path) as connection:
+        connection.execute(
+            "DELETE FROM telemetry_observations WHERE observation_id = ?",
+            ("obs-matrix-missing",),
+        )
+    correlation = evidence_for(client, incident_id)["correlation"]
+    assert correlation["trigger_observation_present"] is False
+    assert correlation["trigger_observation_in_window"] is False
+    assert correlation["trigger_observation_state"] == TRIGGER_OBSERVATION_NOT_FOUND
+    assert correlation["trigger_observation_matches_incident_service"] == "unknown"
+    assert correlation["status"] == CORRELATION_UNKNOWN
+    assert correlation["valid_for_investigation"] is False
+
+    # No reference at all: nothing to evaluate, so no false claim of presence.
+    _, evidence = incident_with_evidence(
+        client,
+        observations=[recent_observation()],
+        alert_overrides={"alert_id": "alert-matrix-none", "observation_id": None},
+    )
+    correlation = evidence["correlation"]
+    assert correlation["trigger_observation_present"] is False
+    assert correlation["trigger_observation_in_window"] is False
+    assert correlation["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_NOT_REFERENCED
+    )
+    assert correlation["trigger_observation_matches_incident_service"] == "unknown"
+    assert evidence["telemetry"]["trigger_observation"] is None
+
+
+def test_evidence_zero_width_window_is_a_valid_degenerate_window(client):
+    """``before_seconds=0&after_seconds=0`` collapses to the anchor instant."""
+    trigger = recent_observation(seconds_offset=-30, observation_id="obs-zero-width")
+
+    incident_id, _ = incident_with_evidence(client, observations=[trigger])
+    evidence = evidence_for(client, incident_id, before_seconds=0, after_seconds=0)
+
+    window = evidence["telemetry"]["window"]
+    assert window["before_seconds"] == 0
+    assert window["after_seconds"] == 0
+    assert window["window_start"] == window["window_end"]
+    assert window["window_start"] == evidence["incident"]["first_seen_at"]
+
+    telemetry = evidence["telemetry"]
+    assert telemetry["observation_count"] == 0
+    assert telemetry["truncated"] is False
+    assert telemetry["summary"]["mean_error_rate_pct"] is None
+    assert telemetry["trigger_observation"]["observation_id"] == "obs-zero-width"
+    assert evidence["correlation"]["trigger_observation_present"] is True
+    assert evidence["correlation"]["trigger_observation_in_window"] is False
+    assert evidence["correlation"]["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_OUTSIDE_WINDOW
+    )
+    assert evidence["limitations"]["telemetry_truncated"] is False
+    assert evidence["availability"]["metrics"] == {
+        "available": True,
+        "reason": "no observations within requested evidence window",
+        "count": 0,
+    }
+
+
+# --- correlation ----------------------------------------------------------------
+
+
+def test_evidence_correlation_is_valid_when_the_chain_matches(client):
+    _, evidence = incident_with_evidence(client, observations=[recent_observation()])
+
+    correlation = evidence["correlation"]
+    assert correlation["incident_service_matches_trigger"] is True
+    assert correlation["trigger_observation_matches_incident_service"] is True
+    assert correlation["observation_count"] == 1
+    assert correlation["status"] == CORRELATION_VALID
+    assert correlation["valid_for_investigation"] is True
+    assert correlation["details"] == []
+
+
+def test_evidence_correlation_is_invalid_on_a_service_mismatch(client, store):
+    mismatched = {
+        "observation_id": "obs-wrong-service",
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "service_name": "inventory_service",
+        "window_seconds": 2.0,
+        "request_count": 5,
+        "error_count": 5,
+        "error_rate_pct": 100.0,
+        "avg_latency_ms": 500.0,
+    }
+    assert client.post(
+        "/api/v1/telemetry/observations", json=mismatched
+    ).status_code == 201
+
+    incident_id, _ = incident_with_evidence(
+        client, observations=[], alert_overrides={"observation_id": "obs-wrong-service"}
+    )
+    evidence = evidence_for(client, incident_id)
+
+    correlation = evidence["correlation"]
+    assert correlation["trigger_observation_matches_incident_service"] is False
+    assert correlation["status"] == CORRELATION_INVALID
+    assert correlation["valid_for_investigation"] is False
+    assert any("inventory_service" in detail for detail in correlation["details"])
+    # The inconsistent record is still exposed for audit, and nothing was repaired.
+    assert evidence["telemetry"]["trigger_observation"]["service_name"] == (
+        "inventory_service"
+    )
+    assert store.get_alert("alert-0001")["observation_id"] == "obs-wrong-service"
+    assert store.get_incident(incident_id)["version"] == 1
+    assert evidence["limitations"]["notes"]
+    assert any("not repaired" in note for note in evidence["limitations"]["notes"])
+
+
+def test_evidence_correlation_is_unknown_when_the_trigger_alert_is_missing(client, store):
+    incident_id, _ = incident_with_evidence(
+        client, observations=[recent_observation()], alert_overrides={"observation_id": None}
+    )
+    with sqlite3.connect(store.db_path) as connection:
+        connection.execute("DELETE FROM alerts WHERE alert_id = ?", ("alert-0001",))
+
+    evidence = evidence_for(client, incident_id)
+
+    assert evidence["correlation"]["incident_service_matches_trigger"] == "unknown"
+    assert evidence["correlation"]["status"] == CORRELATION_UNKNOWN
+    assert evidence["correlation"]["valid_for_investigation"] is False
+    assert evidence["availability"]["alerts"] == {
+        "available": False,
+        "reason": "trigger_alert_not_found",
+        "count": None,
+    }
+    # The incident's own recorded trigger fields are still reported.
+    assert evidence["trigger"]["alert_id"] == "alert-0001"
+    assert evidence["trigger"]["condition"] == "error_rate_pct > 5"
+
+
+# --- availability ---------------------------------------------------------------
+
+
+def test_evidence_availability_covers_every_source_explicitly(client):
+    _, evidence = incident_with_evidence(client, observations=[recent_observation()])
+    availability = evidence["availability"]
+
+    assert set(availability) == {
+        "metrics",
+        "incident_events",
+        "alerts",
+        "logs",
+        "traces",
+        "service_topology",
+        "deployment_history",
+        "runbooks",
+    }
+    assert availability["metrics"] == {
+        "available": True,
+        "reason": None,
+        "count": 1,
+    }
+    assert availability["incident_events"] == {
+        "available": True,
+        "reason": None,
+        "count": 1,
+    }
+    assert availability["alerts"]["available"] is True
+    for source in ("logs", "traces"):
+        assert availability[source]["available"] is False
+        assert availability[source]["reason"] == EVIDENCE_NOT_COLLECTED
+    for source in ("service_topology", "deployment_history", "runbooks"):
+        assert availability[source]["available"] is False
+        assert availability[source]["reason"] == EVIDENCE_NOT_IMPLEMENTED
+
+
+def test_evidence_never_fabricates_logs_traces_topology_or_runbooks(client):
+    _, evidence = incident_with_evidence(client, observations=[recent_observation()])
+    serialized = json.dumps(evidence).lower()
+
+    for fabricated in (
+        "trace_id",
+        "span_id",
+        "log_line",
+        "log_entry",
+        "deployment_id",
+        "dependencies",
+        "runbook_url",
+        "playbook",
+    ):
+        assert fabricated not in serialized
+    assert set(evidence["limitations"]["not_collected"]) == {
+        "logs",
+        "traces",
+        "service_topology",
+        "deployment_history",
+        "runbooks",
+    }
+
+
+def test_evidence_limitations_state_the_scope(client):
+    _, evidence = incident_with_evidence(client, observations=[recent_observation()])
+
+    notes = " ".join(evidence["limitations"]["notes"])
+    assert "no root cause" in notes
+    assert "never fabricated" in notes
+    assert evidence["limitations"]["telemetry_truncated"] is False
+    assert evidence["limitations"]["timeline_truncated"] is False
+
+
+# --- bounds ---------------------------------------------------------------------
+
+
+def test_evidence_window_and_limit_bounds_are_enforced(client):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+
+    for params in (
+        {"before_seconds": 901},
+        {"after_seconds": 901},
+        {"before_seconds": -1},
+        {"after_seconds": -1},
+        {"limit": 101},
+        {"limit": 0},
+        {"before_seconds": "soon"},
+        {"limit": "many"},
+    ):
+        response = client.get(
+            f"/api/v1/incidents/{incident_id}/evidence", params=params
+        )
+        assert response.status_code == 400, params
+
+    assert client.get(
+        f"/api/v1/incidents/{incident_id}/evidence",
+        params={"before_seconds": 900, "after_seconds": 900, "limit": 100},
+    ).status_code == 200
+
+
+def test_evidence_telemetry_limit_truncates_explicitly(client):
+    observations = [
+        recent_observation(seconds_offset=offset, observation_id=f"obs-trunc-{offset}")
+        for offset in (-40, -30, -20, -10)
+    ]
+
+    _, evidence = incident_with_evidence(
+        client,
+        observations=observations,
+        alert_overrides={"observation_id": "obs-trunc--40"},
+        limit=2,
+    )
+
+    telemetry = evidence["telemetry"]
+    assert telemetry["limit"] == 2
+    assert telemetry["truncated"] is True
+    assert telemetry["observation_count"] == 2
+    assert len(telemetry["observations"]) == 2
+    assert evidence["limitations"]["telemetry_truncated"] is True
+    assert any("truncated" in note for note in evidence["limitations"]["notes"])
+    # The earliest two, in ascending order: truncation is a deterministic prefix.
+    assert [row["observation_id"] for row in telemetry["observations"]] == [
+        "obs-trunc--40",
+        "obs-trunc--30",
+    ]
+
+
+def test_evidence_rejects_an_unknown_incident(client):
+    response = client.get("/api/v1/incidents/inc_does-not-exist/evidence")
+
+    assert response.status_code == 404
+    assert response.json() == {
+        "detail": "unknown incident_id",
+        "incident_id": "inc_does-not-exist",
+    }
+    assert "evidence_sha256" not in response.text
+
+
+# --- determinism and the evidence hash ------------------------------------------
+
+
+def test_evidence_hash_is_stable_for_the_same_state_and_parameters(client):
+    incident_id, first = incident_with_evidence(client, observations=[recent_observation()])
+
+    second = evidence_for(client, incident_id)
+    third = evidence_for(client, incident_id, before_seconds=300, after_seconds=300, limit=50)
+
+    assert first["evidence_sha256"] == second["evidence_sha256"] == third["evidence_sha256"]
+    assert len(first["evidence_sha256"]) == 64
+    assert all(character in "0123456789abcdef" for character in first["evidence_sha256"])
+
+
+def test_evidence_hash_changes_when_evidence_changes(client):
+    incident_id, first = incident_with_evidence(client, observations=[recent_observation()])
+
+    assert client.post(
+        "/api/v1/telemetry/observations",
+        json=recent_observation(seconds_offset=45, observation_id="obs-added"),
+    ).status_code == 201
+    after_observation = evidence_for(client, incident_id)
+    assert after_observation["evidence_sha256"] != first["evidence_sha256"]
+    assert after_observation["telemetry"]["observation_count"] == 2
+
+    assert transition_to(client, incident_id, "INVESTIGATING").status_code == 200
+    after_transition = evidence_for(client, incident_id)
+    assert after_transition["evidence_sha256"] != after_observation["evidence_sha256"]
+    assert after_transition["incident"]["status"] == "INVESTIGATING"
+    assert len(after_transition["timeline"]["events"]) == 2
+
+
+def test_evidence_hash_survives_json_serialization_and_key_order(client):
+    """The documented canonical form makes whitespace and key order irrelevant."""
+    incident_id, evidence = incident_with_evidence(client, observations=[recent_observation()])
+    body = {key: value for key, value in evidence.items() if key != "evidence_sha256"}
+
+    canonical = incident_main.canonical_evidence_json(body)
+    assert evidence["evidence_sha256"] == incident_main.evidence_sha256(body)
+    assert canonical == incident_main.canonical_evidence_json(json.loads(canonical))
+    # The documented canonical form is exactly compact, sorted-key JSON: rebuilding
+    # it with the standard library must reproduce the string byte for byte.
+    assert canonical == json.dumps(
+        json.loads(canonical),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    assert incident_main.evidence_sha256({**body}) == evidence["evidence_sha256"]
+    assert incident_main.canonical_evidence_json({"b": 1, "a": 2}) == (
+        incident_main.canonical_evidence_json({"a": 2, "b": 1})
+    )
+    assert evidence_for(client, incident_id)["evidence_sha256"] == (
+        evidence["evidence_sha256"]
+    )
+
+
+def test_evidence_body_contains_no_wallclock_or_random_values(client):
+    incident_id, first = incident_with_evidence(client, observations=[recent_observation()])
+    second = evidence_for(client, incident_id)
+
+    # Only observation-derived and incident-derived timestamps appear, so two
+    # reads taken at different moments are byte-identical apart from nothing.
+    assert first == second
+    assert "generated_at" not in json.dumps(first)
+    assert "request_id" not in json.dumps(first)
+
+
+# --- read-only guarantees -------------------------------------------------------
+
+
+def test_evidence_read_changes_no_stored_state(client, store):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    assert transition_to(client, incident_id, "INVESTIGATING").status_code == 200
+    before = _database_content_hash(store.db_path)
+
+    for _ in range(3):
+        assert client.get(f"/api/v1/incidents/{incident_id}/evidence").status_code == 200
+
+    assert _database_content_hash(store.db_path) == before
+    incident = store.get_incident(incident_id)
+    assert incident["version"] == 2
+    assert incident["status"] == "INVESTIGATING"
+    assert store.count_incident_events(incident_id) == 2
+
+
+def test_evidence_read_performs_no_write_statements(client, store, monkeypatch):
+    """SQLite itself refuses any write during the read, and the request succeeds."""
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    write_actions = {
+        sqlite3.SQLITE_INSERT,
+        sqlite3.SQLITE_UPDATE,
+        sqlite3.SQLITE_DELETE,
+        sqlite3.SQLITE_DROP_TABLE,
+        sqlite3.SQLITE_DROP_INDEX,
+        sqlite3.SQLITE_ALTER_TABLE,
+        sqlite3.SQLITE_CREATE_TABLE,
+        sqlite3.SQLITE_CREATE_INDEX,
+    }
+    denied: list[str] = []
+
+    def deny_writes(action, arg1, arg2, database, trigger):
+        if action in write_actions:
+            denied.append(f"{action}:{arg1}")
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    original_connect = IncidentStore._connect
+
+    @contextmanager
+    def guarded_connect(self):
+        with original_connect(self) as connection:
+            connection.set_authorizer(deny_writes)
+            yield connection
+
+    monkeypatch.setattr(IncidentStore, "_connect", guarded_connect)
+
+    response = client.get(f"/api/v1/incidents/{incident_id}/evidence")
+
+    assert response.status_code == 200
+    assert response.json()["incident"]["incident_id"] == incident_id
+    assert denied == []
+
+
+def test_evidence_read_uses_one_store_connection(client, store, monkeypatch):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    original_connect = IncidentStore._connect
+    opened: list[int] = []
+
+    @contextmanager
+    def counting_connect(self):
+        opened.append(1)
+        with original_connect(self) as connection:
+            yield connection
+
+    monkeypatch.setattr(IncidentStore, "_connect", counting_connect)
+
+    assert client.get(f"/api/v1/incidents/{incident_id}/evidence").status_code == 200
+    assert len(opened) == 1
+
+
+def test_evidence_read_is_not_mixed_with_a_concurrent_transition(store, monkeypatch):
+    """A write committed mid-evidence-read must be invisible to that snapshot."""
+    seed_observation(store)
+    store.ingest_alert(alert=store_alert(), now=moment(0))
+    incident_id = store.get_alert("alert-0001")["incident_id"]
+    concurrent = IncidentStore(store.db_path)
+    triggered: list[bool] = []
+    original = IncidentStore._fetch_observations_in_window
+
+    def fetch_after_concurrent_write(self, connection, **kwargs):
+        if not triggered:
+            triggered.append(True)
+            try:
+                concurrent.transition_incident(
+                    incident_id=incident_id,
+                    target_status="INVESTIGATING",
+                    actor="operator",
+                    reason="concurrent writer",
+                    now=moment(5),
+                )
+                concurrent.insert_observation(
+                    store_observation(observation_id="obs-concurrent")
+                )
+            except StoreError:  # pragma: no cover - platform without WAL readers
+                pytest.skip("platform does not allow a concurrent writer during a read")
+        return original(self, connection, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            IncidentStore, "_fetch_observations_in_window", fetch_after_concurrent_write
+        )
+        bundle = store.get_incident_evidence(incident_id, before_seconds=300, after_seconds=300)
+        evidence = incident_main.build_evidence_snapshot(
+            bundle, before_seconds=300, after_seconds=300, observation_limit=50
+        )
+
+    # Everything in the snapshot is the pre-write state.
+    assert triggered == [True]
+    assert evidence.incident.version == 1
+    assert evidence.incident.status == "OPEN"
+    assert evidence.timeline.event_count == 1
+    assert len(evidence.timeline.events) == 1
+    assert evidence.telemetry.observation_count == 1
+    assert [
+        row["observation_id"] for row in bundle["observations"]
+    ] == ["obs-0001"]
+
+    # The concurrent writes did land, so the reader really was isolated.
+    assert store.get_incident(incident_id)["version"] == 2
+    assert store.count_incident_events(incident_id) == 2
+    assert store.get_observation("obs-concurrent") is not None
+
+
+# --- no model calls, no remediation ---------------------------------------------
+
+
+def test_evidence_endpoint_imports_no_model_or_execution_library():
+    """The service's import surface stays inside a stdlib-plus-FastAPI allowlist."""
+    forbidden_roots = {
+        "torch",
+        "numpy",
+        "faiss",
+        "transformers",
+        "openai",
+        "anthropic",
+        "requests",
+        "httpx",
+        "subprocess",
+        "os.system",
+        "kubernetes",
+        "docker",
+    }
+    imported: set[str] = set()
+    for path in SERVICE_SOURCE:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                imported.add(node.module.split(".")[0])
+
+    assert imported.isdisjoint(forbidden_roots), sorted(imported & forbidden_roots)
+
+
+def test_evidence_endpoint_calls_no_model_or_executor_at_runtime(client, monkeypatch):
+    """A live request must not import or invoke any model/remediation path."""
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    # Warm the response path first so only evidence-specific imports could occur.
+    assert client.get(f"/api/v1/incidents/{incident_id}/evidence").status_code == 200
+
+    import builtins
+
+    real_import = builtins.__import__
+    forbidden = (
+        "torch",
+        "faiss",
+        "transformers",
+        "openai",
+        "anthropic",
+        "subprocess",
+        "kubernetes",
+        "docker",
+    )
+
+    def guarded_import(name, *args, **kwargs):
+        if name.split(".")[0] in forbidden:
+            raise AssertionError(f"evidence path imported forbidden module: {name}")
+        return real_import(name, *args, **kwargs)
+
+    def forbidden_call(*args, **kwargs):  # pragma: no cover - must never run
+        raise AssertionError("evidence path attempted an execution action")
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+
+    response = client.get(f"/api/v1/incidents/{incident_id}/evidence")
+
+    assert response.status_code == 200
+    assert response.json()["evidence_format_version"] == EVIDENCE_FORMAT_VERSION
+
+
+# --- OpenAPI documentation ------------------------------------------------------
+
+
+def test_evidence_endpoint_is_documented_in_openapi(client):
+    schema = client.get("/openapi.json").json()
+    operation = schema["paths"]["/api/v1/incidents/{incident_id}/evidence"]["get"]
+    reference = operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+    model_name = reference.rsplit("/", 1)[-1]
+    properties = schema["components"]["schemas"][model_name]["properties"]
+
+    assert {
+        "evidence_format_version",
+        "incident",
+        "trigger",
+        "timeline",
+        "telemetry",
+        "correlation",
+        "availability",
+        "limitations",
+        "evidence_sha256",
+    } <= set(properties)
+    parameter_names = {parameter["name"] for parameter in operation["parameters"]}
+    assert parameter_names == {"incident_id", "before_seconds", "after_seconds", "limit"}
+
+
+def test_evidence_reads_are_counted(client):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    before = counters_snapshot(client).get("ares_incident_evidence_reads_total", 0)
+
+    assert client.get(f"/api/v1/incidents/{incident_id}/evidence").status_code == 200
+    assert client.get(f"/api/v1/incidents/{incident_id}/evidence").status_code == 200
+
+    after = counters_snapshot(client).get("ares_incident_evidence_reads_total", 0)
+    assert after - before == 2
 
 
 # --- helpers for transaction failure injection ---------------------------------

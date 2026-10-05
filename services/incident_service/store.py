@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 import uuid
@@ -29,8 +29,12 @@ from typing import Any
 
 from services.incident_service.schemas import (
     DEFAULT_EVENT_LIMIT,
+    DEFAULT_EVIDENCE_AFTER_SECONDS,
+    DEFAULT_EVIDENCE_BEFORE_SECONDS,
+    DEFAULT_EVIDENCE_LIMIT,
     EVENT_INCIDENT_CREATED,
     EVENT_STATUS_TRANSITION,
+    MAX_EVENT_LIMIT,
     TERMINAL_STATUSES,
     Actor,
     can_transition,
@@ -852,6 +856,71 @@ class IncidentStore:
                     ),
                 }
 
+    def get_incident_evidence(
+        self,
+        incident_id: str,
+        *,
+        before_seconds: int = DEFAULT_EVIDENCE_BEFORE_SECONDS,
+        after_seconds: int = DEFAULT_EVIDENCE_AFTER_SECONDS,
+        observation_limit: int = DEFAULT_EVIDENCE_LIMIT,
+    ) -> dict[str, Any] | None:
+        """Everything one incident-evidence snapshot needs, from one read snapshot.
+
+        The single retrieval boundary for ``GET /api/v1/incidents/{id}/evidence``:
+        the incident, its full event timeline, the trigger alert, the trigger
+        observation (when one is referenced), and the bounded set of nearby
+        observations for the incident's service are all read inside one deferred
+        transaction, so a concurrent transition or ingestion cannot be
+        half-visible. Returns ``None`` when the incident does not exist.
+
+        The evidence window is anchored on the incident's ``first_seen_at`` and is
+        always bounded: the caller validates the requested bounds against the API
+        contract before calling, and the query is ordered deterministically and
+        capped, so this never reads the whole telemetry table.
+        """
+        self._ensure_initialized()
+        with self._connect() as connection:
+            with self._read(connection):
+                incident = self._fetch_incident(connection, incident_id)
+                if incident is None:
+                    return None
+                events = self._fetch_events(
+                    connection, incident_id, limit=MAX_EVENT_LIMIT
+                )
+                event_count = self._count_events(connection, incident_id)
+                trigger_alert = self._fetch_alert_or_none(
+                    connection, incident["trigger"]["alert_id"]
+                )
+                anchor = incident["first_seen_at"]
+                window_start = anchor - timedelta(seconds=int(before_seconds))
+                window_end = anchor + timedelta(seconds=int(after_seconds))
+                observations, truncated = self._fetch_observations_in_window(
+                    connection,
+                    service_name=incident["service_name"],
+                    start=window_start,
+                    end=window_end,
+                    limit=int(observation_limit),
+                )
+                trigger_observation_id = incident["trigger"]["observation_id"]
+                trigger_observation = (
+                    None
+                    if trigger_observation_id is None
+                    else self._fetch_observation(connection, trigger_observation_id)
+                )
+                return {
+                    "incident": incident,
+                    "events": events,
+                    "event_count": event_count,
+                    "trigger_alert": trigger_alert,
+                    "trigger_observation_id": trigger_observation_id,
+                    "trigger_observation": trigger_observation,
+                    "observations": observations,
+                    "observations_truncated": truncated,
+                    "window_start": window_start,
+                    "window_end": window_end,
+                    "anchor": anchor,
+                }
+
     def list_incidents(
         self,
         *,
@@ -1036,6 +1105,51 @@ class IncidentStore:
             (incident_id, int(limit)),
         ).fetchall()
         return [_event_row_to_dict(row) for row in rows]
+
+    def _fetch_alert_or_none(
+        self, connection: sqlite3.Connection, alert_id: str
+    ) -> dict[str, Any] | None:
+        row = connection.execute(
+            "SELECT * FROM alerts WHERE alert_id = ?", (alert_id,)
+        ).fetchone()
+        return None if row is None else _alert_row_to_dict(row)
+
+    def _fetch_observation(
+        self, connection: sqlite3.Connection, observation_id: str
+    ) -> dict[str, Any] | None:
+        row = connection.execute(
+            "SELECT * FROM telemetry_observations WHERE observation_id = ?",
+            (observation_id,),
+        ).fetchone()
+        return None if row is None else _observation_row_to_dict(row)
+
+    def _fetch_observations_in_window(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        service_name: str,
+        start: datetime,
+        end: datetime,
+        limit: int,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Bounded, deterministically ordered observations for one service.
+
+        One extra row is requested so truncation is detectable and reported rather
+        than silently dropping evidence. Ordering is ``observed_at`` then
+        ``observation_id``, both ascending, which is stable and independent of
+        insertion order.
+        """
+        rows = connection.execute(
+            """
+            SELECT * FROM telemetry_observations
+             WHERE service_name = ? AND observed_at >= ? AND observed_at <= ?
+             ORDER BY observed_at ASC, observation_id ASC
+             LIMIT ?
+            """,
+            (service_name, format_utc(start), format_utc(end), int(limit) + 1),
+        ).fetchall()
+        truncated = len(rows) > int(limit)
+        return [_observation_row_to_dict(row) for row in rows[: int(limit)]], truncated
 
     def _count_events(
         self, connection: sqlite3.Connection, incident_id: str

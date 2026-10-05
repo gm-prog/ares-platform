@@ -121,3 +121,13 @@ curl -s -X POST http://127.0.0.1:8003/api/v1/incidents/<incident_id>/transitions
 ```
 
 Status boundary: nothing here is autonomous. Alerts are external input, the incident service never detects anomalies, never reads detector readiness, never infers alerts from fault configuration, and performs no remediation. The detector is not enabled by this phase and `POST /api/v1/detect` still returns `503 detector_not_ready`; the operational store is a local SQLite prototype (`data/runtime/ares.db`, Git-ignored), not a production database or an incident-response capability. See `docs/phase-0.24-operational-telemetry-incident-state.md`.
+
+## Phase 0.25 incident evidence context
+
+Fetch the read-only evidence snapshot for an incident assembled from what ARES actually stored — incident, trigger alert, event timeline, nearby operational telemetry, correlation checks, and explicit availability for every evidence source (`metrics`, `incident_events`, `alerts`, `logs`, `traces`, `service_topology`, `deployment_history`, `runbooks`):
+
+```bash
+curl -s http://127.0.0.1:8003/api/v1/incidents/<incident_id>/evidence
+```
+
+The window defaults to 300 seconds before and after the incident's `first_seen_at` and is always bounded (`before_seconds`/`after_seconds` ≤ 900, `limit` ≤ 100; invalid values are rejected rather than clamped). The response carries `evidence_format_version: 1` and an `evidence_sha256` integrity hash over a canonical serialization, so identical state and parameters always yield an identical snapshot. Phase 0.25 assembles evidence; it does not determine root cause. Logs, traces, topology, deployment history, and runbooks are reported as unavailable and are never fabricated. The endpoint reads only: it changes no incident, alert, observation, or detector state. See `docs/phase-0.25-incident-evidence-context.md`.
