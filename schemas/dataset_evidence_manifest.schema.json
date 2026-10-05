@@ -50,6 +50,7 @@
       "properties": {
         "training_execution_commit": {
           "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{7,40}$",
           "description": "Commit checked out when the manifest was built; null when Git was unavailable. Never a future commit."
         },
         "working_tree_dirty": {
@@ -58,6 +59,7 @@
         },
         "artifact_source_commit": {
           "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{7,40}$",
           "description": "Always null here: a later source commit is never inferred retroactively."
         },
         "note": { "type": "string" }
@@ -75,12 +77,14 @@
       "properties": {
         "rule": { "type": "string" },
         "row_kind_detection": { "type": "string" }
-      }
+      },
+      "additionalProperties": false
     },
     "source_files": {
       "type": "array",
       "minItems": 1,
-      "description": "One entry per input file, ordered by portable POSIX path.",
+      "uniqueItems": true,
+      "description": "One entry per input file, ordered by portable POSIX path (the loader rejects unordered or duplicate entries).",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -106,7 +110,7 @@
             "description": "SHA-256 of the raw file bytes."
           },
           "size_bytes": { "type": "integer", "minimum": 0 },
-          "row_count": { "type": "integer", "minimum": 0 },
+          "row_count": { "type": "integer", "minimum": 1 },
           "phase_counts": {
             "type": "object",
             "additionalProperties": false,
@@ -126,7 +130,8 @@
           "latest_timestamp_utc": { "type": ["string", "null"], "format": "date-time" },
           "source_runs": {
             "type": "array",
-            "items": { "type": "string" },
+            "minItems": 1,
+            "items": { "type": "string", "pattern": "^(?!/)(?!.*\\.\\.).+$" },
             "description": "Source/run identities this file contributes to the walk-forward evaluation."
           },
           "row_kind": { "type": "string", "enum": ["telemetry", "candidate"] }
@@ -136,7 +141,17 @@
     "aggregate": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["file_count", "total_rows"],
+      "description": "Must agree with the source_files inventory (counts, phase sums, and timestamp bounds); the Python loader enforces this invariant because JSON Schema cannot express it.",
+      "required": [
+        "file_count",
+        "total_rows",
+        "normal_rows",
+        "degraded_rows",
+        "recovery_rows",
+        "unlabelled_rows",
+        "earliest_timestamp_utc",
+        "latest_timestamp_utc"
+      ],
       "properties": {
         "file_count": { "type": "integer", "minimum": 1 },
         "total_rows": { "type": "integer", "minimum": 0 },
@@ -157,7 +172,7 @@
     "canonicalization": { "type": "string" },
     "generation_command": {
       "type": "string",
-      "description": "Reproducible command line containing only portable paths."
+      "description": "Reproducible command line containing only portable paths. The Python loader additionally rejects any absolute path token (a token starting with '/' or a Windows drive letter), because JSON Schema cannot express token-level portability."
     }
   }
 }

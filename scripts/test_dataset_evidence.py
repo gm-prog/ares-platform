@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
@@ -28,6 +29,7 @@ from scripts.dataset_evidence import (
     verify_manifest,
     write_manifest,
 )
+from scripts.code_provenance import read_git_commit, working_tree_dirty
 from scripts.payment_telemetry import TelemetryObservation
 from scripts.verify_dataset_manifest import main as verify_main
 from services.anomaly_service.model import AnomalyDetector
@@ -35,10 +37,16 @@ from services.anomaly_service.schemas import FEATURE_ORDER
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PINNED_CREATED = "2026-10-03T00:00:00+00:00"
+#: Test-only commit id (hex shaped so it satisfies the manifest contract).
+TEST_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 SCHEMA_PATH = PROJECT_ROOT / "schemas" / "dataset_evidence_manifest.schema.json"
 
 
 # --- fixtures ----------------------------------------------------------------
+
+
+def sha256_of_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def observation(
@@ -133,7 +141,7 @@ def build_manifest_for(source: Path, output: Path, **overrides):
         base=source.parent,
         output=output,
         created_utc=PINNED_CREATED,
-        execution_commit="test-commit",
+        execution_commit=TEST_COMMIT,
         **overrides,
     )
     write_manifest(output, manifest)
@@ -535,7 +543,7 @@ def test_provenance_never_synthesises_a_future_commit(tmp_path):
     source = build_dataset(tmp_path)
     manifest = build_manifest_for(source, tmp_path / "m.json")
     provenance = manifest["code_provenance"]
-    assert provenance["training_execution_commit"] == "test-commit"
+    assert provenance["training_execution_commit"] == TEST_COMMIT
     assert provenance["artifact_source_commit"] is None
     assert provenance["working_tree_dirty"] in (True, False, None)
     unknown = build_manifest(
@@ -966,3 +974,906 @@ def test_manifest_round_trip_is_stable_for_dataclass_inventory(tmp_path):
         inventory = inspect_source_file(path, tmp_path)
         assert inventory.to_dict() == entry
         assert dataclasses.asdict(inventory)["source"] == entry["source"]
+
+
+# =============================================================================
+# Phase 0.22 corrective hardening — strict validation, portable candidate
+# resolution, discovery safety, auditability, and provenance honesty.
+# =============================================================================
+
+
+def fresh_manifest(tmp_path: Path) -> dict:
+    """A freshly built, structurally valid manifest (accepted baseline)."""
+    source = build_dataset(tmp_path)
+    manifest = build_manifest_for(source, tmp_path / "m.json")
+    return json.loads(json.dumps(manifest))
+
+
+def rejection(manifest: dict, tmp_path: Path) -> DatasetEvidenceError:
+    """Write ``manifest`` and assert the loader rejects it; return the error."""
+    path = tmp_path / "tampered.json"
+    write_manifest(path, manifest)
+    with pytest.raises(DatasetEvidenceError) as error:
+        load_manifest(path)
+    return error.value
+
+
+def test_freshly_built_manifest_is_accepted_by_the_loader(tmp_path):
+    manifest = fresh_manifest(tmp_path)
+    loaded = load_manifest(tmp_path / "m.json")
+    assert loaded == manifest
+
+
+@pytest.mark.parametrize(
+    "removed", ["created_utc", "source_files", "aggregate", "code_provenance", "corpus_sha256"]
+)
+def test_missing_required_top_level_field_is_rejected(tmp_path, removed):
+    manifest = fresh_manifest(tmp_path)
+    del manifest[removed]
+    error = rejection(manifest, tmp_path)
+    assert error.category == "malformed_manifest"
+    assert removed in str(error)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("manifest_format_version", "1"),
+        ("dataset_id", 7),
+        ("created_utc", 1234567890),
+        ("feature_order", "avg_latency_ms"),
+        ("input_roots", "telemetry"),
+        ("source_files", {"source": "telemetry/normal-a.jsonl"}),
+        ("corpus_sha256", 5),
+        ("canonicalization", None),
+        ("generation_command", 42),
+        ("aggregate", []),
+        ("code_provenance", "0" * 40),
+    ],
+)
+def test_wrong_top_level_types_are_rejected(tmp_path, field, value):
+    manifest = fresh_manifest(tmp_path)
+    manifest[field] = value
+    error = rejection(manifest, tmp_path)
+    assert error.category == "malformed_manifest"
+    assert field in str(error)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("row_count", "6"),
+        ("row_count", True),
+        ("size_bytes", "123"),
+        ("size_bytes", -1),
+        ("sha256", "a" * 63),
+        ("sha256", "A" * 64),
+        ("sha256", "z" * 64),
+        ("sha256", 1),
+        ("phase_counts", {}),
+        ("phase_counts", []),
+        ("earliest_timestamp_utc", 1),
+        ("earliest_timestamp_utc", "2026-10-01T10:00:00"),
+        ("source", "/etc/passwd"),
+        ("source", "../outside.jsonl"),
+        ("source", "C:\\\\data\\\\normal.jsonl"),
+        ("source", "telemetry\\\\normal-a.jsonl"),
+        ("source_runs", []),
+        ("source_runs", "telemetry/normal-a.jsonl"),
+        ("source_runs", ["../run.jsonl"]),
+        ("row_kind", "telemetry_extra"),
+    ],
+)
+def test_invalid_source_entry_values_are_rejected(tmp_path, field, value):
+    manifest = fresh_manifest(tmp_path)
+    manifest["source_files"][0][field] = value
+    error = rejection(manifest, tmp_path)
+    assert error.category == "malformed_manifest"
+    assert field in str(error)
+
+
+def test_structurally_broken_inventory_entries_are_rejected(tmp_path):
+    manifest = fresh_manifest(tmp_path)
+    manifest["source_files"] = "telemetry"
+    assert "source_files" in str(rejection(manifest, tmp_path))
+
+    manifest = fresh_manifest(tmp_path)
+    manifest["source_files"] = []
+    assert "source_files" in str(rejection(manifest, tmp_path))
+
+    manifest = fresh_manifest(tmp_path)
+    entry = manifest["source_files"][0]
+    del entry["source_runs"]
+    assert "source_runs" in str(rejection(manifest, tmp_path))
+
+    manifest = fresh_manifest(tmp_path)
+    del manifest["source_files"][0]["phase_counts"]["unlabelled"]
+    assert "phase_counts" in str(rejection(manifest, tmp_path))
+
+    manifest = fresh_manifest(tmp_path)
+    manifest["source_files"][0]["phase_counts"]["normal"] += 1
+    assert "phase_counts" in str(rejection(manifest, tmp_path))
+
+
+def test_unordered_or_duplicated_inventory_is_rejected(tmp_path):
+    manifest = fresh_manifest(tmp_path)
+    manifest["source_files"] = list(reversed(manifest["source_files"]))
+    assert "source_files" in str(rejection(manifest, tmp_path))
+
+    # Keep the list ordered so the duplicate check (not the ordering check) fires.
+    manifest = fresh_manifest(tmp_path)
+    manifest["source_files"].insert(
+        1, json.loads(json.dumps(manifest["source_files"][0]))
+    )
+    assert "duplicate" in str(rejection(manifest, tmp_path))
+
+
+@pytest.mark.parametrize(
+    "dataset_id", ["ares-dataset-0123456789abcdef", "ares-dataset-0123456789ABCDEF", "other-1"]
+)
+def test_invalid_dataset_identity_is_rejected(tmp_path, dataset_id):
+    manifest = fresh_manifest(tmp_path)
+    manifest["dataset_id"] = dataset_id
+    error = rejection(manifest, tmp_path)
+    assert "dataset_id" in str(error)
+
+
+def test_dataset_id_not_derived_from_the_corpus_hash_is_rejected(tmp_path):
+    manifest = fresh_manifest(tmp_path)
+    manifest["dataset_id"] = "ares-dataset-" + "0" * 16
+    error = rejection(manifest, tmp_path)
+    assert "dataset_id" in str(error) and "corpus_sha256" in str(error)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("file_count", 99),
+        ("total_rows", 7),
+        ("normal_rows", 0),
+        ("degraded_rows", 0),
+        ("recovery_rows", 0),
+        ("unlabelled_rows", 3),
+        ("earliest_timestamp_utc", "2020-01-01T00:00:00+00:00"),
+        ("latest_timestamp_utc", "2030-01-01T00:00:00+00:00"),
+    ],
+)
+def test_aggregate_disagreement_is_rejected(tmp_path, field, value):
+    manifest = fresh_manifest(tmp_path)
+    manifest["aggregate"][field] = value
+    error = rejection(manifest, tmp_path)
+    assert error.category == "malformed_manifest"
+    assert field in str(error)
+
+
+@pytest.mark.parametrize("where", ["top_level", "source_entry", "provenance", "discovery"])
+def test_unknown_keys_are_rejected(tmp_path, where):
+    manifest = fresh_manifest(tmp_path)
+    if where == "top_level":
+        manifest["extra"] = 1
+    elif where == "source_entry":
+        manifest["source_files"][0]["extra"] = 1
+    elif where == "provenance":
+        manifest["code_provenance"]["extra"] = 1
+    else:
+        manifest["discovery"]["extra"] = 1
+    error = rejection(manifest, tmp_path)
+    assert "unknown key" in str(error)
+
+
+def test_unsupported_version_and_hash_algorithm_are_rejected(tmp_path):
+    manifest = fresh_manifest(tmp_path)
+    manifest["manifest_format_version"] = 2
+    error = rejection(manifest, tmp_path)
+    assert error.category == "unsupported_manifest_version"
+
+    manifest = fresh_manifest(tmp_path)
+    manifest["hash_algorithm"] = "md5"
+    assert "hash_algorithm" in str(rejection(manifest, tmp_path))
+
+
+def test_invalid_created_utc_text_is_rejected(tmp_path):
+    manifest = fresh_manifest(tmp_path)
+    manifest["created_utc"] = "2026-10-03T00:00:00"  # naive
+    assert "created_utc" in str(rejection(manifest, tmp_path))
+
+    manifest = fresh_manifest(tmp_path)
+    manifest["created_utc"] = "yesterday"
+    assert "created_utc" in str(rejection(manifest, tmp_path))
+
+
+def test_absolute_generation_command_is_rejected(tmp_path):
+    manifest = fresh_manifest(tmp_path)
+    manifest["generation_command"] = "python scripts/build_dataset_manifest.py --input /tmp/x"
+    assert "generation_command" in str(rejection(manifest, tmp_path))
+
+
+def test_malformed_provenance_is_rejected_without_coercion(tmp_path):
+    manifest = fresh_manifest(tmp_path)
+    manifest["code_provenance"]["working_tree_dirty"] = "yes"
+    assert "working_tree_dirty" in str(rejection(manifest, tmp_path))
+
+    manifest = fresh_manifest(tmp_path)
+    manifest["code_provenance"]["training_execution_commit"] = "not-a-commit"
+    assert "training_execution_commit" in str(rejection(manifest, tmp_path))
+
+    manifest = fresh_manifest(tmp_path)
+    manifest["code_provenance"]["artifact_source_commit"] = "later"
+    assert "artifact_source_commit" in str(rejection(manifest, tmp_path))
+
+
+def test_loader_never_coerces_string_numbers(tmp_path):
+    """A string that looks numeric must not be silently accepted as an integer."""
+    manifest = fresh_manifest(tmp_path)
+    manifest["aggregate"]["total_rows"] = str(manifest["aggregate"]["total_rows"])
+    assert "total_rows" in str(rejection(manifest, tmp_path))
+    manifest = fresh_manifest(tmp_path)
+    manifest["source_files"][0]["size_bytes"] = str(manifest["source_files"][0]["size_bytes"])
+    assert "size_bytes" in str(rejection(manifest, tmp_path))
+
+
+def test_schema_and_loader_contracts_agree(tmp_path):
+    """Guard against a second, contradictory contract (schema vs loader)."""
+    from scripts import dataset_evidence as module
+
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    assert set(schema["required"]) == set(module.REQUIRED_MANIFEST_KEYS)
+    assert set(schema["properties"]) == set(module.TOP_LEVEL_KEYS)
+    assert (
+        set(schema["properties"]["code_provenance"]["required"])
+        == set(module.PROVENANCE_REQUIRED_KEYS)
+    )
+    assert set(schema["properties"]["code_provenance"]["properties"]) == set(
+        module.PROVENANCE_KEYS
+    )
+    assert set(schema["properties"]["source_files"]["items"]["properties"]) == set(
+        module.SOURCE_FILE_KEYS
+    )
+    assert set(schema["properties"]["aggregate"]["required"]) == set(
+        module.AGGREGATE_REQUIRED_KEYS
+    )
+    assert set(schema["properties"]["aggregate"]["required"]) == set(
+        module.AGGREGATE_KEYS
+    )
+    assert set(schema["properties"]["discovery"]["properties"]) == set(
+        module.DISCOVERY_KEYS
+    )
+    phase_required = schema["properties"]["source_files"]["items"]["properties"][
+        "phase_counts"
+    ]["required"]
+    assert set(phase_required) == set(module.PHASE_KEYS)
+    assert schema["properties"]["manifest_format_version"]["const"] == (
+        module.DATASET_MANIFEST_FORMAT_VERSION
+    )
+    assert schema["properties"]["hash_algorithm"]["enum"] == ["sha256"]
+
+
+# --- portable candidate path resolution --------------------------------------
+
+
+def build_candidate_dataset(
+    root: Path, *, relative_labels: bool = True
+) -> tuple[Path, Path]:
+    """Telemetry with normal windows plus a prepared candidate file.
+
+    The candidate file is written with the real Phase 0.21 writer
+    (``prepare_training_data.write_candidate``) so the fixture matches the
+    production record shape: ``{"features", "line_number", "source",
+    "timestamp"}``. ``relative_labels`` mirrors what
+    ``prepare_training_data.expand_inputs`` records: repo/base-relative labels
+    for inputs inside the project (relocatable, the default here) and absolute
+    labels for inputs outside it.
+    """
+    from scripts.prepare_training_data import PreparedRow, write_candidate
+
+    telemetry = root / "telemetry"
+    rows = [
+        observation(f"2026-10-01T10:00:{index:02d}+00:00", latency=10.0 + index)
+        for index in range(6)
+    ]
+    write_rows(telemetry / "normal-a.jsonl", rows)
+    write_rows(
+        telemetry / "normal-b.jsonl",
+        [
+            observation(f"2026-10-01T11:00:{index:02d}+00:00", latency=20.0 + index)
+            for index in range(6)
+        ],
+    )
+    source_label = (
+        "telemetry/normal-a.jsonl"
+        if relative_labels
+        else (telemetry / "normal-a.jsonl").as_posix()
+    )
+    prepared = [
+        PreparedRow(
+            timestamp=row.timestamp,
+            source=source_label,
+            line_number=position,
+            features=(row.avg_latency_ms, row.error_rate_pct),
+            observation_json="{}",
+        )
+        for position, row in enumerate(rows, 1)
+    ]
+    candidates = root / "candidates" / "normal-candidate.jsonl"
+    write_candidate(candidates, prepared)
+    return telemetry, candidates
+
+
+def candidate_manifest(tmp_path: Path, roots: list[Path]) -> dict:
+    manifest = build_manifest(
+        roots=roots,
+        base=tmp_path,
+        output=tmp_path / "m.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=TEST_COMMIT,
+    )
+    write_manifest(tmp_path / "m.json", manifest)
+    return manifest
+
+
+def test_candidate_inventory_uses_recorded_normal_source_rows(tmp_path):
+    telemetry, candidates = build_candidate_dataset(tmp_path)
+    manifest = candidate_manifest(tmp_path, [telemetry, candidates])
+    entries = {entry["source"]: entry for entry in manifest["source_files"]}
+    candidate = entries["candidates/normal-candidate.jsonl"]
+    assert candidate["row_kind"] == "candidate"
+    assert candidate["row_count"] == 6
+    assert candidate["phase_counts"] == {
+        "normal": 6,
+        "degraded": 0,
+        "recovery": 0,
+        "unlabelled": 0,
+    }
+    assert candidate["source_runs"] == ["telemetry/normal-a.jsonl"]
+    assert candidate["earliest_timestamp_utc"] == "2026-10-01T10:00:00+00:00"
+    assert entries["telemetry/normal-a.jsonl"]["row_kind"] == "telemetry"
+
+
+def test_candidate_inventory_agrees_with_the_phase_0_21_loader(tmp_path):
+    """Parity with ``run_anomaly_experiment.load_candidates`` (0.21 semantics)."""
+    from scripts.run_anomaly_experiment import load_candidates
+
+    # Absolute labels are what the 0.21 pipeline records for data outside the
+    # project root, so the 0.21 loader can be exercised directly here.
+    telemetry, candidates = build_candidate_dataset(tmp_path, relative_labels=False)
+    expected = load_candidates(candidates)  # must not raise: valid 0.21 input
+    inventory = inspect_source_file(candidates, tmp_path)
+    assert inventory.row_count == len(expected)
+    # Phase 0.22 records the portable identity; 0.21 keeps the label it loaded.
+    expected_runs = sorted({portable_path(Path(row.source), tmp_path) for row in expected})
+    assert inventory.source_runs == expected_runs == ["telemetry/normal-a.jsonl"]
+    assert inventory.phase_counts["normal"] == len(expected)
+
+
+def test_candidate_manifest_verifies_from_the_repository_root(tmp_path):
+    telemetry, candidates = build_candidate_dataset(tmp_path)
+    candidate_manifest(tmp_path, [telemetry, candidates])
+    outcome = verify_manifest(load_manifest(tmp_path / "m.json"), base=tmp_path)
+    assert outcome["verified"] is True, outcome["mismatches"]
+    assert outcome["checked_file_count"] == 3
+
+
+def test_candidate_manifest_verifies_from_an_unrelated_working_directory(tmp_path, monkeypatch):
+    telemetry, candidates = build_candidate_dataset(tmp_path)
+    candidate_manifest(tmp_path, [telemetry, candidates])
+    unrelated = tmp_path.parent / "unrelated-cwd"
+    unrelated.mkdir(exist_ok=True)
+    monkeypatch.chdir(unrelated)
+    assert Path.cwd() != tmp_path
+    outcome = verify_manifest(
+        load_manifest(tmp_path / "m.json"), base=tmp_path, roots=[telemetry, candidates]
+    )
+    assert outcome["verified"] is True, outcome["mismatches"]
+
+    monkeypatch.chdir(PROJECT_ROOT)
+    outcome = verify_manifest(load_manifest(tmp_path / "m.json"), base=tmp_path)
+    assert outcome["verified"] is True, outcome["mismatches"]
+
+
+def test_verification_never_depends_on_the_current_working_directory(tmp_path, monkeypatch):
+    """Candidate sources resolve against the manifest base, not the CWD."""
+    outside = tmp_path / "elsewhere"
+    (outside / "telemetry").mkdir(parents=True)
+    write_rows(
+        outside / "telemetry" / "normal-a.jsonl",
+        [observation(f"2026-10-01T10:00:{index:02d}+00:00", latency=90.0 + index) for index in range(6)],
+    )
+    dataset = tmp_path / "dataset"
+    telemetry, candidates = build_candidate_dataset(dataset)
+    candidate_manifest(dataset, [telemetry, candidates])
+    # Same relative layout exists under an unrelated CWD with different bytes.
+    monkeypatch.chdir(outside)
+    outcome = verify_manifest(load_manifest(dataset / "m.json"), base=dataset)
+    assert outcome["verified"] is True, outcome["mismatches"]
+    assert outcome["mismatches"] == []
+
+
+def test_candidate_manifest_verifies_after_relocating_the_tree(tmp_path):
+    original = tmp_path / "original"
+    telemetry, candidates = build_candidate_dataset(original)
+    manifest = candidate_manifest(original, [telemetry, candidates])
+
+    relocated = tmp_path / "relocated"
+    shutil.copytree(original, relocated)
+    manifest_path = relocated / "m.json"
+    outcome = verify_manifest(load_manifest(manifest_path), base=relocated)
+    assert outcome["verified"] is True, outcome["mismatches"]
+    # Identical bytes in a new location must still yield the same identity.
+    assert load_manifest(manifest_path)["corpus_sha256"] == manifest["corpus_sha256"]
+    assert load_manifest(manifest_path)["dataset_id"] == manifest["dataset_id"]
+
+
+def test_relocated_tree_with_a_changed_candidate_file_fails(tmp_path):
+    original = tmp_path / "original"
+    telemetry, candidates = build_candidate_dataset(original)
+    candidate_manifest(original, [telemetry, candidates])
+    relocated = tmp_path / "relocated"
+    shutil.copytree(original, relocated)
+    target = relocated / "candidates" / "normal-candidate.jsonl"
+    text = target.read_text(encoding="utf-8")
+    target.write_text(text.replace("10.0", "10.5", 1), encoding="utf-8")
+    outcome = verify_manifest(load_manifest(relocated / "m.json"), base=relocated)
+    assert outcome["verified"] is False
+    assert "changed_file" in outcome["categories"]
+
+
+def test_candidate_source_escaping_the_base_directory_is_rejected(tmp_path):
+    telemetry, candidates = build_candidate_dataset(tmp_path)
+    outside = tmp_path.parent / "outside-normal.jsonl"
+    write_rows(outside, [observation("2026-10-01T10:00:00+00:00")])
+    lines = candidates.read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0])
+    first["source"] = "../outside-normal.jsonl"
+    candidates.write_text(
+        "\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(DatasetEvidenceError) as error:
+        inspect_source_file(candidates, tmp_path)
+    assert error.value.category == "malformed_telemetry"
+    assert "portable" in str(error.value) or "escape" in str(error.value)
+
+
+def test_absolute_candidate_source_inside_base_is_relativized(tmp_path):
+    telemetry, candidates = build_candidate_dataset(tmp_path)
+    lines = candidates.read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0])
+    first["source"] = (tmp_path / "telemetry" / "normal-a.jsonl").as_posix()
+    candidates.write_text(
+        "\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8"
+    )
+    inventory = inspect_source_file(candidates, tmp_path)
+    assert inventory.source_runs == ["telemetry/normal-a.jsonl"]
+    assert inventory.row_count == 6
+
+
+def test_absolute_candidate_source_outside_base_is_rejected(tmp_path):
+    telemetry, candidates = build_candidate_dataset(tmp_path)
+    lines = candidates.read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0])
+    first["source"] = (PROJECT_ROOT / "scripts" / "payment_telemetry.py").as_posix()
+    candidates.write_text(
+        "\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(DatasetEvidenceError) as error:
+        inspect_source_file(candidates, tmp_path)
+    assert error.value.category == "malformed_telemetry"
+
+
+def test_manifest_with_an_absolute_candidate_source_is_rejected_by_the_loader(tmp_path):
+    telemetry, candidates = build_candidate_dataset(tmp_path)
+    manifest = candidate_manifest(tmp_path, [telemetry, candidates])
+    for entry in manifest["source_files"]:
+        if entry["row_kind"] == "candidate":
+            entry["source_runs"] = ["/abs/telemetry/normal-a.jsonl"]
+    assert "source_runs" in str(rejection(manifest, tmp_path))
+
+
+def test_candidate_row_provenance_mismatch_is_rejected(tmp_path):
+    telemetry, candidates = build_candidate_dataset(tmp_path)
+    lines = candidates.read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0])
+    first["features"] = [999.0, first["features"][1]]
+    candidates.write_text(
+        "\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(DatasetEvidenceError) as error:
+        inspect_source_file(candidates, tmp_path)
+    assert "features" in str(error.value)
+
+    telemetry, candidates = build_candidate_dataset(tmp_path / "second")
+    lines = candidates.read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0])
+    first["line_number"] = 999
+    candidates.write_text(
+        "\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(DatasetEvidenceError) as error:
+        inspect_source_file(candidates, tmp_path / "second")
+    assert "normal source row" in str(error.value)
+
+
+def test_candidate_verification_cli_from_another_working_directory(tmp_path):
+    telemetry, candidates = build_candidate_dataset(tmp_path)
+    candidate_manifest(tmp_path, [telemetry, candidates])
+    command = [
+        sys.executable,
+        str(PROJECT_ROOT / "scripts" / "verify_dataset_manifest.py"),
+        "--manifest",
+        str(tmp_path / "m.json"),
+        "--base-dir",
+        str(tmp_path),
+    ]
+    here = subprocess.run(command, capture_output=True, text=True, cwd=PROJECT_ROOT)
+    assert here.returncode == 0, here.stdout + here.stderr
+    for cwd in (tmp_path, Path("/tmp")):
+        result = subprocess.run(command, capture_output=True, text=True, cwd=cwd)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert json.loads(result.stdout)["verified"] is True
+
+
+def test_relative_base_dir_resolves_against_the_working_directory(tmp_path, monkeypatch):
+    """A relative --base-dir is made absolute before use, not mixed with CWD math."""
+    dataset = tmp_path / "dataset"
+    telemetry, candidates = build_candidate_dataset(dataset)
+    candidate_manifest(dataset, [telemetry, candidates])
+    monkeypatch.chdir(tmp_path)
+    outcome = verify_manifest(load_manifest("dataset/m.json"), base="dataset")
+    assert outcome["verified"] is True, outcome["mismatches"]
+
+
+# --- discovery safety --------------------------------------------------------
+
+
+def test_byte_size_change_changes_inventory_and_identity(tmp_path):
+    source = build_dataset(tmp_path)
+    before = build_manifest_for(source, tmp_path / "m.json")
+    target = source / "normal-a.jsonl"
+    original = target.read_bytes()
+    target.write_bytes(original + b"\n")  # size change, still valid telemetry
+    after = build_manifest_for(source, tmp_path / "m.json")
+    first = {entry["source"]: entry for entry in before["source_files"]}
+    second = {entry["source"]: entry for entry in after["source_files"]}
+    changed = "telemetry/normal-a.jsonl"
+    assert second[changed]["size_bytes"] == first[changed]["size_bytes"] + 1
+    assert second[changed]["sha256"] != first[changed]["sha256"]
+    assert before["corpus_sha256"] != after["corpus_sha256"]
+    assert before["dataset_id"] != after["dataset_id"]
+
+
+def test_file_addition_and_removal_change_the_corpus_hash(tmp_path):
+    source = build_dataset(tmp_path)
+    baseline = build_manifest_for(source, tmp_path / "m.json")
+
+    added = source / "normal-d.jsonl"
+    write_rows(added, [observation("2026-10-01T16:00:00+00:00", latency=17.0)])
+    with_added = build_manifest_for(source, tmp_path / "m.json")
+    assert with_added["corpus_sha256"] != baseline["corpus_sha256"]
+
+    added.unlink()
+    after_removal = build_manifest_for(source, tmp_path / "m.json")
+    assert after_removal["corpus_sha256"] == baseline["corpus_sha256"]
+
+
+def test_discovery_is_independent_of_filesystem_creation_order(tmp_path):
+    """Two byte-identical trees built in different orders share one identity."""
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    names = ["zulu.jsonl", "alpha.jsonl", "mike/nested.jsonl", "kilo.jsonl"]
+    payload = json.dumps(
+        observation("2026-10-01T10:00:00+00:00").model_dump(mode="json"),
+        sort_keys=True,
+    )
+    for name in names:  # created in one order
+        path = first / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(payload + "\n", encoding="utf-8")
+    for name in reversed(names):  # created in the opposite order
+        path = second / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(payload + "\n", encoding="utf-8")
+
+    first_manifest = build_manifest(
+        roots=[first], base=tmp_path, output="m.json", created_utc=PINNED_CREATED
+    )
+    second_manifest = build_manifest(
+        roots=[second], base=tmp_path, output="m.json", created_utc=PINNED_CREATED
+    )
+    first_sources = [entry["source"] for entry in first_manifest["source_files"]]
+    second_sources = [
+        entry["source"].replace("second/", "first/", 1)
+        for entry in second_manifest["source_files"]
+    ]
+    assert first_sources == second_sources == sorted(
+        f"first/{name}" for name in names
+    )
+    # Canonical identity is a function of the inventory, not of the prefix.
+    rekeyed = [
+        {**entry, "source": entry["source"].replace("second/", "first/", 1)}
+        for entry in second_manifest["source_files"]
+    ]
+    assert canonical_corpus_sha256(rekeyed) == first_manifest["corpus_sha256"]
+
+
+def test_nested_jsonl_files_are_discovered_in_portable_order(tmp_path):
+    source = tmp_path / "telemetry"
+    payload = json.dumps(observation("2026-10-01T10:00:00+00:00").model_dump(mode="json"))
+    for name in ("b/deep/one.jsonl", "a/two.jsonl", "top.jsonl"):
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(payload + "\n", encoding="utf-8")
+    portable = [portable_path(path, tmp_path) for path in discover_inputs([source], tmp_path)]
+    assert portable == [
+        "telemetry/a/two.jsonl",
+        "telemetry/b/deep/one.jsonl",
+        "telemetry/top.jsonl",
+    ]
+
+
+def test_symlinked_alias_does_not_duplicate_a_source(tmp_path):
+    source = build_dataset(tmp_path)
+    alias = source / "alias.jsonl"
+    alias.symlink_to(source / "normal-a.jsonl")
+    manifest = build_manifest_for(source, tmp_path / "m.json")
+    sources = [entry["source"] for entry in manifest["source_files"]]
+    # A link to a file inside the tree resolves to that file's canonical
+    # portable identity, so the corpus counts it once instead of twice under
+    # two names: discovery is deduplicated by resolved portable path.
+    assert len(sources) == len(set(sources))
+    assert "telemetry/alias.jsonl" not in sources
+    assert sources == sorted(sources)
+    assert manifest["aggregate"]["file_count"] == 5
+    single_root = build_manifest(
+        roots=[source], base=tmp_path, output="m.json", created_utc=PINNED_CREATED
+    )
+    assert single_root["aggregate"]["file_count"] == 5
+
+
+def test_symlink_escaping_the_base_directory_is_rejected(tmp_path):
+    base = tmp_path / "dataset"
+    source = base / "telemetry"
+    write_rows(source / "normal.jsonl", [observation("2026-10-01T10:00:00+00:00")])
+    outside = tmp_path / "outside.jsonl"
+    write_rows(outside, [observation("2026-10-01T11:00:00+00:00")])
+    (source / "escape.jsonl").symlink_to(outside)
+    with pytest.raises(DatasetEvidenceError) as error:
+        build_manifest(roots=[source], base=base, output="m.json")
+    assert error.value.category == "non_portable_path"
+
+
+def test_passing_the_same_file_twice_does_not_duplicate_it(tmp_path):
+    source = build_dataset(tmp_path)
+    target = source / "normal-a.jsonl"
+    duplicate_roots = build_manifest(
+        roots=[target, target, source],
+        base=tmp_path,
+        output="m.json",
+        created_utc=PINNED_CREATED,
+    )
+    single_root = build_manifest(
+        roots=[source], base=tmp_path, output="m.json", created_utc=PINNED_CREATED
+    )
+    assert duplicate_roots["corpus_sha256"] == single_root["corpus_sha256"]
+
+
+# --- verification auditability ----------------------------------------------
+
+
+def test_verification_report_records_every_step(tmp_path):
+    source = build_dataset(tmp_path)
+    build_manifest_for(source, tmp_path / "m.json")
+    manifest = load_manifest(tmp_path / "m.json")
+    report = verify_manifest(manifest, base=tmp_path, manifest_sha256="f" * 64)
+    assert report["verified"] is True
+    assert [step["step"] for step in report["steps"]] == [
+        "manifest_integrity",
+        "feature_contract",
+        "discovery",
+        "file_inventory",
+        "corpus_identity",
+    ]
+    assert all(step["status"] == "ok" for step in report["steps"])
+    assert report["mismatch_count"] == 0
+    assert report["manifest_sha256"] == "f" * 64
+    assert report["expected_file_count"] == report["checked_file_count"] == 5
+
+
+def test_failed_verification_marks_the_failing_steps(tmp_path):
+    source = build_dataset(tmp_path)
+    build_manifest_for(source, tmp_path / "m.json")
+    manifest = load_manifest(tmp_path / "m.json")
+    (source / "normal-a.jsonl").unlink()
+    write_rows(source / "extra.jsonl", [observation("2026-10-01T18:00:00+00:00")])
+    report = verify_manifest(manifest, base=tmp_path)
+    assert report["verified"] is False
+    assert set(report["categories"]) >= {"missing_file", "added_file"}
+    statuses = {step["step"]: step["status"] for step in report["steps"]}
+    assert statuses["discovery"] == "failed"
+    assert report["mismatch_count"] == len(report["mismatches"])
+
+
+def test_manifest_identity_tamper_is_detected(tmp_path):
+    source = build_dataset(tmp_path)
+    build_manifest_for(source, tmp_path / "m.json")
+    manifest = load_manifest(tmp_path / "m.json")
+    manifest["dataset_id"] = "ares-dataset-" + "f" * 16
+    report = verify_manifest(manifest, base=tmp_path)
+    assert report["verified"] is False
+    assert "manifest_identity_mismatch" in report["categories"]
+
+
+def test_aggregate_tamper_is_detected(tmp_path):
+    source = build_dataset(tmp_path)
+    build_manifest_for(source, tmp_path / "m.json")
+    manifest = load_manifest(tmp_path / "m.json")
+    manifest["aggregate"]["total_rows"] += 1
+    report = verify_manifest(manifest, base=tmp_path)
+    assert report["verified"] is False
+    assert "aggregate_mismatch" in report["categories"]
+
+
+def test_verification_writes_nothing_at_all(tmp_path):
+    source = build_dataset(tmp_path)
+    build_manifest_for(source, tmp_path / "m.json")
+    before = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in sorted(tmp_path.rglob("*"))
+        if path.is_file()
+    }
+    manifest = load_manifest(tmp_path / "m.json")
+    verify_manifest(manifest, base=tmp_path)
+    manifest["aggregate"]["total_rows"] += 1
+    verify_manifest(manifest, base=tmp_path)
+    after = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in sorted(tmp_path.rglob("*"))
+        if path.is_file()
+    }
+    assert set(before) == set(after)
+    assert before == after
+
+
+def test_added_file_in_a_nested_directory_is_detected(tmp_path):
+    source = build_dataset(tmp_path)
+    build_manifest_for(source, tmp_path / "m.json")
+    manifest = load_manifest(tmp_path / "m.json")
+    nested = source / "nested" / "deeper"
+    nested.mkdir(parents=True)
+    write_rows(nested / "sneaky.jsonl", [observation("2026-10-01T19:00:00+00:00")])
+    report = verify_manifest(manifest, base=tmp_path)
+    assert report["verified"] is False
+    assert "added_file" in report["categories"]
+    added = [item for item in report["mismatches"] if item["kind"] == "added_file"]
+    assert added[0]["source"] == "telemetry/nested/deeper/sneaky.jsonl"
+
+
+def test_changed_file_in_a_relocated_tree_is_detected(tmp_path):
+    source = build_dataset(tmp_path / "original")
+    build_manifest_for(source, tmp_path / "original" / "m.json")
+    relocated = tmp_path / "relocated"
+    shutil.copytree(tmp_path / "original", relocated)
+    target = relocated / "telemetry" / "normal-b.jsonl"
+    target.write_bytes(target.read_bytes().replace(b'"avg_latency_ms":11.2', b'"avg_latency_ms":11.8'))
+    report = verify_manifest(load_manifest(relocated / "m.json"), base=relocated)
+    assert report["verified"] is False
+    assert "changed_file" in report["categories"]
+
+
+# --- provenance honesty ------------------------------------------------------
+
+
+def test_read_git_commit_matches_git_rev_parse_head():
+    actual = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=PROJECT_ROOT, capture_output=True, text=True
+    )
+    if actual.returncode != 0:
+        pytest.skip("Git is unavailable in this environment")
+    assert read_git_commit() == actual.stdout.strip()
+    assert re.fullmatch(r"[0-9a-f]{40}", read_git_commit())
+
+
+def test_read_git_commit_returns_none_when_git_cannot_be_read(tmp_path):
+    assert read_git_commit(tmp_path) is None  # no .git at all
+    bogus = tmp_path / "bogus"
+    (bogus / ".git").mkdir(parents=True)
+    (bogus / ".git" / "HEAD").write_text("not a ref or a sha\n", encoding="utf-8")
+    assert read_git_commit(bogus) is None  # malformed HEAD is never a commit
+
+
+def test_read_git_commit_supports_a_linked_worktree(tmp_path):
+    """A ``.git`` file pointing at a worktree resolves refs via ``commondir``."""
+    common = tmp_path / "common"
+    worktree = common / ".git" / "worktrees" / "wt"
+    worktree.mkdir(parents=True)
+    sha = "a" * 40
+    (worktree / "commondir").write_text("../..\n", encoding="utf-8")
+    (worktree / "HEAD").write_text("ref: refs/heads/feature\n", encoding="utf-8")
+    (common / ".git" / "refs" / "heads").mkdir(parents=True, exist_ok=True)
+    (common / ".git" / "refs" / "heads" / "feature").write_text(sha + "\n", encoding="utf-8")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / ".git").write_text(f"gitdir: {worktree}\n", encoding="utf-8")
+    assert read_git_commit(checkout) == sha
+    # A packed ref in the common dir resolves too.
+    (common / ".git" / "refs" / "heads" / "feature").unlink()
+    (common / ".git" / "packed-refs").write_text(
+        f"# pack-refs with: peeled fully-peeled sorted\n{sha} refs/heads/feature\n",
+        encoding="utf-8",
+    )
+    assert read_git_commit(checkout) == sha
+
+
+def test_working_tree_dirty_reflects_git_status_porcelain():
+    actual = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=PROJECT_ROOT, capture_output=True, text=True
+    )
+    if actual.returncode != 0:
+        pytest.skip("Git is unavailable in this environment")
+    assert working_tree_dirty() is bool(actual.stdout.strip())
+
+
+def test_provenance_never_fabricates_a_commit_or_source_commit(tmp_path):
+    source = build_dataset(tmp_path)
+    manifest = build_manifest(
+        roots=[source],
+        base=tmp_path,
+        output="m.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=read_git_commit(),
+    )
+    provenance = manifest["code_provenance"]
+    assert provenance["artifact_source_commit"] is None
+    assert provenance["working_tree_dirty"] in (True, False, None)
+    commit = provenance["training_execution_commit"]
+    # Real repository -> a real HEAD; unfathomable Git -> honest null.
+    assert commit is None or re.fullmatch(r"[0-9a-f]{40}", commit)
+
+    # A manifest built where Git cannot be read must record null, not a guess.
+    unknown = build_manifest(
+        roots=[source],
+        base=tmp_path,
+        output="m.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=None,
+        resolve_commit=False,
+    )
+    assert unknown["code_provenance"]["training_execution_commit"] is None
+    assert unknown["code_provenance"]["artifact_source_commit"] is None
+    load_manifest_path = tmp_path / "unknown.json"
+    write_manifest(load_manifest_path, unknown)
+    assert load_manifest(load_manifest_path)["code_provenance"][
+        "training_execution_commit"
+    ] is None
+
+
+def test_manifest_records_the_dataset_digest_without_claiming_the_manifest_digest(
+    tmp_path,
+):
+    source = build_dataset(tmp_path)
+    manifest = build_manifest_for(source, tmp_path / "m.json")
+    assert manifest["corpus_sha256"] != sha256_of_file(tmp_path / "m.json")
+    assert "manifest_sha256" not in manifest
+    report = verify_manifest(
+        load_manifest(tmp_path / "m.json"),
+        base=tmp_path,
+        manifest_sha256=sha256_of_file(tmp_path / "m.json"),
+    )
+    assert report["manifest_sha256"] == sha256_of_file(tmp_path / "m.json")
+    assert report["corpus_sha256"] == manifest["corpus_sha256"]
+
+
+def test_verify_cli_rejects_a_structurally_invalid_manifest_with_exit_code_2(tmp_path, capsys):
+    """A parseable but structurally invalid manifest is a manifest error, not a dataset trip."""
+    source = build_dataset(tmp_path)
+    manifest = build_manifest_for(source, tmp_path / "m.json")
+    manifest["source_files"][0]["row_count"] = str(manifest["source_files"][0]["row_count"])
+    write_manifest(tmp_path / "bad.json", manifest)
+    code = verify_main(
+        ["--manifest", str(tmp_path / "bad.json"), "--base-dir", str(tmp_path)]
+    )
+    captured = capsys.readouterr()
+    assert code == 2
+    payload = json.loads(captured.err)
+    assert payload["category"] == "malformed_manifest"
+    assert "row_count" in payload["error"]
+    assert payload["verified"] is False
+    assert captured.out == ""

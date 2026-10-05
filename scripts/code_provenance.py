@@ -10,6 +10,7 @@ lightweight and must not require the ML stack.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -67,23 +68,88 @@ def code_provenance(execution_commit: str | None) -> dict[str, Any]:
     }
 
 
-def read_git_commit() -> str | None:
-    """Best-effort HEAD SHA without shelling out; None when unavailable."""
+def _git_dir(root: Path) -> Path | None:
+    """The Git directory for ``root``, supporting linked worktrees.
+
+    A normal checkout has ``.git/``; a linked worktree has a ``.git`` *file*
+    containing ``gitdir: <path>``.
+    """
+    dot_git = root / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        try:
+            text = dot_git.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        if text.startswith("gitdir:"):
+            target = Path(text[len("gitdir:") :].strip())
+            if not target.is_absolute():
+                target = root / target
+            if target.is_dir():
+                return target
+    return None
+
+
+def _ref_store_dirs(git_dir: Path) -> list[Path]:
+    """Directories that may hold refs: the git dir, then its ``commondir``."""
+    directories = [git_dir]
     try:
-        head = (PROJECT_ROOT / ".git" / "HEAD").read_text(encoding="utf-8").strip()
+        common = (git_dir / "commondir").read_text(encoding="utf-8").strip()
+    except OSError:
+        return directories
+    if common:
+        candidate = Path(common)
+        if not candidate.is_absolute():
+            candidate = git_dir / candidate
+        if candidate not in directories:
+            directories.append(candidate)
+    return directories
+
+
+def _ref_commit(git_dir: Path, ref: str) -> str | None:
+    """Resolve a ref to a commit id from loose refs, then ``packed-refs``."""
+    for base in _ref_store_dirs(git_dir):
+        try:
+            loose = (base / ref).read_text(encoding="utf-8").strip()
+        except OSError:
+            loose = ""
+        if loose:
+            return loose
+        try:
+            packed = (base / "packed-refs").read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for line in packed.splitlines():
+            if not line or line.startswith("#") or line.startswith("^"):
+                continue
+            sha, _, name = line.partition(" ")
+            if name.strip() == ref:
+                return sha
+    return None
+
+
+def read_git_commit(root: str | Path | None = None) -> str | None:
+    """Best-effort HEAD SHA without shelling out; None when unavailable.
+
+    Supports a normal checkout and a linked worktree (where ``.git`` is a file
+    pointing at ``<common>/.git/worktrees/<name>`` with a ``commondir``).  A
+    value that is not a hexadecimal object name is treated as unknown rather
+    than recorded as a commit, so a malformed ``.git`` can never fabricate a
+    provenance value.
+    """
+    base = Path(root) if root is not None else PROJECT_ROOT
+    git_dir = _git_dir(base)
+    if git_dir is None:
+        return None
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
     except OSError:
         return None
     if head.startswith("ref: "):
-        ref = head[5:].strip()
-        try:
-            return (PROJECT_ROOT / ".git" / ref).read_text(encoding="utf-8").strip()
-        except OSError:
-            packed = PROJECT_ROOT / ".git" / "packed-refs"
-            try:
-                for line in packed.read_text(encoding="utf-8").splitlines():
-                    if line.endswith(ref) and not line.startswith("#"):
-                        return line.split(" ", 1)[0]
-            except OSError:
-                return None
-            return None
-    return head or None
+        resolved = _ref_commit(git_dir, head[len("ref: ") :].strip())
+    else:
+        resolved = head
+    if resolved and re.fullmatch(r"[0-9a-f]{40}", resolved.strip()):
+        return resolved.strip()
+    return None
