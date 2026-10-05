@@ -2,7 +2,8 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://ares-platform.local/schemas/dataset_evidence_manifest.schema.json",
   "title": "ARES Dataset Evidence Manifest",
-  "description": "Phase 0.22 dataset evidence manifest. Records the identity and integrity of the telemetry JSONL files an experiment consumed, using portable base-relative paths, per-file SHA-256 over raw file bytes, row/phase counts, timestamp bounds, source/run identities, and a canonical aggregate corpus hash. It contains no observations, no model weights, no secrets, and no absolute local paths. A manifest proves the identity of a dataset that is available to a verifier; it does not prove that a dataset which no longer exists still exists. The Python loader in scripts/dataset_evidence.py enforces this schema plus the integrity invariants JSON Schema cannot express: dataset_id is derived from corpus_sha256, the aggregate block agrees with the source_files inventory (file count, row counts, per-phase sums, and timestamp bounds), phase counts sum to each entry's row_count, entries are ordered by portable path and unique, code_provenance commit ids are hexadecimal or null, and generation_command contains no absolute path token. Those invariants are covered by tests that compare the schema and the loader.",
+  "description": "Phase 0.22 dataset evidence manifest. Records the identity and integrity of the telemetry JSONL files an experiment consumed, using portable base-relative paths, per-file SHA-256 over raw file bytes, row/phase counts, timestamp bounds, source/run identities, and a canonical aggregate corpus hash. It contains no observations, no model weights, no secrets, and no absolute local paths. A manifest proves the identity of a dataset that is available to a verifier; it does not prove that a dataset which no longer exists still exists.",
+  "$comment": "Contract layering. This schema defines the structural and versioned manifest contract: which keys exist, their primitive and container types, fixed values, patterns, enums, item counts, and that unknown keys are refused. scripts/dataset_evidence.py enforces that contract and additionally enforces the semantic, cross-field, and filesystem-aware integrity invariants that JSON Schema alone does not express: dataset_id is derived from corpus_sha256; the aggregate block agrees with the source_files inventory (file count, row counts, per-phase sums, and timestamp bounds); phase counts sum to each entry's row_count; source entries are ordered by portable path and unique; code_provenance commit ids are hexadecimal or null; generation_command carries no absolute path token; candidate references stay inside the dataset base after resolution; and the canonical corpus hash recomputes from the recorded entries. Tests compare the schema and the loader so the two layers cannot drift apart. Determinism: the corpus identity (dataset_id, corpus_sha256, source_files[], aggregate) is deterministic for the same input bytes and canonical order, whereas created_utc, code_provenance, and generation_command are execution metadata that vary between runs.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -16,6 +17,7 @@
     "source_files",
     "aggregate",
     "corpus_sha256",
+    "hash_algorithm",
     "canonicalization",
     "generation_command"
   ],
@@ -32,7 +34,7 @@
     "created_utc": {
       "type": "string",
       "format": "date-time",
-      "description": "Timezone-aware creation timestamp; the only non-deterministic field."
+      "description": "Execution metadata: timezone-aware creation timestamp. It varies between runs, as do code_provenance and generation_command; pin every execution field when byte-identical regeneration is required."
     },
     "feature_order": {
       "type": "array",
@@ -56,7 +58,7 @@
         },
         "working_tree_dirty": {
           "type": ["boolean", "null"],
-          "description": "Whether `git status --porcelain` was non-empty at build time; null when Git could not be queried."
+          "description": "Execution metadata: whether `git status --porcelain` was non-empty at build time; null when Git could not be queried."
         },
         "artifact_source_commit": {
           "type": ["string", "null"],
@@ -169,12 +171,16 @@
       "pattern": "^[0-9a-f]{64}$",
       "description": "Canonical aggregate hash: sha256 of the 'ares-dataset-corpus-v1' prefix plus one '<portable_path>\\t<file_sha256>\\t<size_bytes>\\n' line per file, ordered by portable path."
     },
-    "hash_algorithm": { "type": "string", "enum": ["sha256"] },
+    "hash_algorithm": {
+      "type": "string",
+      "enum": ["sha256"],
+      "description": "Required manifest-v1 field: the digest algorithm used for per-file and canonical aggregate corpus hashes. Only lowercase 'sha256' is valid."
+    },
     "canonicalization": { "type": "string", "minLength": 1 },
     "generation_command": {
       "type": "string",
       "minLength": 1,
-      "description": "Reproducible command line containing only portable paths. The Python loader additionally rejects any absolute path token (a token starting with '/' or a Windows drive letter), because JSON Schema cannot express token-level portability."
+      "description": "Execution metadata: the reproducible command line, containing only portable paths; the output label inside it depends on how the build was invoked. The Python loader additionally rejects any absolute path token (a token starting with '/' or a Windows drive letter), because JSON Schema cannot express token-level portability."
     }
   }
 }

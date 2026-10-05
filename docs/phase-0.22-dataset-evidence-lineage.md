@@ -54,7 +54,7 @@ document:
 | --- | --- |
 | `manifest_format_version` | Currently `1`. |
 | `dataset_id` | `ares-dataset-` + first 16 hex digits of `corpus_sha256`. |
-| `created_utc` | Timezone-aware creation timestamp — execution metadata. It can be pinned with `--created-utc` when a byte-identical manifest is needed. |
+| `created_utc` | Timezone-aware creation timestamp — execution metadata. Pin it with `--created-utc` for reproducible regeneration, remembering that the provenance fields and the `generation_command` output label are also execution metadata. |
 | `feature_order` | The frozen detector feature contract (`avg_latency_ms`, `error_rate_pct`). |
 | `code_provenance` | Execution metadata: `training_execution_commit`, `working_tree_dirty`, `artifact_source_commit` (always `null`), and an explanatory `note`. `training_execution_commit` is `null` when Git cannot be read — never guessed — and is read without shelling out, including from a linked worktree. |
 | `input_roots` | Portable roots that were expanded, so added-file detection can re-expand them. |
@@ -62,7 +62,8 @@ document:
 | `source_files[]` | One entry per file, ordered by portable path (see §4). |
 | `aggregate` | `file_count`, `total_rows`, `normal_rows`, `degraded_rows`, `recovery_rows`, `unlabelled_rows`, and earliest/latest timestamp bounds. |
 | `corpus_sha256` | Canonical aggregate hash (see §3). |
-| `hash_algorithm`, `canonicalization` | `sha256`, and the exact canonicalization description. |
+| `hash_algorithm` | Required manifest-v1 field: the digest algorithm, always `sha256` (lowercase). A manifest without it is structurally invalid. |
+| `canonicalization` | The exact canonicalization description for the aggregate hash. |
 | `generation_command` | The reproducible command line, containing **only** portable paths. |
 
 Each `source_files[]` entry records:
@@ -155,11 +156,19 @@ Phase 0.22 makes two different guarantees, and they must not be conflated:
 `python scripts/verify_dataset_manifest.py --manifest <json>` is **strictly
 read-only**: it never rewrites, repairs, or regenerates a manifest.
 
-The manifest is first validated against the format contract
-(`schemas/dataset_evidence_manifest.schema.json` **and** the integrity
-invariants JSON Schema cannot express: the dataset identifier is derived from
-the aggregate hash, aggregate counts and timestamp bounds agree with the
-inventory, phase counts sum to the row count, entries are ordered and unique).
+The manifest is first validated against the format contract. The JSON Schema
+(`schemas/dataset_evidence_manifest.schema.json`) defines the **structural and
+versioned** contract — which keys exist, their types, fixed values, patterns,
+enums, item counts, and that unknown keys are refused — while
+`scripts/dataset_evidence.py` enforces that contract *plus* the **semantic,
+cross-field, and filesystem-aware** integrity invariants JSON Schema alone
+cannot express: the dataset identifier is derived from the aggregate hash,
+aggregate counts and timestamp bounds agree with the inventory, phase counts sum
+to the row count, entries are ordered and unique, candidate references stay
+inside the dataset base after resolution, and the canonical hash recomputes from
+the recorded entries. The builder applies the same validation before writing
+(§6), so a manifest produced by the official path is always loadable by the
+official loader.
 A malformed, mistyped, or unknown-key manifest is refused with exit code 2 and
 the offending field named; values are never coerced into validity.
 
@@ -238,6 +247,14 @@ Behaviour:
   the verification outcome; the legacy local hash is retained separately as
   `legacy_local_corpus_sha256` so the two identities can never be confused.
   The evidence Markdown gains a "Dataset identity" section.
+
+The manifest builder validates its own output with the same strict loader
+contract before anything is written, so a manifest that fails the v1 contract
+(for example an invalid custom `--created-utc`, a malformed
+`--execution-commit`, or a `generation_command` containing an absolute path) is
+refused with an exit code of `2` and the offending field named: no file is
+created, no parent directory is created, and an existing manifest at that path
+is left byte-for-byte unchanged.
 
 No architecture, feature order, normalization, threshold rule, epoch, batch,
 learning-rate, seed, or comparison semantic is altered by this integration.
@@ -324,7 +341,9 @@ python scripts/train_runtime_detector.py \
     --evidence-dir data/telemetry/training/phase-0.21
 ```
 
-Regenerate a manifest byte-for-byte (pinning the execution timestamp):
+Regenerate a manifest byte-for-byte (every execution field must be controlled:
+the creation timestamp, the recorded commit and dirty state, and the output label
+that appears in `generation_command`):
 
 ```bash
 python scripts/build_dataset_manifest.py \
@@ -335,10 +354,11 @@ python scripts/build_dataset_manifest.py \
 ## Limitations
 
 * The *corpus identity* (`source_files`, `aggregate`, `corpus_sha256`,
-  `dataset_id`) is deterministic for identical bytes; the *manifest document* is
-  not, because `created_utc`, `code_provenance`, and the `generation_command`
-  output label are execution metadata. Pin `--created-utc` and the output path,
-  and build from a clean checkout, when byte-identical output is required.
+  `dataset_id`) is deterministic for identical bytes and machine-independent;
+  the *manifest document* is not, because `created_utc`, `code_provenance`, and
+  the `generation_command` output label are execution metadata. Byte-identical
+  output requires pinning **all** of them — `--created-utc`, a recorded commit
+  and dirty state you control, and the output path — not just the timestamp.
 * Manifest validation is strict by design: unknown keys, mistyped values,
   unordered or duplicated inventory entries, and aggregate/inventory
   disagreement are rejected rather than repaired. Manifest *drift* that the

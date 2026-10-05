@@ -30,7 +30,7 @@ from scripts.dataset_evidence import (
     write_manifest,
 )
 from scripts.code_provenance import read_git_commit, working_tree_dirty
-from scripts.payment_telemetry import TelemetryObservation
+from scripts.payment_telemetry import TelemetryObservation, load_observations_detailed
 from scripts.verify_dataset_manifest import main as verify_main
 from services.anomaly_service.model import AnomalyDetector
 from services.anomaly_service.schemas import FEATURE_ORDER
@@ -47,6 +47,20 @@ SCHEMA_PATH = PROJECT_ROOT / "schemas" / "dataset_evidence_manifest.schema.json"
 
 def sha256_of_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def write_raw_manifest(path: Path, manifest: dict) -> Path:
+    """Persist a manifest *without* validation.
+
+    The official writer validates before writing (see ``write_manifest``), so
+    tests that must place a deliberately invalid or hand-edited manifest on disk
+    use this helper to simulate an artifact produced outside the builder.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return path
 
 
 def observation(
@@ -530,7 +544,7 @@ def test_unsupported_manifest_version_fails(tmp_path):
     source = build_dataset(tmp_path)
     manifest = build_manifest_for(source, tmp_path / "m.json")
     manifest["manifest_format_version"] = 99
-    write_manifest(tmp_path / "m2.json", manifest)
+    write_raw_manifest(tmp_path / "m2.json", manifest)
     with pytest.raises(DatasetEvidenceError) as error:
         load_manifest(tmp_path / "m2.json")
     assert error.value.category == "unsupported_manifest_version"
@@ -565,8 +579,7 @@ def test_schema_file_matches_the_implemented_format():
     assert schema["properties"]["manifest_format_version"]["const"] == (
         DATASET_MANIFEST_FORMAT_VERSION
     )
-    required = set(schema["required"])
-    assert required == {
+    assert schema["required"] == [
         "manifest_format_version",
         "dataset_id",
         "created_utc",
@@ -577,9 +590,10 @@ def test_schema_file_matches_the_implemented_format():
         "source_files",
         "aggregate",
         "corpus_sha256",
+        "hash_algorithm",
         "canonicalization",
         "generation_command",
-    }
+    ]
     assert schema["properties"]["source_files"]["items"]["required"] == [
         "source",
         "sha256",
@@ -992,7 +1006,7 @@ def fresh_manifest(tmp_path: Path) -> dict:
 def rejection(manifest: dict, tmp_path: Path) -> DatasetEvidenceError:
     """Write ``manifest`` and assert the loader rejects it; return the error."""
     path = tmp_path / "tampered.json"
-    write_manifest(path, manifest)
+    write_raw_manifest(path, manifest)
     with pytest.raises(DatasetEvidenceError) as error:
         load_manifest(path)
     return error.value
@@ -1866,7 +1880,7 @@ def test_verify_cli_rejects_a_structurally_invalid_manifest_with_exit_code_2(tmp
     source = build_dataset(tmp_path)
     manifest = build_manifest_for(source, tmp_path / "m.json")
     manifest["source_files"][0]["row_count"] = str(manifest["source_files"][0]["row_count"])
-    write_manifest(tmp_path / "bad.json", manifest)
+    write_raw_manifest(tmp_path / "bad.json", manifest)
     code = verify_main(
         ["--manifest", str(tmp_path / "bad.json"), "--base-dir", str(tmp_path)]
     )
@@ -1877,3 +1891,589 @@ def test_verify_cli_rejects_a_structurally_invalid_manifest_with_exit_code_2(tmp
     assert "row_count" in payload["error"]
     assert payload["verified"] is False
     assert captured.out == ""
+
+
+# =============================================================================
+# Phase 0.22 final hardening — builder self-validation (Issue A),
+# candidate resolved-path containment (Issue B), and contract closure (C/D/E).
+# =============================================================================
+
+
+# --- Issue A: the official builder never emits an invalid manifest -----------
+
+
+def test_build_manifest_rejects_invalid_created_utc(tmp_path):
+    source = build_dataset(tmp_path)
+    for value in ("yesterday", "not-a-date", "2026-13-45T99:99:99+00:00"):
+        with pytest.raises(DatasetEvidenceError) as error:
+            build_manifest(
+                roots=[source],
+                base=tmp_path,
+                output=tmp_path / "m.json",
+                created_utc=value,
+            )
+        assert error.value.category == "malformed_manifest"
+        assert "created_utc" in str(error.value)
+
+
+def test_build_manifest_rejects_naive_created_utc(tmp_path):
+    source = build_dataset(tmp_path)
+    with pytest.raises(DatasetEvidenceError) as error:
+        build_manifest(
+            roots=[source],
+            base=tmp_path,
+            output=tmp_path / "m.json",
+            created_utc="2026-10-03T00:00:00",  # no timezone
+        )
+    assert error.value.category == "malformed_manifest"
+    assert "created_utc" in str(error.value)
+    assert "timezone" in str(error.value)
+
+
+def test_build_manifest_accepts_timezone_aware_created_utc(tmp_path):
+    source = build_dataset(tmp_path)
+    manifest = build_manifest(
+        roots=[source],
+        base=tmp_path,
+        output=tmp_path / "m.json",
+        created_utc="2026-10-03T05:30:00+05:30",  # aware, non-UTC offset
+        execution_commit=TEST_COMMIT,
+    )
+    assert manifest["created_utc"] == "2026-10-03T05:30:00+05:30"
+    assert manifest["hash_algorithm"] == "sha256"
+
+
+def test_build_manifest_rejects_invalid_execution_commit(tmp_path):
+    source = build_dataset(tmp_path)
+    for value in ("not-a-commit", "abcXYZ", "future", "0" * 41, "A" * 40):
+        with pytest.raises(DatasetEvidenceError) as error:
+            build_manifest(
+                roots=[source],
+                base=tmp_path,
+                output=tmp_path / "m.json",
+                created_utc=PINNED_CREATED,
+                execution_commit=value,
+            )
+        assert error.value.category == "malformed_manifest"
+        assert "training_execution_commit" in str(error.value)
+
+
+def test_build_manifest_accepts_hex_commit_and_honest_null(tmp_path):
+    source = build_dataset(tmp_path)
+    valid = build_manifest(
+        roots=[source],
+        base=tmp_path,
+        output=tmp_path / "m.json",
+        created_utc=PINNED_CREATED,
+        execution_commit="fb0c3a5b12d3f0e1a2b3c4d5e6f708192a3b4c5d",
+    )
+    assert valid["code_provenance"]["training_execution_commit"] == (
+        "fb0c3a5b12d3f0e1a2b3c4d5e6f708192a3b4c5d"
+    )
+    unknown = build_manifest(
+        roots=[source],
+        base=tmp_path,
+        output=tmp_path / "m.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=None,
+        resolve_commit=False,
+    )
+    assert unknown["code_provenance"]["training_execution_commit"] is None
+
+
+def test_build_manifest_rejects_invalid_generation_command(tmp_path):
+    source = build_dataset(tmp_path)
+    for command in (
+        "python scripts/build_dataset_manifest.py --input /tmp/data",
+        "python scripts/build_dataset_manifest.py --input C:/data",
+        "python scripts/build_dataset_manifest.py --output /home/user/m.json",
+    ):
+        with pytest.raises(DatasetEvidenceError) as error:
+            build_manifest(
+                roots=[source],
+                base=tmp_path,
+                output=tmp_path / "m.json",
+                created_utc=PINNED_CREATED,
+                generation_command=command,
+            )
+        assert error.value.category == "malformed_manifest"
+        assert "generation_command" in str(error.value)
+
+
+def test_build_manifest_accepts_a_portable_generation_command(tmp_path):
+    source = build_dataset(tmp_path)
+    manifest = build_manifest(
+        roots=[source],
+        base=tmp_path,
+        output=tmp_path / "m.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=TEST_COMMIT,
+        generation_command=(
+            "python scripts/build_dataset_manifest.py --input telemetry "
+            "--output manifests/phase-0.22.json"
+        ),
+    )
+    assert manifest["generation_command"].startswith("python scripts/")
+
+
+def test_builder_output_loads_through_load_manifest(tmp_path):
+    """Producer/consumer symmetry: everything the builder emits is loadable."""
+    source = build_dataset(tmp_path)
+    output = tmp_path / "manifests" / "m.json"
+    # Default execution metadata: live timestamp, live HEAD, generated command.
+    manifest = build_manifest(roots=[source], base=tmp_path, output=output)
+    write_manifest(output, manifest)
+    assert load_manifest(output) == manifest
+    assert manifest["hash_algorithm"] == "sha256"
+
+    # Every pinned combination must load too, including the honest-null commit.
+    variants = [
+        {"created_utc": PINNED_CREATED, "execution_commit": TEST_COMMIT},
+        {"created_utc": PINNED_CREATED, "execution_commit": None, "resolve_commit": False},
+        {"created_utc": PINNED_CREATED, "execution_commit": None},
+    ]
+    for variant in variants:
+        variant = dict(variant)
+        resolve_commit = variant.pop("resolve_commit", True)
+        built = build_manifest(
+            roots=[source],
+            base=tmp_path,
+            output=output,
+            resolve_commit=resolve_commit,
+            **variant,
+        )
+        write_manifest(output, built)
+        assert load_manifest(output) == built
+
+
+def test_failed_builder_does_not_create_invalid_output(tmp_path, capsys):
+    source = build_dataset(tmp_path)
+    output = tmp_path / "brand-new-dir" / "m.json"
+    code = build_main(
+        [
+            "--input",
+            str(source),
+            "--output",
+            str(output),
+            "--base-dir",
+            str(tmp_path),
+            "--created-utc",
+            "yesterday",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 2
+    payload = json.loads(captured.err)
+    assert payload["written"] is False
+    assert "created_utc" in payload["error"]
+    assert not output.exists()
+    # Validation precedes any filesystem change: no parent directory either.
+    assert not output.parent.exists()
+
+
+def test_failed_builder_does_not_overwrite_existing_manifest(tmp_path, capsys):
+    source = build_dataset(tmp_path)
+    output = tmp_path / "m.json"
+    assert build_main(
+        [
+            "--input",
+            str(source),
+            "--output",
+            str(output),
+            "--base-dir",
+            str(tmp_path),
+            "--created-utc",
+            PINNED_CREATED,
+            "--execution-commit",
+            TEST_COMMIT,
+        ]
+    ) == 0
+    capsys.readouterr()
+    before = output.read_bytes()
+
+    for extra, expected in (
+        (["--created-utc", "2026-10-03T00:00:00"], "created_utc"),
+        (["--execution-commit", "not-a-commit"], "training_execution_commit"),
+    ):
+        code = build_main(
+            [
+                "--input",
+                str(source),
+                "--output",
+                str(output),
+                "--base-dir",
+                str(tmp_path),
+                *extra,
+            ]
+        )
+        captured = capsys.readouterr()
+        assert code == 2
+        assert expected in json.loads(captured.err)["error"]
+
+    assert output.read_bytes() == before
+    load_manifest(output)  # the surviving manifest is still valid
+
+
+def test_write_manifest_validation_precedes_filesystem_changes(tmp_path):
+    source = build_dataset(tmp_path)
+    manifest = build_manifest_for(source, tmp_path / "m.json")
+    manifest["corpus_sha256"] = "f" * 64  # invalid: identity no longer derives
+    target = tmp_path / "new-directory" / "broken.json"
+    with pytest.raises(DatasetEvidenceError):
+        write_manifest(target, manifest)
+    assert not target.exists()
+    assert not target.parent.exists()
+
+
+# --- Issue B: candidate resolved-path containment ----------------------------
+
+
+def write_candidate_file(
+    path: Path, telemetry_path: Path, source_label: str
+) -> Path:
+    """Write a prepared candidate file that references ``source_label``."""
+    from scripts.prepare_training_data import PreparedRow, write_candidate
+
+    rows, issues, _blank = load_observations_detailed(telemetry_path)
+    assert not issues and rows
+    prepared = [
+        PreparedRow(
+            timestamp=row.observation.timestamp,
+            source=source_label,
+            line_number=row.line_number,
+            features=(
+                row.observation.avg_latency_ms,
+                row.observation.error_rate_pct,
+            ),
+            observation_json="{}",
+        )
+        for row in rows
+    ]
+    write_candidate(path, prepared)
+    return path
+
+
+def candidate_fixture(tmp_path: Path, source_label: str) -> tuple[Path, Path]:
+    """A base directory with telemetry plus a candidate referencing ``source_label``."""
+    base = tmp_path / "dataset"
+    telemetry = base / "telemetry"
+    rows = [
+        observation(f"2026-10-01T10:00:{index:02d}+00:00", latency=10.0 + index)
+        for index in range(6)
+    ]
+    write_rows(telemetry / "normal-a.jsonl", rows)
+    candidates = base / "candidates" / "normal-candidate.jsonl"
+    write_candidate_file(candidates, telemetry / "normal-a.jsonl", source_label)
+    return base, candidates
+
+
+def test_candidate_relative_source_inside_base(tmp_path):
+    base, candidates = candidate_fixture(tmp_path, "telemetry/normal-a.jsonl")
+    inventory = inspect_source_file(candidates, base)
+    assert inventory.row_kind == "candidate"
+    assert inventory.source == "candidates/normal-candidate.jsonl"
+    assert inventory.source_runs == ["telemetry/normal-a.jsonl"]
+    assert inventory.row_count == 6
+    assert inventory.phase_counts["normal"] == 6
+
+
+def test_candidate_symlink_inside_base_is_allowed(tmp_path):
+    base, candidates = candidate_fixture(tmp_path, "telemetry/alias.jsonl")
+    (base / "telemetry" / "alias.jsonl").symlink_to(base / "telemetry" / "normal-a.jsonl")
+    inventory = inspect_source_file(candidates, base)
+    # The resolved target, not the alias text, is the recorded identity, so the
+    # same logical file is not counted twice under two names.
+    assert inventory.source_runs == ["telemetry/normal-a.jsonl"]
+    assert inventory.row_count == 6
+    manifest = build_manifest(
+        roots=[base / "candidates"],
+        base=base,
+        output=base / "m.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=TEST_COMMIT,
+    )
+    assert manifest["aggregate"]["file_count"] == 1
+    assert manifest["source_files"][0]["source_runs"] == ["telemetry/normal-a.jsonl"]
+
+
+def test_candidate_symlink_outside_base_is_rejected(tmp_path):
+    base, candidates = candidate_fixture(tmp_path, "telemetry/external.jsonl")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    write_rows(
+        outside / "external.jsonl",
+        [observation(f"2026-10-01T09:00:{index:02d}+00:00", latency=99.0) for index in range(6)],
+    )
+    link = base / "telemetry" / "external.jsonl"
+    link.symlink_to(outside / "external.jsonl")  # absolute link escaping the base
+
+    with pytest.raises(DatasetEvidenceError) as error:
+        inspect_source_file(candidates, base)
+    assert error.value.category == "malformed_telemetry"
+    assert "outside the dataset base" in str(error.value)
+
+    # The escaping target must not be silently accepted by the build path either.
+    output = tmp_path / "manifests" / "m.json"
+    code = build_main(
+        [
+            "--input",
+            str(base / "candidates"),
+            "--output",
+            str(output),
+            "--base-dir",
+            str(base),
+        ]
+    )
+    assert code == 2
+    assert not output.exists()
+
+    # The same holds for a relative link that walks out of the base.
+    link.unlink()
+    link.symlink_to(Path("..") / ".." / "outside" / "external.jsonl")
+    with pytest.raises(DatasetEvidenceError) as error:
+        inspect_source_file(candidates, base)
+    assert "outside the dataset base" in str(error.value)
+
+
+def test_candidate_absolute_inside_base_is_relativized(tmp_path):
+    base, candidates = candidate_fixture(tmp_path, "telemetry/normal-a.jsonl")
+    absolute = (base / "telemetry" / "normal-a.jsonl").as_posix()
+    write_candidate_file(candidates, base / "telemetry" / "normal-a.jsonl", absolute)
+    inventory = inspect_source_file(candidates, base)
+    assert inventory.source_runs == ["telemetry/normal-a.jsonl"]
+
+
+def test_candidate_absolute_outside_base_is_rejected(tmp_path):
+    outside = tmp_path / "outside.jsonl"
+    write_rows(outside, [observation("2026-10-01T10:00:00+00:00")])
+    base, candidates = candidate_fixture(tmp_path, outside.as_posix())
+    with pytest.raises(DatasetEvidenceError) as error:
+        inspect_source_file(candidates, base)
+    assert error.value.category == "malformed_telemetry"
+    assert "outside the dataset base" in str(error.value)
+
+
+def test_candidate_parent_traversal_is_rejected(tmp_path):
+    outside = tmp_path / "outside.jsonl"
+    write_rows(outside, [observation("2026-10-01T10:00:00+00:00")])
+    base, candidates = candidate_fixture(tmp_path, "../outside.jsonl")
+    write_candidate_file(candidates, base / "telemetry" / "normal-a.jsonl", "../outside.jsonl")
+    with pytest.raises(DatasetEvidenceError) as error:
+        inspect_source_file(candidates, base)
+    assert error.value.category == "malformed_telemetry"
+    assert "escape" in str(error.value) or "portable" in str(error.value)
+
+
+def test_candidate_windows_absolute_path_is_rejected(tmp_path):
+    base, candidates = candidate_fixture(tmp_path, "telemetry/normal-a.jsonl")
+    for label in ("C:\\outside\\file.jsonl", "C:/outside/file.jsonl"):
+        write_candidate_file(candidates, base / "telemetry" / "normal-a.jsonl", label)
+        with pytest.raises(DatasetEvidenceError) as error:
+            inspect_source_file(candidates, base)
+        assert error.value.category == "malformed_telemetry"
+
+
+def test_candidate_verifies_after_dataset_relocation(tmp_path):
+    base, candidates = candidate_fixture(tmp_path, "telemetry/alias.jsonl")
+    # A relative link keeps the tree self-contained and therefore relocatable.
+    (base / "telemetry" / "alias.jsonl").symlink_to("normal-a.jsonl")
+    manifest = candidate_manifest(base, [base / "candidates"])
+    relocated = tmp_path / "relocated"
+    shutil.copytree(base, relocated, symlinks=True)
+    outcome = verify_manifest(load_manifest(relocated / "m.json"), base=relocated)
+    assert outcome["verified"] is True, outcome["mismatches"]
+    assert load_manifest(relocated / "m.json")["corpus_sha256"] == (
+        manifest["corpus_sha256"]
+    )
+
+
+def test_candidate_absolute_symlink_into_the_old_tree_fails_after_relocation(tmp_path):
+    """Containment is decided on the resolved target, not on lexical portability."""
+    base, candidates = candidate_fixture(tmp_path, "telemetry/alias.jsonl")
+    (base / "telemetry" / "alias.jsonl").symlink_to(base / "telemetry" / "normal-a.jsonl")
+    candidate_manifest(base, [base / "candidates"])
+    relocated = tmp_path / "relocated"
+    shutil.copytree(base, relocated, symlinks=True)
+    outcome = verify_manifest(load_manifest(relocated / "m.json"), base=relocated)
+    assert outcome["verified"] is False
+    assert "unreadable_input" in outcome["categories"]
+    detail = outcome["mismatches"][0]["detail"]
+    assert "outside the dataset base" in detail
+
+
+# --- Issues C/D: one agreed contract between schema and loader --------------
+
+
+def test_missing_hash_algorithm_is_rejected(tmp_path):
+    manifest = fresh_manifest(tmp_path)
+    del manifest["hash_algorithm"]
+    error = rejection(manifest, tmp_path)
+    assert error.category == "malformed_manifest"
+    assert "hash_algorithm" in str(error)
+
+
+def test_invalid_hash_algorithm_is_rejected(tmp_path):
+    for value in ("md5", "SHA256", "sha512", ""):
+        manifest = fresh_manifest(tmp_path)
+        manifest["hash_algorithm"] = value
+        error = rejection(manifest, tmp_path)
+        assert error.category == "malformed_manifest"
+        assert "hash_algorithm" in str(error)
+
+
+def test_valid_hash_algorithm_is_accepted(tmp_path):
+    manifest = fresh_manifest(tmp_path)
+    assert manifest["hash_algorithm"] == "sha256"
+    assert load_manifest(tmp_path / "m.json")["hash_algorithm"] == "sha256"
+
+
+def test_schema_and_loader_required_fields_agree():
+    """Required/optional status must match in the schema and the loader."""
+    from scripts import dataset_evidence as module
+
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    assert set(schema["required"]) == set(module.REQUIRED_MANIFEST_KEYS)
+    assert set(schema["properties"]) == set(module.TOP_LEVEL_KEYS)
+    assert set(module.TOP_LEVEL_KEYS) == set(module.REQUIRED_MANIFEST_KEYS)
+    assert schema["properties"]["code_provenance"]["required"] == list(
+        module.PROVENANCE_REQUIRED_KEYS
+    )
+    assert set(schema["properties"]["code_provenance"]["properties"]) == set(
+        module.PROVENANCE_KEYS
+    )
+    items = schema["properties"]["source_files"]["items"]
+    assert set(items["required"]) == set(module._FILE_REQUIRED_KEYS)
+    assert set(items["properties"]) == set(module.SOURCE_FILE_KEYS)
+    assert set(items["required"]) < set(items["properties"])  # row_kind optional
+    assert schema["properties"]["aggregate"]["required"] == list(
+        module.AGGREGATE_REQUIRED_KEYS
+    )
+    assert set(schema["properties"]["aggregate"]["properties"]) == set(
+        module.AGGREGATE_KEYS
+    )
+    assert schema["properties"]["source_files"]["items"]["properties"]["phase_counts"][
+        "required"
+    ] == list(module.PHASE_KEYS)
+    assert set(schema["properties"]["discovery"]["properties"]) == set(
+        module.DISCOVERY_KEYS
+    )
+
+
+def test_schema_and_loader_fixed_contract_values_agree():
+    from scripts import dataset_evidence as module
+
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    properties = schema["properties"]
+    assert properties["manifest_format_version"]["const"] == (
+        module.DATASET_MANIFEST_FORMAT_VERSION
+    )
+    assert properties["hash_algorithm"]["enum"] == ["sha256"]
+    assert properties["dataset_id"]["pattern"] == module._DATASET_ID_PATTERN.pattern
+    assert properties["corpus_sha256"]["pattern"] == module._SHA256_PATTERN.pattern
+    assert properties["feature_order"]["minItems"] == 1
+    entry = properties["source_files"]["items"]["properties"]
+    assert entry["sha256"]["pattern"] == module._SHA256_PATTERN.pattern
+    assert entry["size_bytes"]["minimum"] == 0
+    assert entry["row_count"]["minimum"] == 1
+    assert entry["source_runs"]["minItems"] == 1
+    assert entry["row_kind"]["enum"] == list(module.ROW_KINDS)
+    assert properties["source_files"]["minItems"] == 1
+    assert properties["input_roots"]["minItems"] == 1
+    provenance = properties["code_provenance"]["properties"]
+    assert provenance["training_execution_commit"]["pattern"] == (
+        module._COMMIT_PATTERN.pattern
+    )
+    assert provenance["artifact_source_commit"]["pattern"] == (
+        module._COMMIT_PATTERN.pattern
+    )
+    # Unknown keys are refused at every level the loader rejects them.
+    assert schema["additionalProperties"] is False
+    assert properties["source_files"]["items"]["additionalProperties"] is False
+    assert properties["aggregate"]["additionalProperties"] is False
+    assert properties["code_provenance"]["additionalProperties"] is False
+    assert properties["discovery"]["additionalProperties"] is False
+    assert (
+        properties["source_files"]["items"]["properties"]["phase_counts"][
+            "additionalProperties"
+        ]
+        is False
+    )
+
+
+# --- Issue E: one determinism model across docs, schema, and README ----------
+
+PHASE_0_22_SURFACES = (
+    PROJECT_ROOT / "docs" / "phase-0.22-dataset-evidence-lineage.md",
+    SCHEMA_PATH,
+    PROJECT_ROOT / "README.md",
+    PROJECT_ROOT / "scripts" / "dataset_evidence.py",
+    PROJECT_ROOT / "scripts" / "build_dataset_manifest.py",
+)
+
+STALE_SINGLE_FIELD_CLAIMS = (
+    r"only\s+non[- ]deterministic",
+    r"only\s+field\s+that\s+varies",
+    r"only\s+field\s+that\s+differs",
+    r"only\s+variable\s+field",
+    r"differ\s+only\s+in",
+    r"sole\s+non[- ]deterministic",
+)
+
+
+def test_no_stale_single_variable_field_claim():
+    """Guard against reintroducing 'created_utc is the only variable field'."""
+    for path in PHASE_0_22_SURFACES:
+        text = path.read_text(encoding="utf-8")
+        for pattern in STALE_SINGLE_FIELD_CLAIMS:
+            match = re.search(pattern, text, re.IGNORECASE)
+            assert match is None, f"{path.name}: stale determinism claim {match.group(0)!r}"
+
+
+def test_documentation_separates_dataset_identity_from_execution_metadata():
+    docs = (PROJECT_ROOT / "docs" / "phase-0.22-dataset-evidence-lineage.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Deterministic corpus identity" in docs
+    assert "Execution metadata" in docs
+    for field in ("created_utc", "training_execution_commit", "generation_command"):
+        assert field in docs
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    assert "execution metadata" in schema["$comment"].lower()
+    assert "deterministic for the same input bytes" in schema["$comment"]
+    assert "execution metadata" in schema["properties"]["created_utc"][
+        "description"
+    ].lower()
+    assert "execution metadata" in schema["properties"]["generation_command"][
+        "description"
+    ].lower()
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "execution metadata" in readme
+    assert "hash_algorithm" in readme
+
+
+def test_corpus_identity_is_unchanged_by_execution_metadata(tmp_path):
+    """Execution metadata must never leak into the corpus identity."""
+    source = build_dataset(tmp_path)
+    first = build_manifest(
+        roots=[source],
+        base=tmp_path,
+        output=tmp_path / "a.json",
+        created_utc="2020-01-01T00:00:00+00:00",
+        execution_commit=None,
+        resolve_commit=False,
+    )
+    second = build_manifest(
+        roots=[source],
+        base=tmp_path,
+        output=tmp_path / "b.json",
+        created_utc="2031-12-31T23:59:59+00:00",
+        execution_commit="1" * 40,
+        generation_command="python scripts/build_dataset_manifest.py --input telemetry --output b.json",
+    )
+    assert first["created_utc"] != second["created_utc"]
+    assert first["code_provenance"] != second["code_provenance"]
+    assert first["generation_command"] != second["generation_command"]
+    assert first["corpus_sha256"] == second["corpus_sha256"]
+    assert first["dataset_id"] == second["dataset_id"]
+    assert first["source_files"] == second["source_files"]
+    assert first["aggregate"] == second["aggregate"]

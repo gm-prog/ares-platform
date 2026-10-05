@@ -88,6 +88,7 @@ REQUIRED_MANIFEST_KEYS = (
     "source_files",
     "aggregate",
     "corpus_sha256",
+    "hash_algorithm",
     "canonicalization",
     "generation_command",
 )
@@ -345,38 +346,52 @@ def _inspect_telemetry(path: Path, portable: str) -> SourceInventory:
 def _resolve_candidate_source(
     recorded: object, base: Path, field: str
 ) -> tuple[str, Path]:
-    """Resolve a candidate row's recorded source against the manifest base.
+    """Resolve a candidate row's recorded source and prove it stays inside base.
 
     Relative references resolve against ``base`` — never against the current
-    working directory, which would make verification depend on where the command
-    happened to run. An absolute reference is accepted only when it lives inside
-    ``base``, where it is relativized so the recorded identity stays portable;
-    anything that escapes ``base`` is rejected.
+    working directory — and absolute references are accepted only when they
+    resolve inside ``base``, where they are relativized so the recorded identity
+    stays portable.
+
+    Containment is checked **after** filesystem resolution, by comparing
+    resolved paths with ``Path.relative_to`` (never a string prefix test, which
+    would confuse ``base`` with a sibling such as ``base-other``). A lexically
+    portable reference that is a symlink to a target outside the dataset base is
+    therefore rejected, and the resolved target — not the reference text — is
+    what gets recorded as the portable identity.
     """
     if not isinstance(recorded, str) or not recorded:
         raise DatasetEvidenceError(
             f"{field}: candidate 'source' must be a non-empty path string",
             category="malformed_telemetry",
         )
+    base_resolved = Path(base).resolve()
+    # Windows absolute syntax (``C:\x`` or ``C:/x``) is rejected as a location
+    # even on POSIX hosts, where it would otherwise be read as a relative name.
     if Path(recorded).is_absolute() or re.match(r"^[A-Za-z]:[\\/]", recorded):
-        # An absolute reference is acceptable only when it lives inside the
-        # dataset base, where it is relativized so the recorded identity stays
-        # portable and the tree remains relocatable.
-        try:
-            portable = portable_path(recorded, base)
-        except DatasetEvidenceError as exc:
+        target = Path(recorded)
+    else:
+        problem = portable_path_problem(recorded)
+        if problem:
             raise DatasetEvidenceError(
-                f"{field}: candidate 'source' is outside the dataset base "
-                f"directory and cannot be resolved portably: {recorded}",
-                category="malformed_telemetry",
-            ) from exc
-        return portable, (base / portable).resolve()
-    problem = portable_path_problem(recorded)
-    if problem:
+                f"{field}: candidate 'source': {problem}", category="malformed_telemetry"
+            )
+        target = base_resolved / recorded
+    resolved = Path(target).resolve()
+    try:
+        portable = resolved.relative_to(base_resolved).as_posix()
+    except ValueError as exc:
         raise DatasetEvidenceError(
-            f"{field}: candidate 'source': {problem}", category="malformed_telemetry"
+            f"{field}: candidate 'source' resolves outside the dataset base "
+            f"directory and cannot be used: {recorded}",
+            category="malformed_telemetry",
+        ) from exc
+    if not portable or ".." in PurePosixPath(portable).parts:
+        raise DatasetEvidenceError(
+            f"{field}: candidate 'source' is not portable: {recorded}",
+            category="malformed_telemetry",
         )
-    return recorded, (base / recorded).resolve()
+    return portable, resolved
 
 
 def _candidate_source_rows(
@@ -637,11 +652,13 @@ def build_manifest(
 ) -> dict[str, Any]:
     """Build a deterministic dataset evidence manifest for the given roots.
 
-    Corpus fields (``source_files``, ``aggregate``, ``corpus_sha256``,
-    ``dataset_id``) are deterministic for the same bytes and canonical order.
-    ``created_utc`` and ``code_provenance`` are execution metadata and are
-    expected to vary between runs; pin ``created_utc`` when a byte-identical
-    manifest is required.
+    Corpus identity fields (``source_files``, ``aggregate``, ``corpus_sha256``,
+    ``dataset_id``) are deterministic for the same bytes and canonical order and
+    are machine-independent. ``created_utc``, ``code_provenance``, and
+    ``generation_command`` are execution metadata that vary between runs: a
+    byte-identical manifest requires controlling every one of them (see the
+    determinism section of ``docs/phase-0.22-dataset-evidence-lineage.md``),
+    not merely pinning ``created_utc``.
 
     ``resolve_commit=False`` records ``execution_commit`` exactly as given: pass
     ``None`` when Git cannot be read, so the provenance stays honestly null
@@ -658,7 +675,7 @@ def build_manifest(
 
         execution_commit = read_git_commit()
     provenance = code_provenance(execution_commit)
-    return {
+    manifest = {
         "manifest_format_version": DATASET_MANIFEST_FORMAT_VERSION,
         "dataset_id": dataset_id_for(corpus_sha256),
         "created_utc": created_utc or utc_now_iso(),
@@ -680,10 +697,22 @@ def build_manifest(
         "canonicalization": CANONICALIZATION_RULE,
         "generation_command": command,
     }
+    # The official builder must never emit a manifest that its own loader would
+    # reject: constructed metadata (created_utc, execution_commit, and a custom
+    # generation_command) is validated here, before the document is returned or
+    # persisted, so the producer and the consumer share one contract.
+    return _validate_manifest(manifest)
 
 
 def write_manifest(path: str | Path, manifest: dict[str, Any]) -> Path:
-    """Write a manifest as pretty, deterministic JSON (sorted keys)."""
+    """Validate, then write a manifest as pretty, deterministic JSON.
+
+    Validation runs before any filesystem change, so an invalid manifest can
+    never reach disk: no parent directory is created, no partial file is left
+    behind, and an existing manifest at ``path`` is left byte-for-byte intact
+    when validation fails.
+    """
+    _validate_manifest(manifest)
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(
@@ -696,15 +725,19 @@ def write_manifest(path: str | Path, manifest: dict[str, Any]) -> Path:
 
 # --- strict manifest validation ---------------------------------------------
 #
-# The checks below mirror ``schemas/dataset_evidence_manifest.schema.json``
-# (required keys, types, patterns, enums, no unknown keys) and additionally
-# enforce the integrity invariants that JSON Schema cannot express but that the
-# documented format guarantees: the dataset identifier is derived from the
+# Contract layering: ``schemas/dataset_evidence_manifest.schema.json`` defines
+# the *structural and versioned* manifest contract (which keys exist, their
+# primitive and container types, patterns, enums, and that unknown keys are
+# refused). The checks below enforce that same contract and additionally
+# enforce the *semantic, cross-field, and filesystem-aware* invariants that JSON
+# Schema alone does not express: the dataset identifier is derived from the
 # aggregate hash, source entries are ordered by portable path and unique, phase
-# counts sum to the row count, and the aggregate block agrees with the
-# inventory. Nothing is coerced: a malformed value is rejected with the
-# offending field named, so schema-valid manifests are accepted and
-# structurally invalid ones are refused instead of being partially trusted.
+# counts sum to the row count, the aggregate block agrees with the inventory,
+# recorded paths are portable, candidate references stay inside the dataset
+# base after resolution, and the canonical hash recomputes from the entries.
+# Nothing is coerced: a malformed value is rejected with the offending field
+# named, so schema-valid manifests are accepted and structurally invalid ones
+# are refused instead of being partially trusted.
 
 #: Which verification step owns which mismatch kind (used for the audit trail).
 STEP_KINDS: dict[str, tuple[str, ...]] = {
@@ -731,7 +764,7 @@ _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT_PATTERN = re.compile(r"^[0-9a-f]{7,40}$")
 _DATASET_ID_PATTERN = re.compile(r"^ares-dataset-[0-9a-f]{16}$")
 
-TOP_LEVEL_KEYS = frozenset(REQUIRED_MANIFEST_KEYS) | {"hash_algorithm"}
+TOP_LEVEL_KEYS = frozenset(REQUIRED_MANIFEST_KEYS)
 SOURCE_FILE_KEYS = frozenset(_FILE_REQUIRED_KEYS) | {"row_kind"}
 PROVENANCE_REQUIRED_KEYS = (
     "training_execution_commit",
@@ -1085,8 +1118,9 @@ def _validate_manifest(
     if "row_kind_detection" in discovery:
         _require_string(discovery["row_kind_detection"], "discovery.row_kind_detection")
 
-    if "hash_algorithm" in mapping and mapping["hash_algorithm"] != "sha256":
-        raise _invalid("hash_algorithm", "expected 'sha256'")
+    algorithm = _require_string(mapping["hash_algorithm"], "hash_algorithm")
+    if algorithm != "sha256":
+        raise _invalid("hash_algorithm", "expected 'sha256' (lowercase)")
 
     _require_string(mapping["canonicalization"], "canonicalization")
     command = _require_string(mapping["generation_command"], "generation_command")
