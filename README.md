@@ -23,7 +23,7 @@ From the project root, build and start the Compose services:
 docker compose up --build
 ```
 
-The anomaly detector listens on port `8001`; the payment target listens on port `8002`. Both provide `/healthz`. Use `/api/v1/detect` on the anomaly service and `/api/v1/pay` on the payment target.
+The anomaly detector listens on port `8001`; the payment target listens on port `8002`; the Phase 0.24 incident manager listens on port `8003`. All three provide `/healthz`. Use `/api/v1/detect` on the anomaly service, `/api/v1/pay` on the payment target, and `/api/v1/telemetry/observations`, `/api/v1/alerts`, and `/api/v1/incidents` on the incident manager.
 
 ## Development status
 
@@ -58,6 +58,8 @@ Train and evaluate the runtime-compatible detector from explicitly normal data w
 
 Record and re-check which dataset an experiment used with `python scripts/build_dataset_manifest.py --input data/telemetry/phase-0.21-independent data/telemetry/phase-0.21-workload --output data/telemetry/manifests/phase-0.22.json` and `python scripts/verify_dataset_manifest.py --manifest data/telemetry/manifests/phase-0.22.json`. A manifest records repository-relative portable paths, per-file SHA-256 over raw bytes, row and `experiment_phase` counts, timestamp bounds, source/run identities, and a canonical aggregate `corpus_sha256` that is deterministic for the same dataset bytes on any machine; the same document also records execution metadata (the creation timestamp, the code provenance of the building checkout, and the generation command with its output label) that legitimately varies between runs; `hash_algorithm` is a required manifest-v1 field and the builder validates its own output with the same contract the loader enforces, so an invalid manifest is never written. Verification is read-only, is validated strictly against the format schema, resolves every recorded path against an explicit base directory so a relocated dataset tree still verifies, and fails on missing, added, changed, or drifted inputs. `python scripts/train_runtime_detector.py` also accepts `--dataset-manifest <manifest.json>`: it verifies the supplied inputs against the manifest, refuses to train on any mismatch before loading data, and records the manifest identity in its evidence. Manifests are text-only and contain no observations, absolute paths, or secrets; telemetry and weights stay under the ignored `data/telemetry/` directory, nothing auto-loads, and `POST /api/v1/detect` keeps returning `503 detector_not_ready`. See `docs/phase-0.22-dataset-evidence-lineage.md`.
 
+Evaluate an existing candidate artifact on an independent dataset with `python scripts/evaluate_detector_candidate.py --artifact-manifest path/to/artifact/manifest.json --dataset-manifest data/telemetry/manifests/phase-0.23-holdout.json --calibration-manifest data/telemetry/manifests/phase-0.23-calibration.json --dataset-base-dir . --evidence-dir data/telemetry/training/phase-0.23`. The evaluator consumes only explicit inputs (no default artifact path, no model discovery, no fallback), verifies the artifact with the Phase 0.20 loader and both datasets with the Phase 0.22 manifest verifier, refuses to compare when the artifact's recorded training sources overlap the evaluation sources, and never retrains: the scored weights are exactly the supplied artifact's bytes. It reports the candidate and the established mean-vector baseline separately per source/run for normal, degraded, and recovery windows under the comparable Phase 0.13 calibration rule, plus the frozen runtime-policy replay as a separate, non-comparable measurement, and emits a conservative machine-readable verdict (`superiority_demonstrated`, `no_demonstrated_advantage`, `inconclusive`, or `invalid_evaluation`) into JSON and Markdown evidence. A draft artifact may be evaluated but is never treated as approved: nothing is promoted, served, or auto-loaded, the runtime keeps returning `503 detector_not_ready`, and the conclusion is not a production or promotion claim. See `docs/phase-0.23-independent-detector-evaluation.md`.
+
 Preview model-agnostic alert lifecycle behavior offline with `python scripts/backtest_alert_policy.py --candidate data/telemetry/training/normal-candidate.jsonl --telemetry data/telemetry/*.jsonl`. It compares the Phase 0.13 mean-vector baseline and experimental autoencoder decisions using configurable consecutive trigger/recovery windows; JSON and Markdown outputs go under the ignored `data/telemetry/training/phase-0.14/` directory. This does not enable serving or promote model weights; the anomaly API remains not ready.
 
 Analyze one or more recorded datasets with `python scripts/analyze_telemetry.py data/telemetry/<run>.jsonl` (a directory argument discovers its top-level JSONL files). Explicit `experiment_phase` labels take precedence; legacy rows without them retain fault-metadata/row-order inference. The deterministic Markdown report includes derived `request_rate_rps = request_count / window_seconds`, phase-level request rate, latency, observed error rate, and host CPU. The report is written under `data/telemetry/analysis/`; analysis outputs and datasets are ignored by Git.
@@ -77,3 +79,45 @@ Collect repeated normal-only runs at three requested workload presets with `pyth
 Audit workload-stratified normal robustness and fault/workload confounding with `python scripts/analyze_workload_robustness.py data/telemetry/phase-0.17/**/*.jsonl`. Windows are classified by achieved `request_count / window_seconds` into LOW (< 7.0 rps), MEDIUM (>= 7.0 and < 12.0 rps), and HIGH (>= 12.0 rps) engineering analysis bands — configurable with `--low-max-rps`/`--medium-max-rps`, based on earlier empirical normal-load observations, and never detector thresholds. The report cross-tabulates the requested preset (recovered from the source path) against the achieved band and summarizes achieved request rate by experiment phase to expose fault/workload confounding. Deterministic JSON/Markdown output is written under ignored `data/telemetry/training/phase-0.17/`; the detector feature contract remains `avg_latency_ms`, `error_rate_pct`.
 
 Collect rate-preserved (open-loop) fault telemetry with `python scripts/run_rate_preserved_fault_campaign.py --output-dir data/telemetry/phase-0.19 --runs-per-profile 3 --windows-per-phase 8 --window-duration 5 --concurrency 64` (3 offered rates 5/10/16 rps x latency-only/error-only/combined x 3 runs; 8 normal, 8 degraded, and 8 recovery windows per source/run). Request start times follow a deterministic monotonic-clock schedule independent of response completion, so offered load stays fixed while faults change; `offered_request_rate_rps` and the scheduler lateness fields are optional experiment metadata only and never detector features. Check whether offered workload was actually preserved with `python scripts/analyze_phase_0_19_rate_preservation.py --input-dir data/telemetry/phase-0.19`; see `docs/phase-0.19-rate-preserved-fault-experiment.md`. Raw telemetry and reports stay ignored under `data/telemetry/`.
+
+## Phase 0.24 operational telemetry and incident state
+
+Start the stack as usual (`docker compose up --build`); the `incident-manager` service listens on port `8003` and keeps its SQLite file in the named volume `ares-incident-data`, so incident state survives restarts.
+
+Enable ingestion by pointing the collector at that service explicitly — without the flag the collector behaves exactly as before:
+
+```bash
+python scripts/collect_telemetry.py --phase normal --requests 20 \
+  --incident-service-url http://127.0.0.1:8003 --output data/telemetry/run-phase-0.24.jsonl
+```
+
+Each window's local JSONL record is written first and is never modified by ingestion; only operational measurements (`service_name`, window, requests, errors, error rate, latencies, deterministic `observation_id`, optional `source_run`) are published. A failed publication is printed and the command exits non-zero while the local record stays intact.
+
+Query what was stored:
+
+```bash
+curl -s "http://127.0.0.1:8003/api/v1/telemetry/observations?service_name=payment_service&limit=5"
+curl -s http://127.0.0.1:8003/api/v1/telemetry/observations/<observation_id>
+```
+
+Submit a test alert — the alert API is the only incident source, and an `observation_id` may only reference an observation that is already stored:
+
+```bash
+curl -s -X POST http://127.0.0.1:8003/api/v1/alerts -H 'content-type: application/json' -d '{
+  "alert_id": "alert-demo-1", "status": "firing", "service_name": "payment_service",
+  "severity": "high", "condition": "error_rate_pct > 5",
+  "summary": "Error rate above the configured threshold",
+  "fired_at": "2026-10-05T10:15:00+00:00",
+  "observation_id": "<observation_id from above>", "labels": {"team": "payments"}}'
+```
+
+Query the resulting incident and move it only along the explicit lifecycle (`OPEN -> INVESTIGATING -> RESOLVED`, `INVESTIGATING -> ESCALATED`; anything else is a `409` and changes nothing):
+
+```bash
+curl -s http://127.0.0.1:8003/api/v1/incidents/<incident_id>
+curl -s -X POST http://127.0.0.1:8003/api/v1/incidents/<incident_id>/transitions \
+  -H 'content-type: application/json' \
+  -d '{"target_status": "INVESTIGATING", "actor": "operator", "reason": "triage started"}'
+```
+
+Status boundary: nothing here is autonomous. Alerts are external input, the incident service never detects anomalies, never reads detector readiness, never infers alerts from fault configuration, and performs no remediation. The detector is not enabled by this phase and `POST /api/v1/detect` still returns `503 detector_not_ready`; the operational store is a local SQLite prototype (`data/runtime/ares.db`, Git-ignored), not a production database or an incident-response capability. See `docs/phase-0.24-operational-telemetry-incident-state.md`.

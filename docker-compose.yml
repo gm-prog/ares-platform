@@ -38,6 +38,31 @@ services:
       retries: 5
     restart: unless-stopped
 
+  # Phase 0.24: operational telemetry ingestion and persistent incident state.
+  # Deliberately independent of the detector: it starts and serves whether or
+  # not the anomaly service is ready, and it performs no remediation.
+  incident-manager:
+    build:
+      context: .
+      dockerfile: services/incident_service/Dockerfile
+    container_name: ares-incident-manager
+    ports:
+      - "8003:8003"
+    environment:
+      - PORT=8003
+      - ARES_INCIDENT_DB_PATH=/app/data/runtime/ares.db
+    volumes:
+      - ares-incident-data:/app/data/runtime
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/healthz')\""]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  ares-incident-data:
+
 networks:
   default:
     name: ares-network

@@ -1,6 +1,29 @@
-.pytest_cache/
+# Docker build context exclusions.
+#
+# .gitignore does not protect the Docker build context: a root-context build
+# (docker compose builds every service with context: .) would otherwise send
+# local, Git-ignored working data into the image. The incident service in
+# particular must never carry local telemetry datasets or the local SQLite
+# incident database.
+#
+# This file is deliberately short: it excludes local-only state and caches, and
+# keeps everything the images legitimately need (services/, scripts/, schemas/).
+
+# Local runtime and experimental data (Git-ignored; never part of an image)
+data/telemetry/
+data/runtime/
+
+# Dependency and tooling caches
 .venv/
+venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+ares-dashboard/node_modules/
+
+# Repository metadata and local logs
 .git/
 .github/
+*.log
