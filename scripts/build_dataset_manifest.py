@@ -83,6 +83,15 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="override the recorded training execution commit (default: current HEAD)",
     )
+    parser.add_argument(
+        "--generation-command",
+        default=None,
+        help=(
+            "record this invocation instead of the generated command line "
+            "(portable paths only, no absolute paths). Omit it to record the "
+            "generated command; an explicitly supplied empty value is rejected"
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -96,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.execution_commit is not None
                 else read_git_commit()
             ),
+            generation_command=args.generation_command,
         )
         path = write_manifest(args.output, manifest)
     except DatasetEvidenceError as exc:

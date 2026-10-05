@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -2477,3 +2478,228 @@ def test_corpus_identity_is_unchanged_by_execution_metadata(tmp_path):
     assert first["dataset_id"] == second["dataset_id"]
     assert first["source_files"] == second["source_files"]
     assert first["aggregate"] == second["aggregate"]
+
+
+# =============================================================================
+# Phase 0.22 closure — strict builder metadata defaults.
+#
+# ``None`` means "not supplied" (the builder generates the value); an
+# explicitly supplied empty string is caller-provided invalid metadata and must
+# reach the validator instead of being silently replaced by a generated value.
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "field,value,expected_fragment",
+    [
+        ("created_utc", "", "created_utc"),
+        ("created_utc", "invalid", "created_utc"),
+        ("generation_command", "", "generation_command"),
+        ("execution_commit", "", "training_execution_commit"),
+    ],
+)
+def test_build_manifest_rejects_explicitly_empty_or_invalid_metadata(
+    tmp_path, field, value, expected_fragment
+):
+    """An explicit empty/invalid value is rejected, never defaulted away."""
+    source = build_dataset(tmp_path)
+    kwargs = {
+        "roots": [source],
+        "base": tmp_path,
+        "output": tmp_path / "m.json",
+        "created_utc": PINNED_CREATED,
+        "execution_commit": TEST_COMMIT,
+    }
+    kwargs[field] = value
+    with pytest.raises(DatasetEvidenceError) as error:
+        build_manifest(**kwargs)
+    assert error.value.category == "malformed_manifest"
+    assert expected_fragment in str(error.value)
+
+
+def test_build_manifest_rejects_empty_created_utc_not_defaulted(tmp_path):
+    """``created_utc=""`` must not be replaced by an auto-generated timestamp."""
+    source = build_dataset(tmp_path)
+    with pytest.raises(DatasetEvidenceError) as error:
+        build_manifest(
+            roots=[source],
+            base=tmp_path,
+            output=tmp_path / "m.json",
+            created_utc="",
+            execution_commit=TEST_COMMIT,
+        )
+    message = str(error.value)
+    assert error.value.category == "malformed_manifest"
+    assert "created_utc" in message
+    # The failure is about the supplied value, not about a generated one.
+    assert "non-empty" in message
+    assert not (tmp_path / "m.json").exists()
+
+
+def test_build_manifest_rejects_empty_generation_command_not_defaulted(tmp_path):
+    """``generation_command=""`` must not silently fall back to the generated one."""
+    source = build_dataset(tmp_path)
+    with pytest.raises(DatasetEvidenceError) as error:
+        build_manifest(
+            roots=[source],
+            base=tmp_path,
+            output=tmp_path / "m.json",
+            created_utc=PINNED_CREATED,
+            execution_commit=TEST_COMMIT,
+            generation_command="",
+        )
+    message = str(error.value)
+    assert error.value.category == "malformed_manifest"
+    assert "generation_command" in message
+    assert "non-empty" in message
+    assert not (tmp_path / "m.json").exists()
+
+
+def test_build_manifest_none_metadata_still_generates_defaults(tmp_path):
+    """``None`` keeps the documented generation behaviour for both fields."""
+    source = build_dataset(tmp_path)
+    manifest = build_manifest(
+        roots=[source],
+        base=tmp_path,
+        output=tmp_path / "m.json",
+        created_utc=None,
+        execution_commit=None,
+        resolve_commit=False,
+        generation_command=None,
+    )
+    # created_utc: generated, timezone-aware, and parseable.
+    generated = manifest["created_utc"]
+    assert generated
+    assert datetime.fromisoformat(generated).tzinfo is not None
+    # generation_command: generated from the recorded roots and output label.
+    assert manifest["generation_command"].startswith(
+        "python scripts/build_dataset_manifest.py --input telemetry"
+    )
+    assert "m.json" in manifest["generation_command"]
+    assert "/" not in manifest["generation_command"].split()[-1]
+    write_manifest(tmp_path / "m.json", manifest)
+    assert load_manifest(tmp_path / "m.json")["created_utc"] == generated
+
+
+def test_build_manifest_rejects_empty_created_utc_via_cli(tmp_path, capsys):
+    """CLI: ``--created-utc ""`` is a validation failure, not a silent default."""
+    source = build_dataset(tmp_path)
+    output = tmp_path / "fresh-dir" / "m.json"
+    code = build_main(
+        [
+            "--input",
+            str(source),
+            "--output",
+            str(output),
+            "--base-dir",
+            str(tmp_path),
+            "--created-utc",
+            "",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 2
+    payload = json.loads(captured.err)
+    assert payload["category"] == "malformed_manifest"
+    assert payload["written"] is False
+    assert "created_utc" in payload["error"]
+    assert not output.exists()
+    assert not output.parent.exists()
+
+
+def test_build_manifest_rejects_empty_generation_command_via_cli(tmp_path, capsys):
+    """CLI: ``--generation-command ""`` is rejected, not silently defaulted."""
+    source = build_dataset(tmp_path)
+    output = tmp_path / "m.json"
+    code = build_main(
+        [
+            "--input",
+            str(source),
+            "--output",
+            str(output),
+            "--base-dir",
+            str(tmp_path),
+            "--generation-command",
+            "",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 2
+    payload = json.loads(captured.err)
+    assert payload["category"] == "malformed_manifest"
+    assert payload["written"] is False
+    assert "generation_command" in payload["error"]
+    assert not output.exists()
+
+
+def test_cli_records_an_explicitly_supplied_generation_command(tmp_path, capsys):
+    """A valid explicit command is recorded verbatim (CLI/API parity)."""
+    source = build_dataset(tmp_path)
+    output = tmp_path / "m.json"
+    supplied = (
+        "python scripts/build_dataset_manifest.py --input telemetry "
+        "--output manifests/phase-0.22.json"
+    )
+    assert build_main(
+        [
+            "--input",
+            str(source),
+            "--output",
+            str(output),
+            "--base-dir",
+            str(tmp_path),
+            "--created-utc",
+            PINNED_CREATED,
+            "--execution-commit",
+            TEST_COMMIT,
+            "--generation-command",
+            supplied,
+        ]
+    ) == 0
+    capsys.readouterr()
+    assert load_manifest(output)["generation_command"] == supplied
+
+
+def test_empty_metadata_never_writes_or_overwrites_a_manifest(tmp_path, capsys):
+    """Invalid explicit metadata cannot create or corrupt a manifest."""
+    source = build_dataset(tmp_path)
+    output = tmp_path / "m.json"
+    base_args = [
+        "--input",
+        str(source),
+        "--output",
+        str(output),
+        "--base-dir",
+        str(tmp_path),
+    ]
+    assert build_main(
+        [*base_args, "--created-utc", PINNED_CREATED, "--execution-commit", TEST_COMMIT]
+    ) == 0
+    capsys.readouterr()
+    before = output.read_bytes()
+
+    for extra, fragment in (
+        (["--created-utc", ""], "created_utc"),
+        (["--generation-command", ""], "generation_command"),
+        (["--execution-commit", ""], "training_execution_commit"),
+    ):
+        code = build_main([*base_args, *extra])
+        captured = capsys.readouterr()
+        assert code == 2
+        assert fragment in json.loads(captured.err)["error"]
+        assert output.read_bytes() == before  # untouched, byte for byte
+
+    # The surviving manifest is still valid and loadable.
+    assert load_manifest(output)["created_utc"] == PINNED_CREATED
+
+
+def test_write_manifest_rejects_empty_metadata_before_filesystem_changes(tmp_path):
+    source = build_dataset(tmp_path)
+    manifest = build_manifest_for(source, tmp_path / "m.json")
+    manifest["generation_command"] = ""
+    target = tmp_path / "new-directory" / "empty-command.json"
+    with pytest.raises(DatasetEvidenceError) as error:
+        write_manifest(target, manifest)
+    assert "generation_command" in str(error.value)
+    assert not target.exists()
+    assert not target.parent.exists()

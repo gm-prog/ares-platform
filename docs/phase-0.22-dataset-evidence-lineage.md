@@ -348,8 +348,21 @@ that appears in `generation_command`):
 ```bash
 python scripts/build_dataset_manifest.py \
     --input <dataset-root> --output <manifest.json> \
-    --created-utc 2026-10-03T00:00:00+00:00
+    --created-utc 2026-10-03T00:00:00+00:00 \
+    --execution-commit <commit> \
+    --generation-command "python scripts/build_dataset_manifest.py --input <root> --output <manifest.json>"
 ```
+
+### Supplying metadata: omitted means generated, empty means rejected
+
+`--created-utc`, `--execution-commit`, and `--generation-command` are optional
+metadata overrides. Omitting one passes `None`, which is the only value that
+means "not supplied" and makes the builder generate it (the current UTC
+timestamp, the checked-out commit, and the reconstructed command line). An
+explicitly supplied value is recorded as given and validated: an empty string or
+a malformed value fails validation with exit code `2` and the offending field
+named, rather than being silently replaced by a generated default. No file is
+written and an existing manifest at that path is left byte-for-byte unchanged.
 
 ## Limitations
 

@@ -663,13 +663,25 @@ def build_manifest(
     ``resolve_commit=False`` records ``execution_commit`` exactly as given: pass
     ``None`` when Git cannot be read, so the provenance stays honestly null
     instead of being guessed.
+
+    Supplied metadata is never silently defaulted: ``None`` for ``created_utc``
+    or ``generation_command`` means "not supplied" and the builder generates the
+    value, while an explicitly supplied empty or malformed value is preserved
+    and rejected by validation rather than being replaced by a generated one.
     """
     base_path = Path(base)
     files = discover_inputs(roots, base_path)
     inventories = [inspect_source_file(path, base_path) for path in files]
     entries = [item.to_dict() for item in inventories]
     corpus_sha256 = canonical_corpus_sha256(entries)
-    command = generation_command or _generation_command(roots, output, base_path)
+    # Strict metadata semantics: only ``None`` means "not supplied". An
+    # explicitly supplied empty string is caller-provided (invalid) metadata and
+    # is rejected by the validation below, never replaced by a generated value.
+    command = (
+        generation_command
+        if generation_command is not None
+        else _generation_command(roots, output, base_path)
+    )
     if resolve_commit and execution_commit is None:
         from scripts.code_provenance import read_git_commit
 
@@ -678,7 +690,9 @@ def build_manifest(
     manifest = {
         "manifest_format_version": DATASET_MANIFEST_FORMAT_VERSION,
         "dataset_id": dataset_id_for(corpus_sha256),
-        "created_utc": created_utc or utc_now_iso(),
+        "created_utc": (
+            created_utc if created_utc is not None else utc_now_iso()
+        ),
         "feature_order": list(FEATURE_ORDER),
         "code_provenance": provenance,
         "input_roots": [portable_path(Path(item), base_path) for item in roots],
