@@ -809,9 +809,14 @@ def build_evidence_snapshot(
     window_end = bundle["window_end"]
 
     observation_models = [evidence_observation(row) for row in observations]
-    trigger_observation_in_window = any(
-        row["observation_id"] == bundle["trigger_observation_id"]
-        for row in observations
+    # Temporal membership belongs to the referenced observation itself. It is
+    # decided from its own timestamp against the declared window, both endpoints
+    # inclusive, and never from membership of the service-filtered telemetry
+    # selection: a cross-service observation, or one dropped by the requested
+    # limit, is still inside the window when its timestamp says so.
+    trigger_observation_in_window = (
+        trigger_observation is not None
+        and window_start <= trigger_observation["observed_at"] <= window_end
     )
     event_models = [
         EvidenceTimelineEvent(

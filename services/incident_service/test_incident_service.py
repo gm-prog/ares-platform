@@ -45,6 +45,7 @@ from services.incident_service.store import (
     IncidentStore,
     StoreError,
     default_db_path,
+    format_utc,
 )
 
 SERVICE_MODULE_DIR = Path(incident_main.__file__).parent
@@ -2154,6 +2155,314 @@ def test_evidence_reports_a_referenced_observation_that_is_not_stored(client, st
     )
 
 
+# --- trigger observation temporal membership ------------------------------------
+#
+# ``trigger_observation_in_window`` reports the referenced observation's own
+# timestamp relative to the evidence window. It must never be derived from
+# membership of the service-filtered telemetry list, because a referenced
+# observation can sit inside the window while being absent from that list:
+# it can belong to another service, or it can be dropped by the requested
+# ``limit``. Those are independent facts and are asserted independently below.
+
+
+def cross_service_observation(*, seconds_offset: float = -30.0, **overrides):
+    """An observation inside the live window but for a different service."""
+    payload = recent_observation(
+        seconds_offset=seconds_offset, service_name="inventory_service"
+    )
+    payload.update(overrides)
+    return payload
+
+
+def reposition_observation(store, observation_id: str, observed_at: datetime) -> None:
+    """Move one stored observation, so window boundaries can be tested exactly."""
+    with sqlite3.connect(store.db_path) as connection:
+        connection.execute(
+            "UPDATE telemetry_observations SET observed_at = ? WHERE observation_id = ?",
+            (format_utc(observed_at), observation_id),
+        )
+
+
+def test_evidence_cross_service_trigger_inside_the_window_is_present_in_window(client):
+    """Cross-service is a correlation failure, not a temporal one."""
+    trigger = cross_service_observation(observation_id="obs-cross-inside")
+
+    _, evidence = incident_with_evidence(client, observations=[trigger])
+
+    correlation = evidence["correlation"]
+    assert correlation["trigger_observation_present"] is True
+    assert correlation["trigger_observation_in_window"] is True
+    assert correlation["trigger_observation_state"] == TRIGGER_OBSERVATION_IN_WINDOW
+    # The service mismatch is still reported, and it still invalidates the linkage.
+    assert correlation["trigger_observation_matches_incident_service"] is False
+    assert correlation["status"] == CORRELATION_INVALID
+    assert correlation["valid_for_investigation"] is False
+    # The mismatch is never repaired and the record is never substituted.
+    assert evidence["telemetry"]["trigger_observation"]["service_name"] == (
+        "inventory_service"
+    )
+    assert "obs-cross-inside" not in [
+        row["observation_id"] for row in evidence["telemetry"]["observations"]
+    ]
+
+
+def test_evidence_cross_service_trigger_outside_the_window_is_present_outside_window(
+    client,
+):
+    trigger = cross_service_observation(
+        seconds_offset=-3600, observation_id="obs-cross-outside"
+    )
+
+    _, evidence = incident_with_evidence(
+        client, observations=[trigger], before_seconds=60
+    )
+
+    correlation = evidence["correlation"]
+    assert correlation["trigger_observation_present"] is True
+    assert correlation["trigger_observation_in_window"] is False
+    assert correlation["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_OUTSIDE_WINDOW
+    )
+    assert correlation["trigger_observation_matches_incident_service"] is False
+    assert correlation["status"] == CORRELATION_INVALID
+    assert correlation["valid_for_investigation"] is False
+
+
+def test_evidence_trigger_window_state_is_independent_of_service_filtering(client):
+    """Same instant, same window: only the service check may differ."""
+    same_service = recent_observation(seconds_offset=-30, observation_id="obs-match")
+    other_service = cross_service_observation(
+        seconds_offset=-30, observation_id="obs-mismatch"
+    )
+
+    _, matched = incident_with_evidence(client, observations=[same_service])
+    _, mismatched = incident_with_evidence(
+        client, observations=[other_service], alert_overrides={"alert_id": "alert-0002"}
+    )
+
+    assert matched["correlation"]["trigger_observation_in_window"] is True
+    assert mismatched["correlation"]["trigger_observation_in_window"] is True
+    assert matched["correlation"]["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_IN_WINDOW
+    )
+    assert mismatched["correlation"]["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_IN_WINDOW
+    )
+    assert matched["correlation"]["trigger_observation_matches_incident_service"] is True
+    assert (
+        mismatched["correlation"]["trigger_observation_matches_incident_service"]
+        is False
+    )
+    assert matched["correlation"]["status"] == CORRELATION_VALID
+    assert mismatched["correlation"]["status"] == CORRELATION_INVALID
+
+
+def test_evidence_trigger_window_state_is_independent_of_the_telemetry_limit(client):
+    """Truncation hides rows from the list; it must not rewrite the trigger's time."""
+    observations = [
+        recent_observation(seconds_offset=offset, observation_id=f"obs-limit-{offset}")
+        for offset in (-40, -30, -20, -10)
+    ]
+
+    _, evidence = incident_with_evidence(
+        client,
+        observations=observations,
+        alert_overrides={"observation_id": "obs-limit--10"},
+        limit=2,
+    )
+
+    telemetry = evidence["telemetry"]
+    assert telemetry["truncated"] is True
+    assert "obs-limit--10" not in [
+        row["observation_id"] for row in telemetry["observations"]
+    ]
+    assert telemetry["trigger_observation"]["observation_id"] == "obs-limit--10"
+    assert evidence["correlation"]["trigger_observation_present"] is True
+    assert evidence["correlation"]["trigger_observation_in_window"] is True
+    assert evidence["correlation"]["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_IN_WINDOW
+    )
+    assert evidence["correlation"]["status"] == CORRELATION_VALID
+
+
+def test_evidence_trigger_window_membership_is_inclusive_at_both_boundaries(
+    client, store
+):
+    """Membership is decided on absolute time, inclusive at both endpoints."""
+    trigger = recent_observation(seconds_offset=-30, observation_id="obs-boundary")
+
+    incident_id, evidence = incident_with_evidence(client, observations=[trigger])
+    window = evidence["telemetry"]["window"]
+    window_start = parse_api_timestamp(window["window_start"])
+    window_end = parse_api_timestamp(window["window_end"])
+
+    assert evidence["correlation"]["trigger_observation_in_window"] is True
+
+    for boundary, expected_in_window in (
+        (window_start, True),
+        (window_end, True),
+        (window_start - timedelta(microseconds=1), False),
+        (window_end + timedelta(microseconds=1), False),
+    ):
+        reposition_observation(store, "obs-boundary", boundary)
+        moved = evidence_for(client, incident_id)
+
+        correlation = moved["correlation"]
+        assert correlation["trigger_observation_in_window"] is expected_in_window, (
+            f"observed_at={boundary.isoformat()} expected in_window="
+            f"{expected_in_window}"
+        )
+        assert correlation["trigger_observation_state"] == (
+            TRIGGER_OBSERVATION_IN_WINDOW
+            if expected_in_window
+            else TRIGGER_OBSERVATION_OUTSIDE_WINDOW
+        )
+        # The SQL selection must agree with the classification, or the document
+        # would contradict itself.
+        selected = [
+            row["observation_id"] for row in moved["telemetry"]["observations"]
+        ]
+        assert ("obs-boundary" in selected) is expected_in_window
+
+
+def test_evidence_trigger_window_membership_uses_absolute_time_not_string_order(
+    client,
+):
+    """A non-UTC offset expressing the same instant stays inside the window."""
+    moment = datetime.now(timezone.utc) - timedelta(seconds=30)
+    offset_moment = moment.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    assert offset_moment.utcoffset() == timedelta(hours=5, minutes=30)
+    assert offset_moment.isoformat() != moment.isoformat()
+
+    trigger = observation_payload(
+        observation_id="obs-offset",
+        observed_at=offset_moment.isoformat(),
+    )
+
+    _, evidence = incident_with_evidence(client, observations=[trigger])
+
+    correlation = evidence["correlation"]
+    assert correlation["trigger_observation_present"] is True
+    assert correlation["trigger_observation_in_window"] is True
+    assert correlation["trigger_observation_state"] == TRIGGER_OBSERVATION_IN_WINDOW
+    # Storage normalises to UTC, so the exposed instant is the same absolute time.
+    exposed = parse_api_timestamp(
+        evidence["telemetry"]["trigger_observation"]["observed_at"]
+    )
+    assert exposed == moment
+
+
+def test_evidence_trigger_observation_state_matrix(client, store):
+    """The adversarial matrix: temporal membership and service match are independent.
+
+    Each row states the two checks separately, so an implementation cannot pass by
+    collapsing them into one another.
+    """
+    for index, (service_matches, in_window) in enumerate(
+        ((True, True), (True, False), (False, True), (False, False))
+    ):
+        service = "payment_service" if service_matches else "inventory_service"
+        observation_id = f"obs-matrix-{index}"
+
+        _, evidence = incident_with_evidence(
+            client,
+            observations=[
+                recent_observation(
+                    seconds_offset=-30.0 if in_window else -3600.0,
+                    observation_id=observation_id,
+                    service_name=service,
+                )
+            ],
+            alert_overrides={"alert_id": f"alert-matrix-{index}"},
+        )
+
+        correlation = evidence["correlation"]
+        assert correlation["trigger_observation_present"] is True
+        assert correlation["trigger_observation_in_window"] is in_window
+        assert correlation["trigger_observation_state"] == (
+            TRIGGER_OBSERVATION_IN_WINDOW
+            if in_window
+            else TRIGGER_OBSERVATION_OUTSIDE_WINDOW
+        )
+        assert (
+            correlation["trigger_observation_matches_incident_service"]
+            is service_matches
+        )
+        assert correlation["status"] == (
+            CORRELATION_VALID if service_matches else CORRELATION_INVALID
+        )
+        assert correlation["valid_for_investigation"] is service_matches
+        assert (
+            evidence["telemetry"]["trigger_observation"]["observation_id"]
+            == observation_id
+        )
+
+    # Referenced but no longer stored: explicit, never substituted.
+    incident_id, _ = incident_with_evidence(
+        client,
+        observations=[recent_observation(observation_id="obs-matrix-missing")],
+        alert_overrides={"alert_id": "alert-matrix-missing"},
+    )
+    with sqlite3.connect(store.db_path) as connection:
+        connection.execute(
+            "DELETE FROM telemetry_observations WHERE observation_id = ?",
+            ("obs-matrix-missing",),
+        )
+    correlation = evidence_for(client, incident_id)["correlation"]
+    assert correlation["trigger_observation_present"] is False
+    assert correlation["trigger_observation_in_window"] is False
+    assert correlation["trigger_observation_state"] == TRIGGER_OBSERVATION_NOT_FOUND
+    assert correlation["trigger_observation_matches_incident_service"] == "unknown"
+    assert correlation["status"] == CORRELATION_UNKNOWN
+    assert correlation["valid_for_investigation"] is False
+
+    # No reference at all: nothing to evaluate, so no false claim of presence.
+    _, evidence = incident_with_evidence(
+        client,
+        observations=[recent_observation()],
+        alert_overrides={"alert_id": "alert-matrix-none", "observation_id": None},
+    )
+    correlation = evidence["correlation"]
+    assert correlation["trigger_observation_present"] is False
+    assert correlation["trigger_observation_in_window"] is False
+    assert correlation["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_NOT_REFERENCED
+    )
+    assert correlation["trigger_observation_matches_incident_service"] == "unknown"
+    assert evidence["telemetry"]["trigger_observation"] is None
+
+
+def test_evidence_zero_width_window_is_a_valid_degenerate_window(client):
+    """``before_seconds=0&after_seconds=0`` collapses to the anchor instant."""
+    trigger = recent_observation(seconds_offset=-30, observation_id="obs-zero-width")
+
+    incident_id, _ = incident_with_evidence(client, observations=[trigger])
+    evidence = evidence_for(client, incident_id, before_seconds=0, after_seconds=0)
+
+    window = evidence["telemetry"]["window"]
+    assert window["before_seconds"] == 0
+    assert window["after_seconds"] == 0
+    assert window["window_start"] == window["window_end"]
+    assert window["window_start"] == evidence["incident"]["first_seen_at"]
+
+    telemetry = evidence["telemetry"]
+    assert telemetry["observation_count"] == 0
+    assert telemetry["truncated"] is False
+    assert telemetry["summary"]["mean_error_rate_pct"] is None
+    assert telemetry["trigger_observation"]["observation_id"] == "obs-zero-width"
+    assert evidence["correlation"]["trigger_observation_present"] is True
+    assert evidence["correlation"]["trigger_observation_in_window"] is False
+    assert evidence["correlation"]["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_OUTSIDE_WINDOW
+    )
+    assert evidence["limitations"]["telemetry_truncated"] is False
+    assert evidence["availability"]["metrics"] == {
+        "available": True,
+        "reason": "no observations within requested evidence window",
+        "count": 0,
+    }
+
+
 # --- correlation ----------------------------------------------------------------
 
 
@@ -2401,7 +2710,14 @@ def test_evidence_hash_survives_json_serialization_and_key_order(client):
     canonical = incident_main.canonical_evidence_json(body)
     assert evidence["evidence_sha256"] == incident_main.evidence_sha256(body)
     assert canonical == incident_main.canonical_evidence_json(json.loads(canonical))
-    assert " " not in canonical.split('"condition"')[0][:0] or True  # compact separators
+    # The documented canonical form is exactly compact, sorted-key JSON: rebuilding
+    # it with the standard library must reproduce the string byte for byte.
+    assert canonical == json.dumps(
+        json.loads(canonical),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
     assert incident_main.evidence_sha256({**body}) == evidence["evidence_sha256"]
     assert incident_main.canonical_evidence_json({"b": 1, "a": 2}) == (
         incident_main.canonical_evidence_json({"a": 2, "b": 1})

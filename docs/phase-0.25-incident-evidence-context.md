@@ -124,6 +124,13 @@ must never turn experimental controls into "observations".
 causal, or root-cause semantics are attached, and a statistic over an empty set
 is `null` rather than `0`, so absence is never reported as a measurement.
 
+The trigger observation is fetched independently, by its identifier, and is not
+part of this service-filtered selection. It is exposed in
+`telemetry.trigger_observation` whenever the referenced row exists, even when it
+belongs to another service or falls outside the window, so its identity stays
+auditable. Its window state is decided from its own timestamp (see §6), never
+from membership of `telemetry.observations`.
+
 ## 5. Incident timeline
 
 `timeline.events` is derived entirely from the append-only `incident_events`
@@ -167,6 +174,12 @@ so.
   row is missing, or a referenced observation is no longer stored). `unknown` is
   never treated as a pass.
 
+When the trigger alert references no observation at all, the observation check is
+not applicable rather than unevaluable: the incident is still readable and the
+status is `valid`, meaning "no inconsistency was found", not that an observation
+was verified. `trigger_observation_matches_incident_service` remains `"unknown"`
+in that case because there is nothing to compare.
+
 `valid_for_investigation` is true **only** for `valid`. When the status is
 `invalid` or `unknown`, `details` quotes the raw mismatch so the inconsistency is
 auditable.
@@ -180,6 +193,39 @@ inferred:
 | `present_outside_window` | referenced and stored, but outside the window (identity is still returned) |
 | `referenced_not_found` | the alert referenced an observation that is not stored |
 | `not_referenced` | the alert carried no observation reference |
+
+> **`trigger_observation_state` describes temporal membership only.** It is
+> computed from the referenced observation's own `observed_at`, compared against
+> the declared window with **both endpoints inclusive**, and from nothing else.
+> It is explicitly **not** a statement about whether the observation appears in
+> `telemetry.observations`, which is a different set: that list is filtered to
+> the incident's service and capped by `limit`.
+
+The two questions are independent, and the implementation must treat them so:
+
+- **Temporal membership** — `window_start <= observed_at <= window_end`. Drives
+  `trigger_observation_in_window` and `trigger_observation_state`.
+- **Service correlation** — `trigger_observation.service_name ==
+  incident.service_name`. Drives
+  `trigger_observation_matches_incident_service`, `correlation.status`, and
+  `valid_for_investigation`.
+
+A referenced observation can therefore be inside the window while being absent
+from `telemetry.observations` for two different reasons, and neither one changes
+its temporal classification:
+
+- **cross-service** — the referenced observation belongs to another service and
+  is deliberately excluded from the incident-service telemetry selection; it is
+  reported as `present_in_window` with `correlation.status = invalid`, because
+  the mismatch is a correlation failure, not a timing one;
+- **truncated** — the referenced observation is inside the window but was cut
+  from the response by `limit`; it is still reported as `present_in_window`,
+  with `telemetry.truncated: true` describing the truncation.
+
+Conversely, a service mismatch never implies `present_outside_window`, and an
+observation outside the window is never described as missing. Deriving temporal
+membership from membership of the service-filtered list is the specific defect
+the regression suite in this phase guards against.
 
 An incident whose data is inconsistent is still fully readable: the endpoint
 reports the mismatch and changes nothing. It does not repair the alert, rewrite
