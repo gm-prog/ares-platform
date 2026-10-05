@@ -135,13 +135,53 @@ training source/run set ∩ evaluation source/run set = empty
 ```
 
 * The **training set** is the artifact's recorded
-  `training_provenance.training_sources`. It is never inferred. When an artifact
-  records none, independence cannot be established and the evaluation is
-  `invalid_evaluation`.
+  `training_provenance.training_sources`. It is never inferred.
 * The **evaluation set** is the union of the manifest's recorded source files
   and their recorded `source_runs`.
 * The **calibration set** is the calibration manifest's recorded sources; it too
   must be disjoint from the evaluation dataset.
+
+### Recorded training-source provenance must be structurally valid
+
+Independence is only as trustworthy as the provenance it is derived from, so the
+recorded list is validated **before** it can yield identities. Provenance is
+usable only when it is:
+
+* **present** — a missing `training_sources` field means the provenance is
+  unavailable, which is not the same as an empty-but-valid list;
+* a **JSON array** — never a bare string, number, object, boolean, or null. A
+  bare string in particular is rejected rather than iterated into character
+  identities, and a non-iterable value is rejected rather than raising;
+* **non-empty**; and
+* composed **entirely of strings** that are non-empty after stripping, free of
+  control characters, and carry a usable file-name component.
+
+Values are never coerced, and one bad element invalidates the whole list: a
+partially valid list fails closed rather than being silently trimmed, because a
+dropped entry could hide a real training source. Every rejection yields
+`invalid_evaluation` with `independence.status = unestablished`, an explicit
+`category` in the evidence
+(`training_sources_missing`, `training_sources_empty`,
+`training_sources_not_a_list`, or `training_sources_invalid_elements`, with
+per-element reasons where applicable), and **no observation is loaded or
+scored** — the independence boundary is settled before any evaluation
+observation is loaded for scoring (manifest verification has already confirmed
+file identity, which is what makes the recorded sources trustworthy). The
+no-loading guarantee is regression-tested by replacing the row loaders with
+failures. Only `training_sources_valid` provenance can establish independence.
+
+### Source/run semantics under the Phase 0.22 convention
+
+Under the current Phase 0.22 convention a **telemetry** manifest records the
+portable source-file path as its `source_runs` identity, so for telemetry the
+source-file identity and the source/run identity coincide. A prepared
+**candidate** manifest instead records the candidate file as `source` and the
+originating telemetry files as `source_runs`. The evaluator therefore compares
+the artifact's recorded training source identities against the evaluation
+manifest's recorded **source files *and* recorded source/run identities**, so a
+training source that appears only as a run label cannot slip past the check.
+
+### Identity comparison
 
 Identities are compared after canonicalisation (absolute resolved path,
 base-relative portable path, and the recorded value) so a manifest that records
@@ -160,6 +200,15 @@ When independence fails, the evaluator **does not load or score any
 observation**. It writes an explicitly invalid record (no comparison blocks are
 computed) and exits non-zero, so the refusal is auditable and no incomparable
 number can be read out of it.
+
+> **Training-source independence is verified against the artifact's recorded
+> provenance.** This evaluator does not independently reconstruct or
+> cryptographically prove which dataset was historically used to train the
+> artifact. It can establish that the artifact *says* its training sources are
+> `X`, that the evaluation manifest records sources `Y`, and that `X ∩ Y` is
+> empty; it cannot independently prove that the weights were produced from
+> exactly `X`. Recorded provenance is auditable evidence, not proof, and the
+> evidence output states this limitation explicitly.
 
 ## 6. No retraining
 
@@ -311,6 +360,7 @@ or automatic detector promotion, so it cannot be misread as certification.
 | dataset or calibration manifest missing/malformed/unsupported | data error, exit 2, nothing written |
 | dataset verification mismatch (missing/added/changed/drifted input) | data error, exit 2, nothing written |
 | calibration source without normal observations | data error, exit 2, nothing written |
+| training-source provenance missing, empty, of the wrong type, or containing unusable elements | no observations loaded or scored; an explicitly invalid record is written, exit 1 |
 | independence violated or unestablished | no observations loaded or scored; an explicitly invalid record is written, exit 1 |
 | normal run | evidence written, exit 0 (whatever the verdict) |
 
@@ -353,6 +403,10 @@ corrected or fitted.
 * A repeated improvement on a small synthetic-scale dataset is not
   production-level evidence; the source/run count and dataset size bound what an
   evaluation can support.
+* Training-source independence is verified against the artifact's recorded
+  provenance; this evaluator does not independently reconstruct or
+  cryptographically prove which dataset was historically used to train the
+  artifact. A recorded training-source list is evidence, not proof.
 * Evaluating a draft artifact does not approve, promote, serve, or deploy it;
   the runtime detector remains `503 detector_not_ready`.
 
@@ -408,7 +462,8 @@ tracked.
 fixtures (no tracked telemetry, no committed weights) and covers artifact
 identity, draft handling, dataset identity, dataset mutation, manifest mutation,
 weight mutation, missing inputs, calibration validity, independence (disjoint,
-overlapping, unrecorded, and ambiguous cases), the no-retraining proof, the
+overlapping, unrecorded, wrong-type, empty, partially valid, and ambiguous
+cases), the provenance no-scoring proof, the no-retraining proof, the
 score-space regression pin, candidate/baseline separation, per-source reporting,
 threshold independence from evaluation data, runtime-policy separation, all four
 verdict outcomes, single-source and mixed-result conservatism, promotion and

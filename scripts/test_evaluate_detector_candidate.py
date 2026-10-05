@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import shutil
 
 import pytest
 import torch
@@ -210,6 +211,34 @@ def scenario(tmp_path: Path, *, holdout_normals: int = 3, **kwargs):
         "calibration": calibration_manifest,
         "holdout": holdout_manifest,
     }
+
+
+def artifact_with_training_sources(
+    scenario_data: dict,
+    *,
+    value=...,
+    remove: bool = False,
+    name: str = "artifact-provenance",
+) -> Path:
+    """Copy the scenario artifact and rewrite only its recorded training sources.
+
+    The copy keeps the same weights bytes, so artifact integrity still verifies;
+    only ``training_provenance.training_sources`` differs.
+    """
+    source = scenario_data["artifact_manifest"]
+    destination = source.parent.parent / name
+    destination.mkdir(parents=True, exist_ok=True)
+    shutil.copy(source.parent / "weights.pt", destination / "weights.pt")
+    manifest = json.loads(source.read_text(encoding="utf-8"))
+    if remove:
+        manifest["training_provenance"].pop("training_sources", None)
+    else:
+        manifest["training_provenance"]["training_sources"] = value
+    manifest_path = destination / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return manifest_path
 
 
 def run_evaluation(scenario_data: dict, **overrides) -> dict:
@@ -520,6 +549,306 @@ def test_ambiguous_basename_match_fails_closed(tmp_path):
     assert report["verdict"]["verdict"] == VERDICT_INVALID
     assert report["independence"]["ambiguous_matches"]["training_evaluation"]
     assert any("ambiguous" in note for note in report["independence"]["notes"])
+
+
+# --- training-source provenance hardening --------------------------------------
+
+
+#: Each case supplies keyword arguments for ``artifact_with_training_sources``.
+PROVENANCE_REJECTIONS = [
+    pytest.param({"remove": True}, id="missing-field"),
+    pytest.param({"value": []}, id="empty-list"),
+    pytest.param({"value": "holdout/holdout-normal-1.jsonl"}, id="bare-string"),
+    pytest.param({"value": 123}, id="integer"),
+    pytest.param({"value": {"holdout/holdout-normal-1.jsonl": 1}}, id="object"),
+    pytest.param({"value": None}, id="null"),
+    pytest.param({"value": True}, id="boolean"),
+    pytest.param({"value": [123]}, id="integer-element"),
+    pytest.param({"value": [None]}, id="null-element"),
+    pytest.param({"value": [{}]}, id="object-element"),
+    pytest.param({"value": [["nested"]]}, id="array-element"),
+    pytest.param({"value": [""]}, id="empty-element"),
+    pytest.param({"value": ["   "]}, id="blank-element"),
+    pytest.param({"value": ["bad\nname.jsonl"]}, id="control-characters"),
+    pytest.param({"value": ["."]}, id="dot"),
+    pytest.param({"value": [".."]}, id="dot-dot"),
+    pytest.param({"value": ["calib/calib-normal-1.jsonl", ""]}, id="partially-valid"),
+    pytest.param({"value": ["calib/calib-normal-1.jsonl", 7]}, id="mixed-types"),
+]
+
+
+@pytest.mark.parametrize("value", PROVENANCE_REJECTIONS)
+def test_unusable_training_source_provenance_cannot_establish_independence(
+    tmp_path, value
+):
+    """Malformed provenance yields an explicit invalid evaluation, never scoring."""
+    data = scenario(tmp_path)
+    artifact = artifact_with_training_sources(data, **value)
+
+    report = run_evaluation(data, artifact_manifest=artifact)
+    independence = report["independence"]
+    provenance = independence["training_source_provenance"]
+
+    assert report["verdict"]["verdict"] == VERDICT_INVALID
+    assert report["verdict"]["is_superiority_evidence"] is False
+    assert independence["established"] is False
+    assert independence["status"] == "unestablished"
+    assert report["verdict"]["checks"]["independence_established"] is False
+    assert report["verdict"]["checks"]["training_source_provenance_valid"] is False
+
+    # No observation was loaded or scored: the invalid record has no results.
+    assert report["model_quality_comparison"]["computed"] is False
+    assert report["runtime_policy_replay"]["computed"] is False
+    assert report["per_source_results"] == {}
+
+    # No identity was fabricated from the malformed value, and the malformed
+    # value was never expanded into character identities.
+    assert independence["training_sources"] == []
+    assert independence["counts"]["training_sources"] == 0
+    assert independence["training_sources_recorded"] is False
+    assert provenance["valid"] is False
+    assert provenance["sources"] == []
+    assert provenance["category"] in {
+        "training_sources_missing",
+        "training_sources_empty",
+        "training_sources_not_a_list",
+        "training_sources_invalid_elements",
+    }
+    assert not any(
+        len(item) <= 1 for item in report["independence"]["training_sources"]
+    )
+
+    # The invalid-evaluation record is still written for audit.
+    json_path, markdown_path = evidence_paths(data["base"])
+    assert json_path.exists() and markdown_path.exists()
+
+
+def test_missing_training_sources_reports_the_missing_category(tmp_path):
+    data = scenario(tmp_path)
+    artifact = artifact_with_training_sources(data, remove=True)
+    report = run_evaluation(data, artifact_manifest=artifact)
+    provenance = report["independence"]["training_source_provenance"]
+
+    assert provenance["category"] == "training_sources_missing"
+    assert provenance["recorded_value_type"] is None
+    assert provenance["element_count"] == 0
+    assert "no training_sources field" in provenance["detail"]
+    assert any(
+        "training_sources_missing" in note for note in report["independence"]["notes"]
+    )
+    assert report["verdict"]["checks"]["training_source_provenance_category"] == (
+        "training_sources_missing"
+    )
+    assert report["verdict"]["reasons"] and "training-source provenance" in (
+        report["verdict"]["reasons"][0]
+    )
+
+
+def test_empty_training_sources_reports_the_empty_category(tmp_path):
+    data = scenario(tmp_path)
+    artifact = artifact_with_training_sources(data, value=[])
+    report = run_evaluation(data, artifact_manifest=artifact)
+    provenance = report["independence"]["training_source_provenance"]
+
+    assert provenance["category"] == "training_sources_empty"
+    assert provenance["valid"] is False
+    assert provenance["recorded_value_type"] == "array"
+    assert provenance["element_count"] == 0
+    assert report["verdict"]["verdict"] == VERDICT_INVALID
+    assert report["verdict"]["is_superiority_evidence"] is False
+
+
+def test_bare_string_training_sources_is_not_iterated_into_characters(tmp_path):
+    data = scenario(tmp_path)
+    raw = "holdout/holdout-normal-1.jsonl"
+    artifact = artifact_with_training_sources(data, value=raw)
+    report = run_evaluation(data, artifact_manifest=artifact)
+    independence = report["independence"]
+    provenance = independence["training_source_provenance"]
+
+    assert provenance["category"] == "training_sources_not_a_list"
+    assert provenance["recorded_value_type"] == "string"
+    assert provenance["element_count"] == 0
+    assert provenance["sources"] == []
+    assert independence["training_sources"] == []
+    assert independence["counts"]["training_sources"] == 0
+    # None of the string's characters became a recorded identity.
+    assert not any(character in independence["training_sources"] for character in raw)
+    assert report["verdict"]["verdict"] == VERDICT_INVALID
+    # The detailed element list stays empty: a string has no elements to report.
+    assert provenance["element_problems"] == []
+
+
+def test_partially_valid_list_fails_closed_without_dropping_entries(tmp_path):
+    data = scenario(tmp_path)
+    artifact = artifact_with_training_sources(
+        data, value=["calib/calib-normal-1.jsonl", ""]
+    )
+    report = run_evaluation(data, artifact_manifest=artifact)
+    provenance = report["independence"]["training_source_provenance"]
+
+    assert provenance["category"] == "training_sources_invalid_elements"
+    assert provenance["element_count"] == 2
+    assert provenance["element_problems"] == [
+        {"index": 1, "reason": "empty after stripping"}
+    ]
+    # The structurally valid entry is not silently kept as a usable list.
+    assert provenance["sources"] == []
+    assert report["independence"]["training_sources"] == []
+    assert report["independence"]["established"] is False
+    assert report["verdict"]["verdict"] == VERDICT_INVALID
+
+
+def test_valid_training_sources_still_establish_independence(tmp_path):
+    """The hardening must not break valid provenance."""
+    data = scenario(tmp_path)
+    recorded = [entry["source"] for entry in data["calibration"]["source_files"]]
+    artifact = artifact_with_training_sources(data, value=recorded)
+    report = run_evaluation(data, artifact_manifest=artifact)
+    independence = report["independence"]
+    provenance = independence["training_source_provenance"]
+
+    assert provenance["valid"] is True
+    assert provenance["category"] == "training_sources_valid"
+    assert provenance["element_count"] == len(recorded)
+    assert independence["training_sources"] == sorted(recorded)
+    assert independence["counts"]["training_sources"] == len(recorded)
+    assert independence["status"] == "established"
+    assert independence["established"] is True
+    assert report["verdict"]["checks"]["training_source_provenance_valid"] is True
+    assert report["verdict"]["verdict"] != VERDICT_INVALID
+    assert report["model_quality_comparison"]["computed"] is True
+    assert independence["counts"]["training_evaluation_overlap"] == 0
+
+
+def test_malformed_provenance_never_loads_or_scores_observations(
+    tmp_path, monkeypatch
+):
+    """The independence boundary is evaluated before any observation is read."""
+    data = scenario(tmp_path)
+
+    def forbidden(*args, **kwargs):  # pragma: no cover - must never run
+        raise AssertionError("observations must not be loaded for invalid provenance")
+
+    monkeypatch.setattr(training, "load_normal_rows", forbidden)
+    monkeypatch.setattr(training, "load_phase_rows", forbidden)
+
+    cases = [
+        {"remove": True},
+        {"value": "holdout/holdout-normal-1.jsonl"},
+        {"value": []},
+        {"value": [123]},
+        {"value": None},
+        {"value": 123},
+    ]
+    for index, case in enumerate(cases):
+        artifact = artifact_with_training_sources(
+            data, name=f"artifact-noscore-{index}", **case
+        )
+        report = run_evaluation(data, artifact_manifest=artifact)
+        assert report["verdict"]["verdict"] == VERDICT_INVALID
+        assert report["verdict"]["is_superiority_evidence"] is False
+        assert report["model_quality_comparison"]["computed"] is False
+        assert report["runtime_policy_replay"]["computed"] is False
+        assert report["per_source_results"] == {}
+
+
+def test_training_source_matching_only_a_run_label_fails_closed(tmp_path):
+    """A prepared candidate manifest records telemetry files as source_runs.
+
+    A training source that appears only as an evaluation run label is still an
+    overlap: comparing against the manifest's recorded source files *and* its
+    recorded source/run identities is what keeps it from slipping past.
+    """
+    from scripts.prepare_training_data import PreparedRow, write_candidate
+
+    data = scenario(tmp_path)
+    evaluation = tmp_path / "cand-eval"
+    telemetry = evaluation / "telemetry"
+    run_rows = [
+        observation(f"2026-10-04T21:00:{index:02d}+00:00", latency=10.0 + index)
+        for index in range(6)
+    ]
+    write_rows(telemetry / "normal-a.jsonl", run_rows)
+    write_candidate(
+        evaluation / "candidates" / "normal-candidate.jsonl",
+        [
+            PreparedRow(
+                timestamp=row.timestamp,
+                source="cand-eval/telemetry/normal-a.jsonl",
+                line_number=position,
+                features=(row.avg_latency_ms, row.error_rate_pct),
+                observation_json="{}",
+            )
+            for position, row in enumerate(run_rows, 1)
+        ],
+    )
+    manifest = build_manifest(
+        roots=[evaluation / "candidates"],
+        base=tmp_path,
+        output=tmp_path / "cand-eval.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=TEST_COMMIT,
+    )
+    write_manifest(tmp_path / "cand-eval.json", manifest)
+    recorded = manifest["source_files"][0]
+    assert recorded["source"] == "cand-eval/candidates/normal-candidate.jsonl"
+    assert recorded["source_runs"] == ["cand-eval/telemetry/normal-a.jsonl"]
+
+    # The artifact's recorded training source is the telemetry run behind the
+    # candidate file — never a manifest *source*, only a run label.
+    artifact = artifact_with_training_sources(
+        data, value=["cand-eval/telemetry/normal-a.jsonl"]
+    )
+    report = run_evaluation(
+        data, artifact_manifest=artifact, dataset_manifest=tmp_path / "cand-eval.json"
+    )
+    independence = report["independence"]
+
+    assert independence["status"] == "violated"
+    assert independence["established"] is False
+    assert independence["counts"]["training_evaluation_overlap"] >= 1
+    assert report["verdict"]["verdict"] == VERDICT_INVALID
+    assert report["model_quality_comparison"]["computed"] is False
+    assert independence["evaluation_identity_scope"] == (
+        "recorded source files and recorded source/run identities"
+    )
+    assert any(
+        "source/run the artifact was trained on" in note
+        for note in independence["notes"]
+    )
+
+
+def test_valid_provenance_also_scores_with_the_loader_available(tmp_path):
+    """Sanity companion to the no-loading proof: a valid artifact does load rows."""
+    data = scenario(tmp_path)
+    report = run_evaluation(data)
+    assert report["independence"]["training_source_provenance"]["valid"] is True
+    assert report["coverage"]["normal_rows"] == 18
+    assert report["per_source_results"]
+
+
+def test_provenance_honesty_is_stated_in_evidence_and_limitations(tmp_path):
+    data = scenario(tmp_path)
+    report = run_evaluation(data)
+    provenance = report["independence"]["training_source_provenance"]
+
+    assert "does not independently reconstruct or cryptographically prove" in (
+        provenance["note"]
+    )
+    assert any(
+        "does not independently reconstruct or cryptographically prove" in item
+        for item in report["limitations"]
+    )
+    assert report["independence"]["evaluation_identity_scope"] == (
+        "recorded source files and recorded source/run identities"
+    )
+    markdown = (data["base"] / "evidence" / "evaluation.md").read_text(
+        encoding="utf-8"
+    )
+    assert "not cryptographic" in markdown
+    assert "recorded source files" in markdown
+    assert "training_source_provenance" in json.dumps(report["verdict"]["checks"])
 
 
 # --- no retraining, supplied weights only --------------------------------------

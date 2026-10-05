@@ -76,6 +76,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -156,10 +157,26 @@ RUNTIME_POLICY_RULE = (
 INDEPENDENCE_RULE = (
     "source/run identity sets are compared after canonicalisation (absolute "
     "resolved path, base-relative portable path, and the recorded value). The "
-    "evaluation is valid only when the artifact records its training sources and "
-    "the intersection with the evaluation dataset's source/run identities is "
+    "evaluation is valid only when the artifact records a structurally valid, "
+    "non-empty list of training source/run identities and the intersection with "
+    "the evaluation dataset's recorded source and source/run identities is "
     "empty. A basename-only match is treated as an ambiguous identity and also "
-    "invalidates the evaluation rather than being ignored."
+    "invalidates the evaluation rather than being ignored. Malformed, missing, "
+    "or empty training-source provenance cannot establish independence: it "
+    "yields invalid_evaluation before any observation is loaded."
+)
+
+#: Honest scope of what the independence check can and cannot claim.
+TRAINING_SOURCE_PROVENANCE_NOTE = (
+    "Under the current Phase 0.22 convention a telemetry manifest records the "
+    "portable source-file path as its source/run identity, so for telemetry the "
+    "source-file identity and the source/run identity coincide; prepared "
+    "candidate manifests additionally record the originating telemetry files as "
+    "source_runs. Independence is verified against the artifact's *recorded* "
+    "provenance: this evaluator does not independently reconstruct or "
+    "cryptographically prove which dataset was historically used to train the "
+    "artifact, so a recorded training-source list is auditable evidence rather "
+    "than proof."
 )
 
 VERDICT_RULE = (
@@ -214,6 +231,10 @@ LIMITATIONS = (
     "A repeated improvement on a small synthetic or synthetic-scale dataset is "
     "not production-level evidence; the source/run count and the dataset size "
     "bound what this evaluation can support.",
+    "Training-source independence is verified against the artifact's recorded "
+    "provenance; this evaluator does not independently reconstruct or "
+    "cryptographically prove which dataset was historically used to train the "
+    "artifact. A recorded training-source list is evidence, not proof.",
 )
 
 
@@ -231,6 +252,124 @@ def _portable_label(path: Path, base: Path) -> str:
         return portable_path(path, base)
     except DatasetEvidenceError:
         return Path(path).name
+
+
+# --- training-source provenance validation -------------------------------------
+
+
+def _type_name(value: Any) -> str:
+    """JSON-shaped type name for evidence; never the value itself."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__  # pragma: no cover - defensive
+
+
+def _identity_problem(text: str) -> str | None:
+    """Why ``text`` cannot serve as a source/run identity, or None when it can."""
+    if not text.strip():
+        return "empty after stripping"
+    if any(character < " " or character == "\x7f" for character in text):
+        return "contains control characters"
+    name = Path(text).name
+    if not name or name in (".", ".."):
+        return "has no file name component"
+    return None
+
+
+def _validate_training_sources(provenance: Mapping[str, Any]) -> dict[str, Any]:
+    """Strictly validate the artifact's recorded training source identities.
+
+    Independence is only as trustworthy as the provenance it is derived from, so
+    the recorded list must be structurally valid *before* any identity comparison:
+
+    * the field must be present (absent provenance is unavailable, not empty);
+    * it must be a JSON array, never a bare string, number, object, or null — a
+      string in particular must not be iterated into character identities;
+    * it must be non-empty;
+    * every element must be a string that is non-empty after stripping, free of
+      control characters, and carries a usable file-name component.
+
+    Values are never coerced, and a single bad element invalidates the whole
+    list: a partially valid list fails closed rather than being silently
+    trimmed, because a dropped entry could hide a real training source. The
+    recorded strings are returned exactly as recorded (no rewriting).
+    """
+    result: dict[str, Any] = {
+        "valid": False,
+        "category": None,
+        "detail": None,
+        "recorded_value_type": None,
+        "element_count": 0,
+        "element_problems": [],
+        "sources": [],
+        "note": TRAINING_SOURCE_PROVENANCE_NOTE,
+    }
+    if "training_sources" not in provenance:
+        result["category"] = "training_sources_missing"
+        result["detail"] = (
+            "the artifact records no training_sources field, so training-source "
+            "provenance is unavailable"
+        )
+        return result
+    raw = provenance["training_sources"]
+    result["recorded_value_type"] = _type_name(raw)
+    if not isinstance(raw, list):
+        result["category"] = "training_sources_not_a_list"
+        result["detail"] = (
+            "training_sources must be a JSON array of source identity strings; "
+            f"got {_type_name(raw)}"
+        )
+        return result
+    result["element_count"] = len(raw)
+    if not raw:
+        result["category"] = "training_sources_empty"
+        result["detail"] = (
+            "the recorded training_sources array is empty, so no training "
+            "source/run identity can be compared"
+        )
+        return result
+    problems: list[dict[str, Any]] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, str):
+            problems.append(
+                {
+                    "index": index,
+                    "reason": f"expected a string, got {_type_name(item)}",
+                }
+            )
+            continue
+        reason = _identity_problem(item)
+        if reason is not None:
+            problems.append({"index": index, "reason": reason})
+    if problems:
+        result["category"] = "training_sources_invalid_elements"
+        result["element_problems"] = problems
+        result["detail"] = (
+            f"{len(problems)} of {len(raw)} recorded training source element(s) "
+            "are not usable source/run identities; the whole list is rejected "
+            "rather than partially trusted"
+        )
+        return result
+    result["valid"] = True
+    result["category"] = "training_sources_valid"
+    result["detail"] = (
+        f"{len(raw)} recorded training source/run identit(ies) are structurally "
+        "valid"
+    )
+    result["sources"] = list(raw)
+    return result
 
 
 # --- source identity -----------------------------------------------------------
@@ -647,9 +786,12 @@ def _verdict(
 ) -> dict[str, Any]:
     """Derive the machine-readable verdict from explicit, conservative rules."""
     reasons: list[str] = []
+    provenance_check = independence.get("training_source_provenance") or {}
     checks: dict[str, Any] = {
         "comparison_computed": comparison_computed,
         "independence_established": bool(independence["established"]),
+        "training_source_provenance_valid": provenance_check.get("valid"),
+        "training_source_provenance_category": provenance_check.get("category"),
         "independent_evaluation_sources": coverage["independent_sources"],
         "minimum_independent_sources": MINIMUM_INDEPENDENT_SOURCES,
         "coverage_sufficient": bool(coverage["sufficient"]),
@@ -678,10 +820,17 @@ def _verdict(
     }
 
     if not independence["established"]:
-        reasons.append(
-            "independence between the artifact's training sources and the "
-            f"evaluation sources is not established ({independence['status']})"
-        )
+        if provenance_check.get("valid") is False:
+            reasons.append(
+                "the artifact's recorded training-source provenance is not "
+                f"usable ({provenance_check.get('category')}), so independence "
+                "cannot be established and nothing was scored"
+            )
+        else:
+            reasons.append(
+                "independence between the artifact's training sources and the "
+                f"evaluation sources is not established ({independence['status']})"
+            )
         verdict = VERDICT_INVALID
     elif not coverage["sufficient"]:
         reasons.extend(coverage["deficiencies"])
@@ -898,9 +1047,12 @@ def evaluate_candidate(
     )
 
     # --- independence ---------------------------------------------------------
-    training_sources = [
-        str(item) for item in (training_provenance.get("training_sources") or [])
-    ]
+    # The recorded provenance is validated before it can yield identities: a
+    # malformed, missing, or empty list can never establish independence, and a
+    # bare string is rejected rather than iterated into character identities.
+    training_source_provenance = _validate_training_sources(training_provenance)
+    training_sources = training_source_provenance["sources"]
+    report["artifact"]["training_source_provenance"] = training_source_provenance
     evaluation_sources = [
         str(entry["source"]) for entry in eval_manifest["source_files"]
     ]
@@ -912,11 +1064,16 @@ def evaluate_candidate(
             for run in entry["source_runs"]
         }
     )
+    # Source-file identity and source/run identity coincide for telemetry
+    # manifests, and candidate manifests additionally record the originating
+    # telemetry files as source_runs; comparing against both keeps a training
+    # source that appears only as a run label from slipping past the check.
+    evaluation_identity_values = sorted(set(evaluation_sources) | set(evaluation_runs))
     calibration_sources = [
         str(entry["source"]) for entry in calibration["source_files"]
     ]
     training_table = _identity_table(training_sources, base)
-    evaluation_table = _identity_table(evaluation_sources, base)
+    evaluation_table = _identity_table(evaluation_identity_values, base)
     calibration_table = _identity_table(calibration_sources, base)
     training_vs_evaluation = _compare_identity_sets(training_table, evaluation_table)
     calibration_vs_evaluation = _compare_identity_sets(calibration_table, evaluation_table)
@@ -932,10 +1089,12 @@ def evaluate_candidate(
         "calibration_evaluation": calibration_vs_evaluation["ambiguous"],
     }
     notes: list[str] = []
-    if not training_sources:
+    if not training_source_provenance["valid"]:
         notes.append(
-            "the artifact records no training sources, so the independence "
-            "invariant cannot be checked and the evaluation is invalid"
+            "the artifact's recorded training-source provenance is not usable "
+            f"({training_source_provenance['category']}): "
+            f"{training_source_provenance['detail']}; independence cannot be "
+            "established and the evaluation is invalid"
         )
     if overlap["training_evaluation"]:
         notes.append("evaluation observations come from a source/run the artifact was trained on")
@@ -953,7 +1112,8 @@ def evaluate_candidate(
             "for transparency, not treated as leakage into the evaluation"
         )
     established = (
-        bool(training_sources)
+        bool(training_source_provenance["valid"])
+        and bool(training_sources)
         and not overlap["training_evaluation"]
         and not ambiguous["training_evaluation"]
         and not overlap["calibration_evaluation"]
@@ -965,8 +1125,12 @@ def evaluate_candidate(
         "rule": INDEPENDENCE_RULE,
         "training_sources_recorded": bool(training_sources),
         "training_sources": sorted(training_sources),
+        "training_source_provenance": training_source_provenance,
         "evaluation_sources": sorted(evaluation_sources),
         "evaluation_source_runs": evaluation_runs,
+        "evaluation_identity_scope": (
+            "recorded source files and recorded source/run identities"
+        ),
         "calibration_sources": sorted(calibration_sources),
         "counts": {
             "training_sources": len(training_sources),
@@ -1497,6 +1661,16 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("")
     lines.append(f"- invariant: {independence['invariant']}")
     lines.append(f"- status: **{independence['status']}**")
+    provenance = independence.get("training_source_provenance") or {}
+    if provenance:
+        lines.append(
+            f"- recorded training-source provenance: "
+            f"**{provenance.get('category')}** ({provenance.get('detail')})"
+        )
+        if provenance.get("element_problems"):
+            lines.append(
+                f"- unusable recorded elements: {provenance['element_problems']}"
+            )
     lines.append(
         f"- training source/run(s) recorded: "
         f"{independence['counts']['training_sources']}"
@@ -1521,6 +1695,15 @@ def render_markdown(report: dict[str, Any]) -> str:
     )
     for note in independence["notes"]:
         lines.append(f"- {note}")
+    lines.append("")
+    lines.append(
+        "- evaluation identities compared: recorded source files **and** "
+        "recorded source/run identities"
+    )
+    lines.append(
+        "- recorded provenance is evidence for this check, not cryptographic "
+        "proof of historical training-data usage"
+    )
     lines.append("")
     lines.append("### Training source/run identities")
     lines.append("")
