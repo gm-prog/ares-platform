@@ -37,7 +37,11 @@ from services.anomaly_service.artifact import (
     sha256_file,
     verify_weights_sha256,
 )
-from services.anomaly_service.model import AnomalyDetector, MetricAutoencoder
+from services.anomaly_service.model import (
+    AnomalyDetector,
+    DetectorNotReadyError,
+    MetricAutoencoder,
+)
 from services.anomaly_service.normalization import DetectorNormalization
 from services.anomaly_service.schemas import FEATURE_ORDER, MetricVectorPayload
 from scripts.validate_detector_artifact import (
@@ -122,10 +126,14 @@ def _write_artifact(tmp_path: Path, **overrides: Any) -> tuple[Path, Path]:
 
 @pytest.fixture
 def restored_detector():
-    """Yield the service singleton and always restore its not-ready state."""
+    """Yield the service singleton and always restore its not-ready state.
+
+    ``reset_artifact()`` is self-contained: it drops the model, normalization,
+    artifact manifest, and the model-dependent loss baseline, so no separate
+    ``reset_baseline()`` compensation is needed.
+    """
     yield anomaly_main.detector
     anomaly_main.detector.reset_artifact()
-    anomaly_main.detector.reset_baseline()
 
 
 # --- contract constants ------------------------------------------------------
@@ -704,6 +712,49 @@ def test_reset_artifact_returns_detector_to_not_ready(tmp_path: Path):
     detector.reset_artifact()
     assert detector.is_ready is False
     assert detector.status() == {"ready": False, "artifact": None}
+
+
+def test_reset_artifact_alone_clears_all_artifact_dependent_state(tmp_path: Path):
+    """reset_artifact() must restore the freshly-constructed runtime state.
+
+    The process-local loss baseline is model-dependent state, so a reset that
+    drops the artifact must clear it too - without the caller having to invoke
+    reset_baseline() separately.
+    """
+    manifest_path, _ = _write_artifact(tmp_path)
+    detector = AnomalyDetector()
+    payload = MetricVectorPayload(avg_latency_ms=12.0, error_rate_pct=0.0)
+
+    detector.load_artifact(manifest_path=manifest_path)
+    assert detector.is_ready is True
+    for _ in range(5):
+        detector.detect(payload)  # sub-threshold losses accumulate in the baseline
+    assert len(detector.baseline_losses) > 0
+    assert detector.normalization is not None
+
+    detector.reset_artifact()  # deliberately no reset_baseline() call
+
+    assert detector.is_ready is False
+    assert detector.normalization is None
+    assert detector.artifact_manifest is None
+    assert list(detector.baseline_losses) == []
+    assert detector.status() == {"ready": False, "artifact": None}
+
+    # The reset model is a fresh runtime-architecture model, not the loaded one.
+    assert isinstance(detector.model, MetricAutoencoder)
+    dimensions = [
+        detector.model.encoder[0].in_features,
+        detector.model.encoder[0].out_features,
+        detector.model.encoder[2].out_features,
+        detector.model.decoder[0].out_features,
+        detector.model.decoder[2].out_features,
+    ]
+    assert tuple(dimensions) == RUNTIME_ARCHITECTURE == (2, 8, 2, 8, 2)
+
+    # A fully reset detector serves nothing.
+    with pytest.raises(DetectorNotReadyError):
+        detector.detect(payload)
+    assert list(detector.baseline_losses) == []
 
 
 # --- service behavior --------------------------------------------------------

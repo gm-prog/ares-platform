@@ -1832,7 +1832,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             evidence_json=args.evidence_dir / "runtime-detector-evaluation.json",
             evidence_markdown=args.evidence_dir / "runtime-detector-evaluation.md",
             config=config,
-            code_commit=args.code_commit or read_git_commit(),
+            # Strict metadata semantics: only None means "omitted" and falls
+            # back to Git discovery. An explicitly supplied value (including an
+            # empty string) is preserved and recorded as given, matching the
+            # Phase 0.22 builder convention.
+            code_commit=(
+                args.code_commit
+                if args.code_commit is not None
+                else read_git_commit()
+            ),
             dataset_manifest=args.dataset_manifest,
             dataset_base_dir=args.dataset_base_dir,
             progress=print,
