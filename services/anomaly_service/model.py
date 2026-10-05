@@ -89,12 +89,20 @@ class AnomalyDetector:
         return loaded.manifest
 
     def reset_artifact(self) -> None:
-        """Drop all loaded artifact state; the detector serves nothing."""
+        """Drop all artifact-dependent state; the detector serves nothing.
+
+        The process-local loss baseline is model-dependent: losses recorded
+        against the previous model are not comparable with a fresh one. A reset
+        therefore also clears ``baseline_losses`` (reusing ``reset_baseline``),
+        so calling ``reset_artifact()`` alone restores the clean state a freshly
+        constructed detector has, with no residual observations.
+        """
         self.model = MetricAutoencoder(input_dim=len(FEATURE_ORDER))
         self.model.eval()
         self.is_ready = False
         self.normalization = None
         self.artifact_manifest = None
+        self.reset_baseline()
 
     def status(self) -> dict[str, Any]:
         """Readiness plus safe artifact metadata; never exposes file paths."""

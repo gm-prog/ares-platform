@@ -912,3 +912,410 @@ def test_cli_success_path_writes_evidence_and_returns_zero(tmp_path):
     )
     assert payload["configuration"]["training"]["seed"] == 7
     assert payload["code_commit"] == read_git_commit()
+
+
+# =============================================================================
+# Phase 0.22 dataset-manifest <-> training integration (regression coverage).
+#
+# These tests exercise the bridge directly through run_pipeline()/main():
+#     manifest -> verification -> training -> evidence identity
+# and prove the fail-closed side effects (no artifact, no evidence) rather than
+# only asserting that an exception was raised.
+# =============================================================================
+
+MANIFEST_CREATED_UTC = "2026-10-03T00:00:00+00:00"
+#: The manifest contract requires a hexadecimal execution commit or null; the
+#: training evidence field itself records free-form identifiers.
+MANIFEST_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
+def build_dataset_manifest(tmp_path: Path, corpus: Path) -> tuple[Path, dict]:
+    """Build a real Phase 0.22 manifest for ``corpus`` using the official builder."""
+    from scripts.dataset_evidence import build_manifest, write_manifest
+
+    manifest_path = tmp_path / "dataset-manifest.json"
+    manifest = build_manifest(
+        roots=[corpus],
+        base=tmp_path,
+        output=manifest_path,
+        created_utc=MANIFEST_CREATED_UTC,
+        execution_commit=MANIFEST_COMMIT,
+    )
+    write_manifest(manifest_path, manifest)
+    return manifest_path, manifest
+
+
+def training_run_paths(tmp_path: Path) -> dict:
+    return {
+        "output_dir": tmp_path / "artifact",
+        "evidence_json": tmp_path / "evidence" / "runtime-detector-evaluation.json",
+        "evidence_markdown": tmp_path / "evidence" / "runtime-detector-evaluation.md",
+    }
+
+
+def assert_no_training_outputs(paths: dict) -> None:
+    """No artifact, no weights, no manifest, and no evidence may be written."""
+    output_dir = paths["output_dir"]
+    assert not output_dir.exists() or list(output_dir.iterdir()) == []
+    assert not (output_dir / "weights.pt").exists()
+    assert not (output_dir / "manifest.json").exists()
+    assert not paths["evidence_json"].exists()
+    assert not paths["evidence_markdown"].exists()
+
+
+def test_training_with_a_valid_manifest_records_verified_dataset_identity(tmp_path):
+    """Success path: the verified manifest gates training and identity is recorded."""
+    corpus = build_corpus(tmp_path)
+    inputs = sorted(corpus.glob("*.jsonl"))
+    manifest_path, manifest = build_dataset_manifest(tmp_path, corpus)
+    paths = training_run_paths(tmp_path)
+
+    report = run_pipeline(
+        input_paths=inputs,
+        output_dir=paths["output_dir"],
+        evidence_json=paths["evidence_json"],
+        evidence_markdown=paths["evidence_markdown"],
+        config=TEST_CONFIG,
+        code_commit="test-commit",
+        dataset_manifest=manifest_path,
+        dataset_base_dir=tmp_path,
+    )
+
+    dataset = report["dataset"]
+    assert dataset["dataset_manifest_version"] == 1
+    assert dataset["dataset_manifest_sha256"] == hashlib.sha256(
+        manifest_path.read_bytes()
+    ).hexdigest()
+    assert dataset["dataset_id"] == manifest["dataset_id"]
+    assert dataset["corpus_sha256"] == manifest["corpus_sha256"]
+    assert dataset["corpus_sha256_kind"] == "portable_dataset_manifest_v1"
+    assert dataset["verification"]["verified"] is True
+    assert dataset["verification"]["mismatches"] == []
+    assert dataset["input_file_count"] == len(manifest["source_files"]) == 6
+
+    # The recorded inventory is the manifest's, not an echoed caller label.
+    recorded_sources = [entry["source"] for entry in dataset["input_files"]]
+    assert recorded_sources == [entry["source"] for entry in manifest["source_files"]]
+    for entry, manifest_entry in zip(dataset["input_files"], manifest["source_files"]):
+        assert entry["sha256"] == manifest_entry["sha256"]
+        assert entry["row_count"] == manifest_entry["row_count"]
+
+    # Training produced a draft artifact and the evidence files exist.
+    assert report["artifact"]["promotion_status"] == "draft"
+    assert (paths["output_dir"] / "weights.pt").exists()
+    assert paths["evidence_json"].exists()
+    assert paths["evidence_markdown"].exists()
+    written = json.loads(paths["evidence_json"].read_text(encoding="utf-8"))
+    assert written["dataset"]["dataset_manifest_sha256"] == dataset[
+        "dataset_manifest_sha256"
+    ]
+
+
+def test_training_with_a_changed_dataset_fails_closed_without_outputs(tmp_path):
+    """Mismatch path: a changed recorded file refuses training with no side effects."""
+    corpus = build_corpus(tmp_path)
+    manifest_path, _ = build_dataset_manifest(tmp_path, corpus)
+    target = corpus / "normal-b.jsonl"
+    original = target.read_bytes()
+    mutated = original.replace(b'"avg_latency_ms":12.2', b'"avg_latency_ms":12.9', 1)
+    assert mutated != original and len(mutated) == len(original)
+    target.write_bytes(mutated)
+    paths = training_run_paths(tmp_path)
+
+    with pytest.raises(DataError) as error:
+        run_pipeline(
+            input_paths=sorted(corpus.glob("*.jsonl")),
+            output_dir=paths["output_dir"],
+            evidence_json=paths["evidence_json"],
+            evidence_markdown=paths["evidence_markdown"],
+            config=TEST_CONFIG,
+            code_commit="test-commit",
+            dataset_manifest=manifest_path,
+            dataset_base_dir=tmp_path,
+        )
+    assert "verification failed" in str(error.value)
+    assert_no_training_outputs(paths)
+
+
+def test_training_with_an_unrecorded_extra_file_fails_closed(tmp_path):
+    """Mismatch path: an unrecorded JSONL under a recorded root refuses training."""
+    corpus = build_corpus(tmp_path)
+    manifest_path, _ = build_dataset_manifest(tmp_path, corpus)
+    write_rows(
+        corpus / "normal-extra.jsonl",
+        [observation("2026-10-01T16:00:00+00:00", latency=15.0)],
+    )
+    paths = training_run_paths(tmp_path)
+
+    with pytest.raises(DataError) as error:
+        run_pipeline(
+            input_paths=sorted(corpus.glob("*.jsonl")),
+            output_dir=paths["output_dir"],
+            evidence_json=paths["evidence_json"],
+            evidence_markdown=paths["evidence_markdown"],
+            config=TEST_CONFIG,
+            code_commit="test-commit",
+            dataset_manifest=manifest_path,
+            dataset_base_dir=tmp_path,
+        )
+    assert "verification failed" in str(error.value)
+    assert_no_training_outputs(paths)
+
+
+def test_training_with_inputs_outside_the_manifest_fails_closed(tmp_path):
+    """Mismatch path: supplying a different dataset refuses training."""
+    corpus = build_corpus(tmp_path / "manifested")
+    manifest_path, _ = build_dataset_manifest(tmp_path / "manifested", corpus)
+    other = build_corpus(tmp_path / "other")
+    paths = training_run_paths(tmp_path)
+
+    with pytest.raises(DataError) as error:
+        run_pipeline(
+            input_paths=sorted(other.glob("*.jsonl")),
+            output_dir=paths["output_dir"],
+            evidence_json=paths["evidence_json"],
+            evidence_markdown=paths["evidence_markdown"],
+            config=TEST_CONFIG,
+            code_commit="test-commit",
+            dataset_manifest=manifest_path,
+            dataset_base_dir=tmp_path / "manifested",
+        )
+    assert "verification failed" in str(error.value)
+    assert_no_training_outputs(paths)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(lambda m: m.pop("hash_algorithm"), id="missing-hash-algorithm"),
+        pytest.param(lambda m: m.pop("created_utc"), id="missing-created-utc"),
+        pytest.param(
+            lambda m: m.__setitem__("dataset_id", "ares-dataset-" + "0" * 16),
+            id="corrupt-dataset-id",
+        ),
+        pytest.param(
+            lambda m: m.__setitem__("corpus_sha256", "0" * 64),
+            id="corrupt-corpus-hash",
+        ),
+        pytest.param(
+            lambda m: m.__setitem__("hash_algorithm", "md5"), id="invalid-hash-algorithm"
+        ),
+        pytest.param(
+            lambda m: m["source_files"][0].__setitem__("source", "../escape.jsonl"),
+            id="escaping-source-path",
+        ),
+    ],
+)
+def test_training_with_an_invalid_manifest_fails_before_training(tmp_path, mutate):
+    """Invalid manifests are refused during load, before any training happens."""
+    corpus = build_corpus(tmp_path)
+    manifest_path, _ = build_dataset_manifest(tmp_path, corpus)
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mutate(payload)
+    manifest_path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    paths = training_run_paths(tmp_path)
+
+    with pytest.raises(DataError) as error:
+        run_pipeline(
+            input_paths=sorted(corpus.glob("*.jsonl")),
+            output_dir=paths["output_dir"],
+            evidence_json=paths["evidence_json"],
+            evidence_markdown=paths["evidence_markdown"],
+            config=TEST_CONFIG,
+            code_commit="test-commit",
+            dataset_manifest=manifest_path,
+            dataset_base_dir=tmp_path,
+        )
+    assert "dataset manifest could not be used" in str(error.value)
+    assert_no_training_outputs(paths)
+
+
+def test_manifest_verification_failure_writes_no_evidence_via_cli(tmp_path, capsys):
+    """CLI proof: a mismatch exits with the data-error code and writes nothing."""
+    corpus = build_corpus(tmp_path)
+    manifest_path, _ = build_dataset_manifest(tmp_path, corpus)
+    target = corpus / "normal-c.jsonl"
+    target.write_bytes(target.read_bytes().replace(b"11.3", b"11.9"))
+    output = tmp_path / "artifact"
+    evidence = tmp_path / "evidence"
+
+    code = main(
+        [
+            "--input",
+            *[str(item) for item in sorted(corpus.glob("*.jsonl"))],
+            "--output-dir",
+            str(output),
+            "--evidence-dir",
+            str(evidence),
+            "--epochs",
+            "3",
+            "--batch-size",
+            "8",
+            "--learning-rate",
+            "0.02",
+            "--seed",
+            "7",
+            "--dataset-manifest",
+            str(manifest_path),
+            "--dataset-base-dir",
+            str(tmp_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "verification failed" in captured.err
+    assert_no_training_outputs(
+        {
+            "output_dir": output,
+            "evidence_json": evidence / "runtime-detector-evaluation.json",
+            "evidence_markdown": evidence / "runtime-detector-evaluation.md",
+        }
+    )
+
+
+def test_training_without_a_manifest_keeps_the_legacy_path(tmp_path):
+    """The manifest integration is optional: the Phase 0.21 path is unchanged."""
+    corpus = build_corpus(tmp_path)
+    paths = training_run_paths(tmp_path)
+
+    report = run_pipeline(
+        input_paths=sorted(corpus.glob("*.jsonl")),
+        output_dir=paths["output_dir"],
+        evidence_json=paths["evidence_json"],
+        evidence_markdown=paths["evidence_markdown"],
+        config=TEST_CONFIG,
+        code_commit="test-commit",
+    )
+
+    dataset = report["dataset"]
+    assert dataset["dataset_manifest_version"] is None
+    assert dataset["dataset_manifest_sha256"] is None
+    assert dataset["dataset_id"] is None
+    assert dataset["verification"] is None
+    assert dataset["corpus_sha256_kind"] == "legacy_absolute_path_v1"
+    assert dataset["corpus_sha256"] == report["corpus_inventory"]["corpus_sha256"]
+    assert paths["evidence_json"].exists()
+    assert report["artifact"]["promotion_status"] == "draft"
+
+
+# --- strict --code-commit metadata semantics ---------------------------------
+
+
+def test_cli_omitted_code_commit_uses_git_discovery(tmp_path, monkeypatch):
+    sentinel = "a" * 40
+    monkeypatch.setattr(
+        "scripts.train_runtime_detector.read_git_commit", lambda: sentinel
+    )
+    corpus = build_corpus(tmp_path)
+    evidence = tmp_path / "evidence"
+    code = main(
+        [
+            "--input",
+            *[str(item) for item in sorted(corpus.glob("*.jsonl"))],
+            "--output-dir",
+            str(tmp_path / "artifact"),
+            "--evidence-dir",
+            str(evidence),
+            "--epochs",
+            "3",
+            "--batch-size",
+            "8",
+            "--learning-rate",
+            "0.02",
+            "--seed",
+            "7",
+        ]
+    )
+    assert code == 0
+    payload = json.loads(
+        (evidence / "runtime-detector-evaluation.json").read_text(encoding="utf-8")
+    )
+    assert payload["code_commit"] == sentinel
+
+
+def test_cli_empty_code_commit_is_not_replaced_by_git_discovery(tmp_path, monkeypatch):
+    """An explicitly empty --code-commit must stay explicit, never become HEAD."""
+    monkeypatch.setattr(
+        "scripts.train_runtime_detector.read_git_commit", lambda: "f" * 40
+    )
+    corpus = build_corpus(tmp_path)
+    evidence = tmp_path / "evidence"
+    code = main(
+        [
+            "--input",
+            *[str(item) for item in sorted(corpus.glob("*.jsonl"))],
+            "--output-dir",
+            str(tmp_path / "artifact"),
+            "--evidence-dir",
+            str(evidence),
+            "--epochs",
+            "3",
+            "--batch-size",
+            "8",
+            "--learning-rate",
+            "0.02",
+            "--seed",
+            "7",
+            "--code-commit",
+            "",
+        ]
+    )
+    assert code == 0
+    payload = json.loads(
+        (evidence / "runtime-detector-evaluation.json").read_text(encoding="utf-8")
+    )
+    assert payload["code_commit"] == ""
+    assert payload["code_commit"] != "f" * 40
+    assert payload["code_provenance"]["training_execution_commit"] == ""
+    assert payload["code_provenance"]["artifact_source_commit"] is None
+
+
+def test_cli_explicit_code_commit_is_recorded_exactly(tmp_path):
+    marker = "explicit-commit-marker"
+    corpus = build_corpus(tmp_path)
+    evidence = tmp_path / "evidence"
+    code = main(
+        [
+            "--input",
+            *[str(item) for item in sorted(corpus.glob("*.jsonl"))],
+            "--output-dir",
+            str(tmp_path / "artifact"),
+            "--evidence-dir",
+            str(evidence),
+            "--epochs",
+            "3",
+            "--batch-size",
+            "8",
+            "--learning-rate",
+            "0.02",
+            "--seed",
+            "7",
+            "--code-commit",
+            marker,
+        ]
+    )
+    assert code == 0
+    payload = json.loads(
+        (evidence / "runtime-detector-evaluation.json").read_text(encoding="utf-8")
+    )
+    assert payload["code_commit"] == marker
+    assert payload["code_provenance"]["training_execution_commit"] == marker
+
+
+def test_run_pipeline_preserves_an_explicit_empty_code_commit(tmp_path):
+    """The API uses the same None-vs-explicit semantics as the CLI."""
+    corpus = build_corpus(tmp_path)
+    paths = training_run_paths(tmp_path)
+    report = run_pipeline(
+        input_paths=sorted(corpus.glob("*.jsonl")),
+        output_dir=paths["output_dir"],
+        evidence_json=paths["evidence_json"],
+        evidence_markdown=paths["evidence_markdown"],
+        config=TEST_CONFIG,
+        code_commit="",
+    )
+    assert report["code_commit"] == ""
+    assert report["code_provenance"]["training_execution_commit"] == ""
+    assert report["code_provenance"]["artifact_source_commit"] is None
