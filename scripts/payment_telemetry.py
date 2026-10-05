@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
+import json
 import math
 from pathlib import Path
 import sys
@@ -57,6 +59,45 @@ class TelemetryObservation(BaseModel):
         if not self.detector_evaluated and not self.detector_skip_reason:
             raise ValueError("skipped detector observations require a skip reason")
         return self
+
+
+#: Endpoint that accepts operational observations in the incident service.
+INCIDENT_OBSERVATIONS_PATH = "/api/v1/telemetry/observations"
+
+#: Locally recorded fields that are experimental evidence or local
+#: representation, never operational state. They are absent from the payload
+#: sent to the incident service, and the projection below fails closed if one
+#: ever leaks back in.
+NON_OPERATIONAL_LOCAL_FIELDS = (
+    "timestamp",
+    "service",
+    "experiment_phase",
+    "fault_latency_ms",
+    "fault_error_rate_pct",
+    "cpu_usage_pct",
+    "packet_loss_pct",
+    "detector_evaluated",
+    "detector_result",
+    "detector_skip_reason",
+)
+
+
+@dataclass(frozen=True)
+class IngestionOutcome:
+    """Result of one bounded ingestion attempt; one attempt, never a retry loop."""
+
+    attempted: bool
+    ok: bool
+    status_code: int | None = None
+    detail: str | None = None
+
+    def describe(self, observation_id: str | None = None) -> str:
+        label = f"observation {observation_id}: " if observation_id else ""
+        if not self.attempted:
+            return f"{label}ingestion not requested"
+        if self.ok:
+            return f"{label}ingested into the incident service (HTTP {self.status_code})"
+        return f"{label}ingestion failed: {self.detail}"
 
 
 @dataclass(frozen=True)
@@ -353,3 +394,94 @@ def replay_observations(
         except requests.RequestException as exc:
             errors.append(f"observation {index}: replay request failed: {exc}")
     return reevaluated, errors
+
+
+def operational_payload(
+    observation: TelemetryObservation,
+    *,
+    observation_id: str | None = None,
+    source_run: str | None = None,
+) -> dict[str, Any]:
+    """Operational projection of a local observation: measurements only.
+
+    The local JSONL record is the complete experimental record; this payload is
+    the smaller operational subset the incident service accepts. Optional
+    fields are omitted rather than sent as nulls, no value is rescaled, and
+    experimental evidence stays local.
+    """
+    payload: dict[str, Any] = {
+        "observation_id": observation_id or operational_observation_id(observation),
+        "observed_at": observation.timestamp.isoformat(),
+        "service_name": observation.service,
+        "window_seconds": observation.window_seconds,
+        "request_count": observation.request_count,
+        "error_count": observation.error_count,
+        "error_rate_pct": observation.error_rate_pct,
+        "avg_latency_ms": observation.avg_latency_ms,
+    }
+    for name in ("avg_success_latency_ms", "avg_error_latency_ms"):
+        value = getattr(observation, name)
+        if value is not None:
+            payload[name] = value
+    if source_run is not None:
+        payload["source_run"] = source_run
+    leaked = sorted(set(payload) & set(NON_OPERATIONAL_LOCAL_FIELDS))
+    if leaked:
+        raise ValueError(
+            "operational payload must not contain local or experimental fields: "
+            + ", ".join(leaked)
+        )
+    return payload
+
+
+def operational_observation_id(observation: TelemetryObservation) -> str:
+    """Deterministic identifier derived from the recorded operational values.
+
+    Redelivering the same window therefore maps to the same identifier, which
+    lets the incident service treat a redelivery as an explicit no-op instead of
+    duplicating state. The identifier carries no filesystem path.
+    """
+    basis = {
+        "service_name": observation.service,
+        "observed_at": observation.timestamp.isoformat(),
+        "window_seconds": observation.window_seconds,
+        "request_count": observation.request_count,
+        "error_count": observation.error_count,
+        "error_rate_pct": observation.error_rate_pct,
+        "avg_latency_ms": observation.avg_latency_ms,
+        "avg_success_latency_ms": observation.avg_success_latency_ms,
+        "avg_error_latency_ms": observation.avg_error_latency_ms,
+    }
+    digest = hashlib.sha256(
+        json.dumps(basis, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:12]
+    stamp = observation.timestamp.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+    return f"{observation.service}.{stamp}.{digest}"
+
+
+def publish_observation(
+    observation: TelemetryObservation,
+    *,
+    incident_service_url: str,
+    observation_id: str | None = None,
+    source_run: str | None = None,
+    requester: Any = requests,
+    timeout_seconds: float = 5.0,
+) -> IngestionOutcome:
+    """POST one operational observation with a single bounded attempt.
+
+    A failure is reported, never swallowed, and never retried: the local JSONL
+    record is already durable and is not modified by ingestion.
+    """
+    payload = operational_payload(
+        observation, observation_id=observation_id, source_run=source_run
+    )
+    url = f"{incident_service_url.rstrip('/')}{INCIDENT_OBSERVATIONS_PATH}"
+    try:
+        response = requester.post(url, json=payload, timeout=timeout_seconds)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        return IngestionOutcome(attempted=True, ok=False, detail=f"{type(exc).__name__}: {exc}")
+    return IngestionOutcome(
+        attempted=True, ok=True, status_code=getattr(response, "status_code", None)
+    )

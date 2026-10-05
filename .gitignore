@@ -33,6 +33,9 @@ ares-dashboard/coverage/
 # Runtime telemetry datasets (JSONL)
 /data/telemetry/
 
+# Runtime incident state (local SQLite prototype database)
+/data/runtime/
+
 # Logs and operating system files
 *.log
 .DS_Store

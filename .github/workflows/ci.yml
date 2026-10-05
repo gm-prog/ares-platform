@@ -29,6 +29,7 @@ jobs:
           python -m pip install -r services/anomaly_service/requirements.txt
           python -m pip install -r services/base_service/requirements.txt
           python -m pip install -r services/payment_service/requirements.txt
+          python -m pip install -r services/incident_service/requirements.txt
           python -m pip install ruff pytest
 
       - name: Run Ruff
@@ -47,3 +48,6 @@ jobs:
 
       - name: Build base service container
         run: docker build -t ares/base-service:latest services/base_service/
+
+      - name: Build incident manager container
+        run: docker build -t ares/incident-manager:latest -f services/incident_service/Dockerfile .
