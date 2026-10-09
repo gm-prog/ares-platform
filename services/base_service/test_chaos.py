@@ -849,3 +849,58 @@ def test_chaos_invalid_timezone_offsets_rejected_by_header(invalid_time):
     )
     assert response.status_code == 400, f"Expected 400 for {invalid_time}, got {response.status_code}: {response.text}"
     assert chaos_counter_value("network_delay", "success") == before
+
+
+# --- chaos timestamp whitespace and final-newline regression ----------------
+
+
+@pytest.mark.parametrize(
+    "invalid_time",
+    [
+        pytest.param("2026-10-04T12:00:00Z\n", id="trailing-newline"),
+        pytest.param("2026-10-04T12:00:00Z\r\n", id="trailing-crlf"),
+        pytest.param("2026-10-04T12:00:00Z ", id="trailing-space"),
+        pytest.param(" 2026-10-04T12:00:00Z", id="leading-space"),
+    ],
+)
+def test_chaos_whitespace_or_newline_timestamp_rejected_by_body(invalid_time):
+    """Trailing newlines, CRLF, and leading/trailing spaces must all be rejected."""
+    before = chaos_counter_value("network_delay", "success")
+    payload = {
+        "time": invalid_time,
+        "targetService": "base_service",
+        "scenario": "network_delay",
+    }
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 422, (
+        f"Expected 422 for {invalid_time!r}, got {response.status_code}: {response.text}"
+    )
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+@pytest.mark.parametrize(
+    "invalid_time",
+    [
+        pytest.param("2026-10-04T12:00:00Z\n", id="trailing-newline"),
+        pytest.param("2026-10-04T12:00:00Z\r\n", id="trailing-crlf"),
+        pytest.param("2026-10-04T12:00:00Z ", id="trailing-space"),
+        pytest.param(" 2026-10-04T12:00:00Z", id="leading-space"),
+    ],
+)
+def test_chaos_whitespace_or_newline_timestamp_rejected_by_header(invalid_time):
+    """Whitespace/newline timestamps in the header must also be rejected."""
+    before = chaos_counter_value("network_delay", "success")
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps({
+                "time": invalid_time,
+                "targetService": "base_service",
+                "scenario": "network_delay",
+            }),
+        },
+    )
+    assert response.status_code == 400, (
+        f"Expected 400 for {invalid_time!r}, got {response.status_code}: {response.text}"
+    )
+    assert chaos_counter_value("network_delay", "success") == before
