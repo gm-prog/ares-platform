@@ -13,6 +13,12 @@
 data/telemetry/
 data/runtime/
 
+# Local environment and secret files (developer credentials, API keys, tokens).
+# .gitignore does not protect the Docker build context, so these must be
+# excluded explicitly regardless of whether they are committed or untracked.
+.env
+.env.*
+
 # Dependency and tooling caches
 .venv/
 venv/

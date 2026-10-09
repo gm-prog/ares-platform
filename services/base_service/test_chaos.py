@@ -137,3 +137,321 @@ def test_resource_log_matches_log_schema():
     assert log_event["trace_id"] == "trace-test"
     assert log_event["span_id"] == "span-test"
     datetime.fromisoformat(log_event["timestamp"])
+
+
+# --- chaos header validation regression ---------------------------------------
+
+
+def test_chaos_header_valid_json_object_is_validated_and_applied(monkeypatch):
+    """A valid JSON object in the header must be validated and injected."""
+    calls = []
+
+    async def fake_latency(self, ms):
+        calls.append(ms)
+
+    monkeypatch.setattr(ChaosInjector, "inject_latency", fake_latency)
+    before = chaos_counter_value("network_delay", "success")
+
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps(valid_payload("network_delay", latencyMs=50)),
+        },
+    )
+    assert response.status_code == 200
+    assert calls == [50]
+    assert chaos_counter_value("network_delay", "success") == before + 1
+
+
+def test_chaos_header_malformed_json_returns_400():
+    response = client.get(
+        "/api/v1/resource",
+        headers={"x-ares-chaos": "not valid json"},
+    )
+    assert response.status_code == 400
+    assert "detail" in response.json()
+
+
+def test_chaos_header_null_returns_400():
+    response = client.get(
+        "/api/v1/resource",
+        headers={"x-ares-chaos": "null"},
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_header_list_returns_400():
+    response = client.get(
+        "/api/v1/resource",
+        headers={"x-ares-chaos": "[1, 2, 3]"},
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_header_string_returns_400():
+    response = client.get(
+        "/api/v1/resource",
+        headers={"x-ares-chaos": '"hello"'},
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_header_number_returns_400():
+    response = client.get(
+        "/api/v1/resource",
+        headers={"x-ares-chaos": "42"},
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_header_boolean_returns_400():
+    response = client.get(
+        "/api/v1/resource",
+        headers={"x-ares-chaos": "true"},
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_header_missing_required_field_returns_400():
+    response = client.get(
+        "/api/v1/resource",
+        headers={"x-ares-chaos": json.dumps({"scenario": "network_delay"})},
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_header_unknown_scenario_returns_400():
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps(
+                valid_payload("unknown_scenario")
+            ),
+        },
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_header_unknown_field_returns_400():
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps(
+                {**valid_payload("network_delay"), "extraField": True}
+            ),
+        },
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_header_wrong_type_for_latencyMs_returns_400():
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps(
+                valid_payload("network_delay", latencyMs="not_a_number")
+            ),
+        },
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_header_latencyMs_below_range_returns_400():
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps(
+                valid_payload("network_delay", latencyMs=-1)
+            ),
+        },
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_header_latencyMs_above_range_returns_400():
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps(
+                valid_payload("network_delay", latencyMs=10001)
+            ),
+        },
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_header_latencyMs_at_max_is_accepted(monkeypatch):
+    calls = []
+
+    async def fake_latency(self, ms):
+        calls.append(ms)
+
+    monkeypatch.setattr(ChaosInjector, "inject_latency", fake_latency)
+
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps(
+                valid_payload("network_delay", latencyMs=10000)
+            ),
+        },
+    )
+    assert response.status_code == 200
+    assert calls == [10000]
+
+
+def test_chaos_header_durationSec_below_range_returns_400():
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps(
+                valid_payload("cpu_spike", durationSec=0)
+            ),
+        },
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_header_durationSec_above_range_returns_400():
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps(
+                valid_payload("cpu_spike", durationSec=6)
+            ),
+        },
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_header_durationSec_at_max_is_accepted(monkeypatch):
+    calls = []
+
+    async def fake_spike(self, sec):
+        calls.append(sec)
+
+    monkeypatch.setattr(ChaosInjector, "inject_cpu_spike", fake_spike)
+
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps(
+                valid_payload("cpu_spike", durationSec=5)
+            ),
+        },
+    )
+    assert response.status_code == 200
+    assert calls == [5]
+
+
+def test_chaos_packetLoss_is_rejected_by_body():
+    """packetLoss was removed from the model; supplying it must be rejected."""
+    response = client.post(
+        "/api/v1/chaos/inject",
+        json=valid_payload("network_delay", packetLoss=50),
+    )
+    assert response.status_code == 422
+
+
+def test_chaos_packetLoss_is_rejected_by_header():
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps(
+                valid_payload("network_delay", packetLoss=50)
+            ),
+        },
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_unsupported_target_service_rejected_by_body():
+    response = client.post(
+        "/api/v1/chaos/inject",
+        json=valid_payload("network_delay", targetService="payment_service"),
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_unsupported_target_service_rejected_by_header():
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps(
+                valid_payload("network_delay", targetService="payment_service")
+            ),
+        },
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_latencyMs_ignored_for_pod_failure_rejected_by_body():
+    """pod_failure does not accept latencyMs; supplying it must be rejected."""
+    response = client.post(
+        "/api/v1/chaos/inject",
+        json=valid_payload("pod_failure", latencyMs=100),
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_durationSec_ignored_for_network_delay_rejected_by_body():
+    """network_delay does not accept durationSec; supplying it must be rejected."""
+    response = client.post(
+        "/api/v1/chaos/inject",
+        json=valid_payload("network_delay", durationSec=2),
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_latencyMs_ignored_for_pod_failure_rejected_by_header():
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps(
+                valid_payload("pod_failure", latencyMs=100)
+            ),
+        },
+    )
+    assert response.status_code == 400
+
+
+def test_chaos_invalid_header_does_not_increment_success_counter():
+    before = chaos_counter_value("network_delay", "success")
+    client.get(
+        "/api/v1/resource",
+        headers={"x-ares-chaos": "not json"},
+    )
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_invalid_header_does_not_invoke_injector(monkeypatch):
+    calls = []
+
+    async def fake_apply(self, payload):
+        calls.append(payload)
+        return {"status": "injected"}
+
+    monkeypatch.setattr(ChaosInjector, "apply", fake_apply)
+    client.get(
+        "/api/v1/resource",
+        headers={"x-ares-chaos": "not json"},
+    )
+    assert calls == []
+
+
+def test_chaos_boolean_latencyMs_rejected_by_body():
+    """Boolean must not be silently coerced to an integer."""
+    response = client.post(
+        "/api/v1/chaos/inject",
+        json=valid_payload("network_delay", latencyMs=True),
+    )
+    assert response.status_code == 422
+
+
+def test_chaos_float_latencyMs_rejected_by_body():
+    """Float must not be silently coerced to an integer."""
+    response = client.post(
+        "/api/v1/chaos/inject",
+        json=valid_payload("network_delay", latencyMs=1.5),
+    )
+    assert response.status_code == 422

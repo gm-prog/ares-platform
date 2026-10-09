@@ -7,7 +7,7 @@ services:
       dockerfile: services/anomaly_service/Dockerfile
     container_name: ares-anomaly-detector
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     environment:
       - PORT=8001
       - LOG_LEVEL=info
@@ -24,7 +24,7 @@ services:
       dockerfile: services/payment_service/Dockerfile
     container_name: ares-payment-target
     ports:
-      - "8002:8002"
+      - "127.0.0.1:8002:8002"
     environment:
       - PORT=8002
       - ANOMALY_SERVICE_URL=http://anomaly-detector:8001
@@ -47,7 +47,7 @@ services:
       dockerfile: services/incident_service/Dockerfile
     container_name: ares-incident-manager
     ports:
-      - "8003:8003"
+      - "127.0.0.1:8003:8003"
     environment:
       - PORT=8003
       - ARES_INCIDENT_DB_PATH=/app/data/runtime/ares.db
