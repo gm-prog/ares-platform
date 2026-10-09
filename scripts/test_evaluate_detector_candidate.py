@@ -532,6 +532,699 @@ def test_calibration_evaluation_overlap_is_invalid(tmp_path):
     assert report["independence"]["counts"]["calibration_evaluation_overlap"] >= 1
 
 
+# --- calibration source-run independence gap (regression) ----------------------
+
+
+def _build_calib_candidate_and_eval_manifests(
+    tmp_path: Path,
+    *,
+    shared_telemetry_name: str = "shared-normal.jsonl",
+    calib_candidate_subdir: str = "calib-candidates",
+    eval_telemetry_subdir: str = "eval-telemetry",
+    base: Path | None = None,
+) -> tuple[Path, Path, dict, dict]:
+    """Build paired calibration-candidate and evaluation manifests.
+
+    Both manifests share one originating telemetry file: the calibration
+    manifest records it via ``source_runs`` (because the candidate file
+    references it), and the evaluation manifest records it as a direct
+    ``source`` file. This lets tests verify that the identity comparison
+    catches the overlap even though the calibration candidate path differs.
+
+    Returns ``(calib_manifest_path, eval_manifest_path, calib_manifest, eval_manifest)``.
+    """
+    effective_base = base or tmp_path
+    telemetry_rows = [
+        observation(f"2026-10-04T09:{index:02d}+00:00", latency=10.0 + index * 0.5)
+        for index in range(6)
+    ]
+    # Write the shared telemetry file in the eval directory.
+    eval_telemetry_dir = tmp_path / eval_telemetry_subdir
+    shared_telemetry = eval_telemetry_dir / shared_telemetry_name
+    write_rows(shared_telemetry, telemetry_rows)
+    # Also add extra evaluation files so the evaluator has enough sources.
+    for extra in range(3):
+        write_rows(
+            eval_telemetry_dir / f"eval-extra-{extra + 1}.jsonl",
+            [
+                observation(
+                    f"2026-10-04T10:{extra * 10 + row:02d}+00:00",
+                    latency=11.0 + row * 0.1,
+                )
+                for row in range(6)
+            ],
+        )
+    # Build the evaluation manifest from the telemetry directory.
+    eval_manifest = build_manifest(
+        roots=[eval_telemetry_dir],
+        base=effective_base,
+        output=tmp_path / "eval.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=TEST_COMMIT,
+    )
+    write_manifest(tmp_path / "eval.json", eval_manifest)
+    # Build a calibration candidate manifest whose source_runs include the
+    # shared telemetry file.
+    portable_telemetry = str(
+        shared_telemetry.resolve().relative_to(effective_base.resolve()).as_posix()
+    )
+    candidate_dir = tmp_path / calib_candidate_subdir
+    candidate_path = candidate_dir / "normal-candidate.jsonl"
+    from scripts.prepare_training_data import PreparedRow, write_candidate
+    write_candidate(
+        candidate_path,
+        [
+            PreparedRow(
+                timestamp=row.timestamp,
+                source=portable_telemetry,
+                line_number=position,
+                features=(row.avg_latency_ms, row.error_rate_pct),
+                observation_json="{}",
+            )
+            for position, row in enumerate(telemetry_rows, 1)
+        ],
+    )
+    calib_manifest = build_manifest(
+        roots=[candidate_dir],
+        base=effective_base,
+        output=tmp_path / "calib-candidate.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=TEST_COMMIT,
+    )
+    write_manifest(tmp_path / "calib-candidate.json", calib_manifest)
+    return (
+        tmp_path / "calib-candidate.json",
+        tmp_path / "eval.json",
+        calib_manifest,
+        eval_manifest,
+    )
+
+
+def test_calibration_source_runs_overlap_evaluation_source_fails_closed(tmp_path):
+    """A calibration candidate whose source_runs overlap the evaluation source
+    must be detected even though the candidate path differs from the evaluation
+    path. The calibration identity set must include source_runs symmetrically.
+    """
+    data = scenario(tmp_path)
+    (
+        calib_manifest_path,
+        eval_manifest_path,
+        calib_manifest,
+        eval_manifest,
+    ) = _build_calib_candidate_and_eval_manifests(
+        tmp_path, base=data["base"]
+    )
+    report = run_evaluation(
+        data,
+        calibration_manifest=calib_manifest_path,
+        dataset_manifest=eval_manifest_path,
+    )
+    independence = report["independence"]
+
+    # The calibration identity set must include its source_runs.
+    assert "calibration_source_runs" in independence
+    assert independence["calibration_source_runs"]
+    assert any(
+        "shared-normal.jsonl" in run
+        for run in independence["calibration_source_runs"]
+    )
+    # The overlap must be detected via source_runs, not source paths.
+    assert independence["counts"]["calibration_evaluation_overlap"] >= 1
+    assert independence["calibration_evaluation_disjoint"] is False
+    assert independence["established"] is False
+    assert independence["status"] == "violated"
+    assert report["verdict"]["verdict"] == VERDICT_INVALID
+    assert report["verdict"]["is_superiority_evidence"] is False
+
+
+def test_reverse_calibration_source_matches_evaluation_source_runs_only(tmp_path):
+    """Genuinely distinct reverse direction: identity X appears as calibration's
+    direct ``source`` and only in evaluation's ``source_runs`` (not as an
+    evaluation direct ``source``). This tests the opposite asymmetric placement
+    from test_calibration_source_runs_overlap_evaluation_source_fails_closed
+    (where X appeared only in calibration source_runs).
+
+    The evaluation manifest is a prepared candidate manifest: its direct source
+    is the candidate file Y, and its source_runs include the originating
+    telemetry X. The calibration manifest is a telemetry manifest with X as a
+    direct source. The overlap is detected because X is in the evaluation
+    identity union (via source_runs) even though X is not an evaluation direct
+    source. The independence gate runs before observation loading, so the
+    candidate row loader's project-root resolution does not block this test.
+    """
+    data = scenario(tmp_path)
+    base = data["base"]
+
+    # Create shared telemetry file X in a dedicated directory.
+    calib_telemetry_dir = base / "reverse-calib-telemetry"
+    calib_telemetry_dir.mkdir(parents=True, exist_ok=True)
+    shared_rows = [
+        observation(f"2026-10-04T09:{index:02d}+00:00", latency=10.0 + index * 0.5)
+        for index in range(6)
+    ]
+    shared_telemetry = calib_telemetry_dir / "shared-source.jsonl"
+    write_rows(shared_telemetry, shared_rows)
+
+    # Build calibration telemetry manifest rooted at the directory containing X.
+    calib_manifest = build_manifest(
+        roots=[calib_telemetry_dir],
+        base=base,
+        output=tmp_path / "reverse-calib.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=TEST_COMMIT,
+    )
+    write_manifest(tmp_path / "reverse-calib.json", calib_manifest)
+
+    # Build an evaluation candidate manifest whose candidate file references X
+    # via source_runs. The candidate file Y is the direct evaluation source.
+    portable_telemetry = str(
+        shared_telemetry.resolve().relative_to(base.resolve()).as_posix()
+    )
+    eval_candidate_dir = base / "reverse-eval-candidates"
+    eval_candidate_path = eval_candidate_dir / "eval-candidate.jsonl"
+    from scripts.prepare_training_data import PreparedRow, write_candidate
+    write_candidate(
+        eval_candidate_path,
+        [
+            PreparedRow(
+                timestamp=row.timestamp,
+                source=portable_telemetry,
+                line_number=position,
+                features=(row.avg_latency_ms, row.error_rate_pct),
+                observation_json="{}",
+            )
+            for position, row in enumerate(shared_rows, 1)
+        ],
+    )
+    eval_manifest = build_manifest(
+        roots=[eval_candidate_dir],
+        base=base,
+        output=tmp_path / "reverse-eval.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=TEST_COMMIT,
+    )
+    write_manifest(tmp_path / "reverse-eval.json", eval_manifest)
+
+    # Prove the fixture represents the intended asymmetric placement.
+    eval_sources = [str(e["source"]) for e in eval_manifest["source_files"]]
+    eval_runs = [
+        str(run) for e in eval_manifest["source_files"] for run in e["source_runs"]
+    ]
+    calib_sources = [str(e["source"]) for e in calib_manifest["source_files"]]
+
+    # X is in calibration direct sources.
+    assert any("shared-source.jsonl" in s for s in calib_sources)
+    # X is in evaluation source_runs.
+    assert any("shared-source.jsonl" in r for r in eval_runs)
+    # X is NOT in evaluation direct sources (only the candidate file is).
+    assert not any("shared-source.jsonl" in s for s in eval_sources)
+    assert any("eval-candidate" in s for s in eval_sources)
+
+    report = run_evaluation(
+        data,
+        calibration_manifest=tmp_path / "reverse-calib.json",
+        dataset_manifest=tmp_path / "reverse-eval.json",
+    )
+    independence = report["independence"]
+
+    # The overlap must be detected.
+    assert independence["counts"]["calibration_evaluation_overlap"] >= 1
+    assert independence["calibration_evaluation_disjoint"] is False
+    assert independence["established"] is False
+    assert independence["status"] == "violated"
+    assert report["verdict"]["verdict"] == VERDICT_INVALID
+    assert report["verdict"]["is_superiority_evidence"] is False
+    # No scoring occurred.
+    assert report["model_quality_comparison"]["computed"] is False
+    assert report["runtime_policy_replay"]["computed"] is False
+    assert report["per_source_results"] == {}
+    # The invalid-comparison reason identifies calibration/evaluation overlap.
+    reasons = report["model_quality_comparison"]["independence_failure_reasons"]
+    assert any("calibration and evaluation" in r for r in reasons)
+
+
+def test_calibration_identity_union_catches_overlap_via_source_runs(tmp_path):
+    """The calibration identity union (sources ∪ source_runs) must be exactly
+    what is compared against evaluation identity. Verify that the reported
+    identity values match the actual set compared, including a value that
+    appears only in source_runs (not as a direct source).
+    """
+    data = scenario(tmp_path)
+    (
+        calib_manifest_path,
+        eval_manifest_path,
+        calib_manifest,
+        eval_manifest,
+    ) = _build_calib_candidate_and_eval_manifests(
+        tmp_path, base=data["base"]
+    )
+    # The calibration manifest is a candidate: its direct source is the
+    # candidate file, and its source_runs include the shared telemetry.
+    calib_sources = [str(e["source"]) for e in calib_manifest["source_files"]]
+    calib_runs = [
+        str(run) for e in calib_manifest["source_files"] for run in e["source_runs"]
+    ]
+    # The candidate file is the direct source; the telemetry is only in source_runs.
+    assert any("normal-candidate" in s for s in calib_sources)
+    assert not any("shared-normal" in s for s in calib_sources)
+    assert any("shared-normal" in r for r in calib_runs)
+    report = run_evaluation(
+        data,
+        calibration_manifest=calib_manifest_path,
+        dataset_manifest=eval_manifest_path,
+    )
+    independence = report["independence"]
+
+    # The calibration identity values must be the union of sources and source_runs.
+    expected_values = sorted(set(calib_sources) | set(calib_runs))
+    assert independence["calibration_identity_values"] == expected_values
+    # The value that appears only in source_runs must be in the identity set.
+    shared_run = next(r for r in calib_runs if "shared-normal" in r)
+    assert shared_run in independence["calibration_identity_values"]
+    assert shared_run not in independence["calibration_sources"]
+    # Overlap detected via this identity.
+    assert independence["counts"]["calibration_evaluation_overlap"] >= 1
+    assert independence["calibration_evaluation_disjoint"] is False
+    assert independence["established"] is False
+    assert independence["status"] == "violated"
+    assert report["verdict"]["verdict"] == VERDICT_INVALID
+    assert report["verdict"]["is_superiority_evidence"] is False
+
+
+def test_no_observation_scoring_after_known_calibration_overlap(tmp_path, monkeypatch):
+    """An invalid overlap must exit before loading or scoring any observation.
+
+    All reachable observation-loading, model-scoring, threshold-computation,
+    and runtime-policy replay entry points are guarded with sentinels that
+    record and raise on invocation.
+    """
+    data = scenario(tmp_path)
+    (
+        calib_manifest_path,
+        eval_manifest_path,
+        _calib_manifest,
+        _eval_manifest,
+    ) = _build_calib_candidate_and_eval_manifests(
+        tmp_path, base=data["base"]
+    )
+    forbidden_calls: list[str] = []
+
+    def make_sentinel(name):
+        def sentinel(*args, **kwargs):
+            forbidden_calls.append(name)
+            raise AssertionError(f"{name} must not run on invalid independence")
+        return sentinel
+
+    # Guard all observation-loading entry points.
+    monkeypatch.setattr(training, "load_normal_rows", make_sentinel("load_normal_rows"))
+    monkeypatch.setattr(training, "load_phase_rows", make_sentinel("load_phase_rows"))
+    # Guard all scoring/threshold entry points.
+    monkeypatch.setattr(training, "runtime_errors", make_sentinel("runtime_errors"))
+    monkeypatch.setattr(training, "mean_baseline_errors", make_sentinel("mean_baseline_errors"))
+    monkeypatch.setattr(training, "training_threshold", make_sentinel("training_threshold"))
+    # Guard runtime-policy replay entry points in the evaluator module.
+    import scripts.evaluate_detector_candidate as evaluator_module
+    monkeypatch.setattr(evaluator_module, "_candidate_replay", make_sentinel("_candidate_replay"))
+    monkeypatch.setattr(evaluator_module, "_baseline_replay", make_sentinel("_baseline_replay"))
+    # Guard calibration row loading.
+    monkeypatch.setattr(evaluator_module, "_load_calibration_rows", make_sentinel("_load_calibration_rows"))
+    monkeypatch.setattr(evaluator_module, "_load_stream_rows", make_sentinel("_load_stream_rows"))
+
+    report = run_evaluation(
+        data,
+        calibration_manifest=calib_manifest_path,
+        dataset_manifest=eval_manifest_path,
+    )
+
+    assert report["verdict"]["verdict"] == VERDICT_INVALID
+    assert report["model_quality_comparison"]["computed"] is False
+    assert report["runtime_policy_replay"]["computed"] is False
+    assert report["per_source_results"] == {}
+    assert forbidden_calls == []
+
+
+def test_ambiguous_basename_via_calibration_source_runs_fails_closed(tmp_path):
+    """A basename-only match via calibration source_runs must be reported as
+    ambiguous and must produce violated status, not disjoint."""
+    data = scenario(tmp_path)
+    # Build evaluation and calibration where the calibration candidate's
+    # source_runs reference a file with the same basename as an evaluation
+    # source but in a different directory.
+    eval_telemetry_dir = data["base"] / "eval-telem"
+    eval_telemetry_dir.mkdir(parents=True, exist_ok=True)
+    eval_rows = [
+        observation(f"2026-10-04T09:{index:02d}+00:00", latency=10.0 + index * 0.5)
+        for index in range(6)
+    ]
+    write_rows(eval_telemetry_dir / "normal-shared.jsonl", eval_rows)
+    for extra in range(3):
+        write_rows(
+            eval_telemetry_dir / f"eval-extra-{extra + 1}.jsonl",
+            [
+                observation(
+                    f"2026-10-04T10:{extra * 10 + row:02d}+00:00",
+                    latency=11.0 + row * 0.1,
+                )
+                for row in range(6)
+            ],
+        )
+    eval_manifest = build_manifest(
+        roots=[eval_telemetry_dir],
+        base=data["base"],
+        output=tmp_path / "eval.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=TEST_COMMIT,
+    )
+    write_manifest(tmp_path / "eval.json", eval_manifest)
+    # Calibration candidate references a mirror file with the same basename.
+    mirror = data["base"] / "mirror-calib"
+    mirror.mkdir(parents=True, exist_ok=True)
+    mirror_telemetry = mirror / "normal-shared.jsonl"
+    import shutil
+    shutil.copy2(eval_telemetry_dir / "normal-shared.jsonl", mirror_telemetry)
+    from scripts.prepare_training_data import PreparedRow, write_candidate
+    portable = str(mirror_telemetry.resolve().relative_to(data["base"].resolve()).as_posix())
+    candidate_path = data["base"] / "calib-ambiguous-cand" / "normal.jsonl"
+    write_candidate(
+        candidate_path,
+        [
+            PreparedRow(
+                timestamp=row.timestamp,
+                source=portable,
+                line_number=position,
+                features=(row.avg_latency_ms, row.error_rate_pct),
+                observation_json="{}",
+            )
+            for position, row in enumerate(eval_rows, 1)
+        ],
+    )
+    calib_manifest = build_manifest(
+        roots=[data["base"] / "calib-ambiguous-cand"],
+        base=data["base"],
+        output=tmp_path / "calib.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=TEST_COMMIT,
+    )
+    write_manifest(tmp_path / "calib.json", calib_manifest)
+    report = run_evaluation(
+        data,
+        calibration_manifest=tmp_path / "calib.json",
+        dataset_manifest=tmp_path / "eval.json",
+    )
+    independence = report["independence"]
+
+    # The basename match must be detected as ambiguous.
+    assert independence["ambiguous_matches"]["calibration_evaluation"]
+    assert independence["calibration_evaluation_disjoint"] is False
+    assert independence["established"] is False
+    assert independence["status"] == "violated"
+    assert report["verdict"]["verdict"] == VERDICT_INVALID
+    assert report["model_quality_comparison"]["computed"] is False
+
+
+def test_disjoint_telemetry_manifests_establish_independence(tmp_path):
+    """Disjoint calibration and evaluation telemetry manifests must establish
+    independence and proceed to scoring. This is the standard positive path:
+    both manifests are telemetry (source = source_runs for telemetry files).
+
+    Note: calibration via prepared candidate manifests is not supported by the
+    evaluator's data-loading path (Phase 0.21 ``load_candidates`` resolves
+    source telemetry against the project root, not the dataset base), so the
+    strongest legitimate positive path uses telemetry manifests for both roles.
+    """
+    data = scenario(tmp_path)
+    report = run_evaluation(data)
+    independence = report["independence"]
+
+    # Standard scenario: calibration and evaluation are disjoint telemetry.
+    assert independence["established"] is True
+    assert independence["status"] == "established"
+    assert independence["calibration_evaluation_disjoint"] is True
+    assert independence["training_evaluation_disjoint"] is True
+    assert independence["counts"]["calibration_evaluation_overlap"] == 0
+    assert not independence["ambiguous_matches"]["calibration_evaluation"]
+    assert not independence["ambiguous_matches"]["training_evaluation"]
+    # Identity fields are present and correct.
+    assert "calibration_source_runs" in independence
+    assert "calibration_identity_values" in independence
+    assert "calibration_identity_scope" in independence
+    assert independence["calibration_identity_scope"] == (
+        "recorded source files and recorded source/run identities"
+    )
+    assert "calibration_source_runs" in independence["counts"]
+    # The calibration identity values include both sources and source_runs.
+    calib_values = independence["calibration_identity_values"]
+    for source in independence["calibration_sources"]:
+        assert source in calib_values
+    for run in independence["calibration_source_runs"]:
+        assert run in calib_values
+    assert report["verdict"]["verdict"] != VERDICT_INVALID
+    assert report["model_quality_comparison"]["computed"] is True
+
+
+def test_expected_training_calibration_overlap_remains_non_fatal(tmp_path):
+    """Training/calibration overlap is reported transparently but must not, by
+    itself, invalidate an otherwise valid independent evaluation."""
+    data = scenario(tmp_path)
+    # The artifact is trained on the calibration data, so training sources
+    # and calibration sources overlap. The evaluation (holdout) data is disjoint.
+    report = run_evaluation(data)
+    independence = report["independence"]
+
+    # Training/calibration overlap is expected and positively detected.
+    assert independence["counts"]["training_calibration_overlap"] >= 1
+    assert independence["overlap"]["training_calibration"]
+    # The overlapping identity is present in both sets.
+    overlap_entry = independence["overlap"]["training_calibration"][0]
+    assert overlap_entry["left"] in independence["training_sources"]
+    # But the evaluation must still be valid since calibration/evaluation are
+    # disjoint and training/evaluation are disjoint.
+    assert independence["established"] is True
+    assert independence["status"] == "established"
+    assert independence["training_evaluation_disjoint"] is True
+    assert independence["calibration_evaluation_disjoint"] is True
+    assert report["verdict"]["verdict"] != VERDICT_INVALID
+    assert report["model_quality_comparison"]["computed"] is True
+
+
+def test_repeated_run_produces_identical_report(tmp_path):
+    """Repeated evaluation on unchanged inputs must produce byte-identical
+    identity sets, overlap lists, counts, status, and verdict."""
+    data = scenario(tmp_path)
+    report1 = run_evaluation(data)
+    report2 = run_evaluation(data)
+    independence1 = report1["independence"]
+    independence2 = report2["independence"]
+
+    assert independence1["calibration_sources"] == independence2["calibration_sources"]
+    assert independence1["calibration_source_runs"] == independence2["calibration_source_runs"]
+    assert independence1["calibration_identity_values"] == independence2["calibration_identity_values"]
+    assert independence1["evaluation_sources"] == independence2["evaluation_sources"]
+    assert independence1["evaluation_source_runs"] == independence2["evaluation_source_runs"]
+    assert independence1["evaluation_identity_values"] == independence2["evaluation_identity_values"]
+    assert independence1["status"] == independence2["status"]
+    assert independence1["established"] == independence2["established"]
+    assert independence1["counts"] == independence2["counts"]
+    assert report1["verdict"]["verdict"] == report2["verdict"]["verdict"]
+
+
+def test_identity_sets_are_sorted_and_deduplicated(tmp_path):
+    """Identity helper inputs that are permutations or contain duplicates must
+    produce the same sorted, deduplicated identity set."""
+    from scripts.evaluate_detector_candidate import _identity_table, _compare_identity_sets
+
+    base = tmp_path
+    # Two equivalent value sets in different order with a duplicate.
+    values_a = ["b/file.jsonl", "a/file.jsonl", "b/file.jsonl"]
+    values_b = ["a/file.jsonl", "b/file.jsonl"]
+    table_a = _identity_table(values_a, base)
+    table_b = _identity_table(values_b, base)
+    # The tables must have the same keys after deduplication.
+    assert sorted(table_a.keys()) == sorted(table_b.keys())
+    # Comparing either against the same right side must yield the same result.
+    right = _identity_table(["a/file.jsonl", "c/file.jsonl"], base)
+    result_a = _compare_identity_sets(table_a, right)
+    result_b = _compare_identity_sets(table_b, right)
+    assert result_a == result_b
+
+
+def test_report_semantics_consistency_for_exact_overlap(tmp_path):
+    """Internal consistency for exact calibration/evaluation overlap:
+    established, status, disjoint, counts, and verdict must agree.
+    """
+    data = scenario(tmp_path)
+    report_overlap = run_evaluation(data, calibration_manifest=data["holdout_manifest"])
+    ind = report_overlap["independence"]
+    assert ind["established"] is False
+    assert ind["status"] == "violated"
+    assert ind["calibration_evaluation_disjoint"] is False
+    assert ind["counts"]["calibration_evaluation_overlap"] >= 1
+    assert report_overlap["verdict"]["verdict"] == VERDICT_INVALID
+    assert report_overlap["model_quality_comparison"]["computed"] is False
+    # The invalid-comparison reason must identify calibration/evaluation overlap.
+    reasons = report_overlap["model_quality_comparison"]["independence_failure_reasons"]
+    assert any("calibration and evaluation" in r for r in reasons)
+    # The reason must NOT misattribute this to training/evaluation overlap.
+    assert not any("training and evaluation" in r for r in reasons)
+
+
+def test_report_semantics_consistency_for_disjoint(tmp_path):
+    """Internal consistency for a normal disjoint evaluation."""
+    data = scenario(tmp_path)
+    report_disjoint = run_evaluation(data)
+    ind2 = report_disjoint["independence"]
+    assert ind2["established"] is True
+    assert ind2["status"] == "established"
+    assert ind2["calibration_evaluation_disjoint"] is True
+    assert ind2["counts"]["calibration_evaluation_overlap"] == 0
+    assert not ind2["ambiguous_matches"]["calibration_evaluation"]
+    assert report_disjoint["model_quality_comparison"]["computed"] is True
+
+
+def test_report_semantics_consistency_for_missing_provenance(tmp_path):
+    """Internal consistency when training provenance is missing/unusable:
+    status must be 'unestablished', not 'violated'."""
+    data = scenario(tmp_path)
+    artifact = artifact_with_training_sources(data, remove=True)
+    report = run_evaluation(data, artifact_manifest=artifact)
+    ind = report["independence"]
+    assert ind["training_source_provenance"]["valid"] is False
+    assert ind["established"] is False
+    assert ind["status"] == "unestablished"
+    assert report["verdict"]["verdict"] == VERDICT_INVALID
+    assert report["model_quality_comparison"]["computed"] is False
+    # The invalid-comparison reason must identify provenance, not overlap.
+    reasons = report["model_quality_comparison"]["independence_failure_reasons"]
+    assert any("provenance" in r for r in reasons)
+    # Must NOT claim an exact overlap when provenance is unusable.
+    assert not any("exact overlap" in r for r in reasons)
+
+
+def test_invalid_reason_distinguishes_training_vs_calibration_overlap(tmp_path):
+    """Training/evaluation overlap and calibration/evaluation overlap must
+    produce distinct invalid-comparison reasons."""
+    data = scenario(tmp_path)
+    # Training/evaluation overlap
+    overlapping = [entry["source"] for entry in data["holdout"]["source_files"]]
+    artifact = artifact_with_training_sources(data, value=overlapping)
+    report_te = run_evaluation(data, artifact_manifest=artifact)
+    reasons_te = report_te["model_quality_comparison"]["independence_failure_reasons"]
+    assert any("training and evaluation" in r for r in reasons_te)
+    assert not any("calibration and evaluation" in r for r in reasons_te)
+
+    # Calibration/evaluation overlap
+    report_ce = run_evaluation(data, calibration_manifest=data["holdout_manifest"])
+    reasons_ce = report_ce["model_quality_comparison"]["independence_failure_reasons"]
+    assert any("calibration and evaluation" in r for r in reasons_ce)
+    assert not any("training and evaluation" in r for r in reasons_ce)
+
+
+def test_calibration_evaluation_ambiguous_disjoint_is_false(tmp_path):
+    """When calibration/evaluation has only an ambiguous basename match,
+    disjoint must be False (not merely exact-overlap-based)."""
+    data = scenario(tmp_path)
+    # Create a calibration manifest with a file whose basename matches an
+    # evaluation file but is in a different directory.
+    mirror = data["base"] / "mirror-disjoint-check"
+    mirror.mkdir(parents=True, exist_ok=True)
+    holdout_source = data["base"] / "holdout" / "holdout-normal-1.jsonl"
+    mirror_telemetry = mirror / holdout_source.name
+    import shutil
+    shutil.copy2(holdout_source, mirror_telemetry)
+    # Build a calibration manifest rooted at the mirror directory.
+    calib_manifest = build_manifest_file(
+        mirror, "calib-ambiguous-disjoint", base=data["base"]
+    )
+    calib_manifest["_base"] = str(data["base"])
+    calib_manifest_path = data["base"] / "calib-ambiguous-disjoint.json"
+    report = run_evaluation(data, calibration_manifest=calib_manifest_path)
+    ind = report["independence"]
+
+    # No exact overlap but ambiguous match exists.
+    assert ind["counts"]["calibration_evaluation_overlap"] == 0
+    assert ind["ambiguous_matches"]["calibration_evaluation"]
+    # Disjoint must be False because ambiguous match exists.
+    assert ind["calibration_evaluation_disjoint"] is False
+    # Status must be violated, not unestablished.
+    assert ind["status"] == "violated"
+    assert ind["established"] is False
+
+
+def test_training_evaluation_disjoint_also_accounts_for_ambiguity(tmp_path):
+    """training_evaluation_disjoint must also be False for ambiguous matches."""
+    data = scenario(tmp_path)
+    mirror = data["base"] / "mirror-train-ambig"
+    mirror.mkdir(parents=True, exist_ok=True)
+    holdout_source = data["base"] / "holdout" / "holdout-normal-1.jsonl"
+    mirror_telemetry = mirror / holdout_source.name
+    import shutil
+    shutil.copy2(holdout_source, mirror_telemetry)
+    artifact = build_artifact(
+        data["base"],
+        {**data["calibration"], "_base": str(data["base"])},
+        name="artifact-train-ambig",
+        training_sources=[f"mirror-train-ambig/{holdout_source.name}"],
+    )
+    report = run_evaluation(data, artifact_manifest=artifact)
+    ind = report["independence"]
+
+    assert ind["ambiguous_matches"]["training_evaluation"]
+    assert ind["training_evaluation_disjoint"] is False
+    assert ind["status"] == "violated"
+
+
+def test_calibration_identity_scope_includes_source_runs(tmp_path):
+    """The report must expose calibration source_runs, identity_values, and
+    identity_scope. The identity_values must be the exact union used for
+    comparison, deterministically sorted and deduplicated."""
+    data = scenario(tmp_path)
+    report = run_evaluation(data)
+    ind = report["independence"]
+
+    assert "calibration_source_runs" in ind
+    assert "calibration_identity_values" in ind
+    assert "calibration_identity_scope" in ind
+    assert ind["calibration_identity_scope"] == (
+        "recorded source files and recorded source/run identities"
+    )
+    assert "calibration_source_runs" in ind["counts"]
+    # identity_values is the exact union of sources and source_runs.
+    expected = sorted(set(ind["calibration_sources"]) | set(ind["calibration_source_runs"]))
+    assert ind["calibration_identity_values"] == expected
+    # Same for evaluation.
+    assert "evaluation_identity_values" in ind
+    expected_eval = sorted(set(ind["evaluation_sources"]) | set(ind["evaluation_source_runs"]))
+    assert ind["evaluation_identity_values"] == expected_eval
+
+
+def test_calibration_identity_values_include_source_runs_only_value(tmp_path):
+    """When a value appears only in source_runs (not as a direct source),
+    it must still be in calibration_identity_values."""
+    data = scenario(tmp_path)
+    (
+        calib_manifest_path,
+        eval_manifest_path,
+        calib_manifest,
+        _eval_manifest,
+    ) = _build_calib_candidate_and_eval_manifests(
+        tmp_path, base=data["base"]
+    )
+    report = run_evaluation(
+        data,
+        calibration_manifest=calib_manifest_path,
+        dataset_manifest=eval_manifest_path,
+    )
+    ind = report["independence"]
+    # The shared telemetry appears only in calibration source_runs.
+    calib_sources = [str(e["source"]) for e in calib_manifest["source_files"]]
+    calib_runs = [
+        str(run) for e in calib_manifest["source_files"] for run in e["source_runs"]
+    ]
+    shared_run = next(r for r in calib_runs if "shared-normal" in r)
+    assert shared_run not in calib_sources
+    assert shared_run in ind["calibration_identity_values"]
+
+
 def test_ambiguous_basename_match_fails_closed(tmp_path):
     data = scenario(tmp_path)
     # Same file name, different directory: the identity cannot be proven disjoint.

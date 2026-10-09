@@ -826,6 +826,36 @@ def _verdict(
                 f"usable ({provenance_check.get('category')}), so independence "
                 "cannot be established and nothing was scored"
             )
+        elif overlap := independence.get("overlap") or {}:
+            if overlap.get("training_evaluation"):
+                reasons.append(
+                    "exact overlap between training and evaluation source/run "
+                    f"identities (status: {independence['status']})"
+                )
+            if overlap.get("calibration_evaluation"):
+                reasons.append(
+                    "exact overlap between calibration and evaluation source/run "
+                    f"identities (status: {independence['status']})"
+                )
+            ambiguous = independence.get("ambiguous_matches") or {}
+            if ambiguous.get("training_evaluation"):
+                reasons.append(
+                    "ambiguous basename-only match between training and evaluation "
+                    f"identities (status: {independence['status']})"
+                )
+            if ambiguous.get("calibration_evaluation"):
+                reasons.append(
+                    "ambiguous basename-only match between calibration and evaluation "
+                    f"identities (status: {independence['status']})"
+                )
+            if not any(
+                overlap.get(key) or ambiguous.get(key)
+                for key in ("training_evaluation", "calibration_evaluation")
+            ):
+                reasons.append(
+                    "independence between the artifact's training sources and the "
+                    f"evaluation sources is not established ({independence['status']})"
+                )
         else:
             reasons.append(
                 "independence between the artifact's training sources and the "
@@ -931,6 +961,53 @@ def _empty_report(
             "promotion_status_of_evaluated_artifact": None,
         },
     }
+
+
+def _independence_failure_reasons(independence: dict[str, Any]) -> list[str]:
+    """Stable-order list of specific independence conditions that failed.
+
+    Each entry identifies one concrete reason the independence gate refused
+    scoring. Conditions are reported in a fixed order so the list is
+    deterministic: provenance usability first, then exact/ambiguous
+    training/evaluation, then exact/ambiguous calibration/evaluation.
+    """
+    reasons: list[str] = []
+    provenance = independence.get("training_source_provenance") or {}
+    if provenance.get("valid") is False:
+        reasons.append(
+            f"training source provenance is not usable ({provenance.get('category', 'unknown')})"
+        )
+    elif not independence.get("training_sources_recorded"):
+        reasons.append("no training sources were recorded in the artifact manifest")
+    overlap = independence.get("overlap") or {}
+    ambiguous = independence.get("ambiguous_matches") or {}
+    if overlap.get("training_evaluation"):
+        reasons.append(
+            "exact overlap between training and evaluation source/run identities"
+        )
+    if ambiguous.get("training_evaluation"):
+        reasons.append(
+            "ambiguous basename-only match between training and evaluation identities"
+        )
+    if overlap.get("calibration_evaluation"):
+        reasons.append(
+            "exact overlap between calibration and evaluation source/run identities"
+        )
+    if ambiguous.get("calibration_evaluation"):
+        reasons.append(
+            "ambiguous basename-only match between calibration and evaluation identities"
+        )
+    if not reasons:
+        reasons.append("independence could not be established")
+    return reasons
+
+
+def _independence_failure_text(reasons: list[str]) -> str:
+    """Human-readable summary of specific independence failures."""
+    if len(reasons) == 1:
+        return f"independence is not established: {reasons[0]}"
+    joined = "; ".join(reasons)
+    return f"independence is not established: {joined}"
 
 
 def evaluate_candidate(
@@ -1072,9 +1149,21 @@ def evaluate_candidate(
     calibration_sources = [
         str(entry["source"]) for entry in calibration["source_files"]
     ]
+    calibration_runs = sorted(
+        {
+            str(run)
+            for entry in calibration["source_files"]
+            for run in entry["source_runs"]
+        }
+    )
+    # Calibration identity is symmetric with evaluation identity: the union of
+    # recorded source-file paths and recorded source/run identities. A prepared
+    # candidate manifest may record the originating telemetry file only as a
+    # source/run, so omitting source_runs would let a shared lineage slip past.
+    calibration_identity_values = sorted(set(calibration_sources) | set(calibration_runs))
     training_table = _identity_table(training_sources, base)
     evaluation_table = _identity_table(evaluation_identity_values, base)
-    calibration_table = _identity_table(calibration_sources, base)
+    calibration_table = _identity_table(calibration_identity_values, base)
     training_vs_evaluation = _compare_identity_sets(training_table, evaluation_table)
     calibration_vs_evaluation = _compare_identity_sets(calibration_table, evaluation_table)
     training_vs_calibration = _compare_identity_sets(training_table, calibration_table)
@@ -1128,28 +1217,46 @@ def evaluate_candidate(
         "training_source_provenance": training_source_provenance,
         "evaluation_sources": sorted(evaluation_sources),
         "evaluation_source_runs": evaluation_runs,
+        "evaluation_identity_values": evaluation_identity_values,
         "evaluation_identity_scope": (
             "recorded source files and recorded source/run identities"
         ),
         "calibration_sources": sorted(calibration_sources),
+        "calibration_source_runs": calibration_runs,
+        "calibration_identity_values": calibration_identity_values,
+        "calibration_identity_scope": (
+            "recorded source files and recorded source/run identities"
+        ),
         "counts": {
             "training_sources": len(training_sources),
             "evaluation_sources": len(evaluation_sources),
             "evaluation_source_runs": len(evaluation_runs),
             "calibration_sources": len(calibration_sources),
+            "calibration_source_runs": len(calibration_runs),
             "training_evaluation_overlap": len(overlap["training_evaluation"]),
             "calibration_evaluation_overlap": len(overlap["calibration_evaluation"]),
             "training_calibration_overlap": len(overlap["training_calibration"]),
         },
         "overlap": overlap,
         "ambiguous_matches": ambiguous,
-        "training_evaluation_disjoint": not overlap["training_evaluation"],
-        "calibration_evaluation_disjoint": not overlap["calibration_evaluation"],
+        "training_evaluation_disjoint": (
+            not overlap["training_evaluation"]
+            and not ambiguous["training_evaluation"]
+        ),
+        "calibration_evaluation_disjoint": (
+            not overlap["calibration_evaluation"]
+            and not ambiguous["calibration_evaluation"]
+        ),
         "established": established,
         "status": (
             "established"
             if established
-            else ("violated" if (overlap["training_evaluation"] or ambiguous["training_evaluation"]) else "unestablished")
+            else ("violated" if (
+                overlap["training_evaluation"]
+                or ambiguous["training_evaluation"]
+                or overlap["calibration_evaluation"]
+                or ambiguous["calibration_evaluation"]
+            ) else "unestablished")
         ),
         "notes": notes,
     }
@@ -1168,19 +1275,20 @@ def evaluate_candidate(
         # Refusal path: no observation is loaded and nothing is scored, so an
         # invalid evaluation can never smuggle a comparison result. An explicit
         # invalid record is still written so the refusal is auditable.
+        independence_failure_reasons = _independence_failure_reasons(independence)
+        reason_text = _independence_failure_text(independence_failure_reasons)
         report["model_quality_comparison"] = {
             "computed": False,
             "comparison_validity": "not_computed",
-            "reason": (
-                "independence between the artifact's training sources and the "
-                "evaluation sources is not established"
-            ),
+            "reason": reason_text,
+            "independence_failure_reasons": independence_failure_reasons,
         }
         report["runtime_policy_replay"] = {
             "computed": False,
             "comparison_validity": "not_computed",
             "is_superiority_evidence": False,
-            "reason": report["model_quality_comparison"]["reason"],
+            "reason": reason_text,
+            "independence_failure_reasons": independence_failure_reasons,
         }
         report["per_source_results"] = {}
         report["evaluation_repetition"] = {
@@ -1685,6 +1793,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"{independence['counts']['training_evaluation_overlap']}"
     )
     lines.append(
+        f"- calibration source/run(s): "
+        f"{independence['counts']['calibration_sources']} files, "
+        f"{independence['counts']['calibration_source_runs']} recorded source/run identities"
+    )
+    lines.append(
         f"- calibration vs evaluation overlap: "
         f"{independence['counts']['calibration_evaluation_overlap']}"
     )
@@ -1701,6 +1814,10 @@ def render_markdown(report: dict[str, Any]) -> str:
         "recorded source/run identities"
     )
     lines.append(
+        "- calibration identities compared: recorded source files **and** "
+        "recorded source/run identities"
+    )
+    lines.append(
         "- recorded provenance is evidence for this check, not cryptographic "
         "proof of historical training-data usage"
     )
@@ -1714,6 +1831,23 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("")
     for source in independence["evaluation_sources"]:
         lines.append(f"- `{source}`")
+    if independence.get("evaluation_source_runs"):
+        lines.append("")
+        lines.append("**Recorded source/run identities:**")
+        lines.append("")
+        for run in independence["evaluation_source_runs"]:
+            lines.append(f"- `{run}`")
+    lines.append("")
+    lines.append("### Calibration source/run identities")
+    lines.append("")
+    for source in independence["calibration_sources"]:
+        lines.append(f"- `{source}`")
+    if independence.get("calibration_source_runs"):
+        lines.append("")
+        lines.append("**Recorded source/run identities:**")
+        lines.append("")
+        for run in independence["calibration_source_runs"]:
+            lines.append(f"- `{run}`")
     lines.append("")
     lines.append("## Methodology")
     lines.append("")
