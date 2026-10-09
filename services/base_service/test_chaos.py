@@ -576,3 +576,105 @@ def test_chaos_naive_timestamp_via_header_is_rejected():
     )
     assert response.status_code == 400
     assert chaos_counter_value("network_delay", "success") == before
+
+
+# --- chaos timestamp type enforcement -----------------------------------------
+
+
+def test_chaos_numeric_unix_timestamp_rejected_by_body():
+    """A numeric Unix timestamp must be rejected per the RFC 3339 string contract."""
+    before = chaos_counter_value("network_delay", "success")
+    payload = {
+        "time": 1696420800,
+        "targetService": "base_service",
+        "scenario": "network_delay",
+    }
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 422
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_numeric_unix_timestamp_rejected_by_header():
+    """A numeric Unix timestamp in the header must also be rejected."""
+    before = chaos_counter_value("network_delay", "success")
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps({
+                "time": 1696420800,
+                "targetService": "base_service",
+                "scenario": "network_delay",
+            }),
+        },
+    )
+    assert response.status_code == 400
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_numeric_string_timestamp_rejected_by_body():
+    """A numeric string like '1696420800' must be rejected (not a valid RFC 3339 string)."""
+    before = chaos_counter_value("network_delay", "success")
+    payload = {
+        "time": "1696420800",
+        "targetService": "base_service",
+        "scenario": "network_delay",
+    }
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 422
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_numeric_string_timestamp_rejected_by_header():
+    """A numeric string in the header must also be rejected."""
+    before = chaos_counter_value("network_delay", "success")
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps({
+                "time": "1696420800",
+                "targetService": "base_service",
+                "scenario": "network_delay",
+            }),
+        },
+    )
+    assert response.status_code == 400
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_float_timestamp_rejected_by_body():
+    """A floating-point Unix timestamp must be rejected."""
+    before = chaos_counter_value("network_delay", "success")
+    payload = {
+        "time": 1696420800.5,
+        "targetService": "base_service",
+        "scenario": "network_delay",
+    }
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 422
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_null_timestamp_rejected_by_body():
+    """A null timestamp must be rejected."""
+    before = chaos_counter_value("network_delay", "success")
+    payload = {
+        "time": None,
+        "targetService": "base_service",
+        "scenario": "network_delay",
+    }
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 422
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_boolean_timestamp_rejected_by_body():
+    """A boolean timestamp must be rejected."""
+    before = chaos_counter_value("network_delay", "success")
+    payload = {
+        "time": True,
+        "targetService": "base_service",
+        "scenario": "network_delay",
+    }
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 422
+    assert chaos_counter_value("network_delay", "success") == before

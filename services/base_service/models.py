@@ -1,6 +1,7 @@
+from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 #: Chaos parameter bounds. These are finite, documented, and local-prototype
 #: safe: they prevent accidental or malicious long sleeps and CPU spins.
@@ -31,7 +32,7 @@ SCENARIO_PARAMETERS: dict[str, frozenset[str]] = {
 class ChaosPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    time: AwareDatetime
+    time: str
     targetService: str = Field(
         min_length=1, max_length=CHAOS_TARGET_SERVICE_MAX_LENGTH
     )
@@ -48,3 +49,31 @@ class ChaosPayload(BaseModel):
     latencyMs: Optional[StrictInt] = Field(
         default=None, ge=CHAOS_LATENCY_MS_MIN, le=CHAOS_LATENCY_MS_MAX
     )
+
+    @field_validator("time", mode="before")
+    @classmethod
+    def _validate_time_is_rfc3339_with_timezone(cls, value: object) -> str:
+        """Enforce that ``time`` is an RFC 3339 date-time string with timezone.
+
+        The JSON Schema declares ``time`` as ``{"type": "string", "format": "date-time"}``.
+        This validator rejects numeric Unix timestamps, numeric strings,
+        timezone-naive values, and malformed strings that Pydantic's default
+        datetime coercion would otherwise accept.
+        """
+        if not isinstance(value, str):
+            raise ValueError(
+                "time must be an RFC 3339 date-time string, not "
+                f"{type(value).__name__}"
+            )
+        # Parse as ISO 8601 / RFC 3339. Accept the common "Z" suffix.
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(
+                "time must be a valid RFC 3339 date-time string"
+            ) from exc
+        if parsed.tzinfo is None:
+            raise ValueError(
+                "time must include explicit timezone information (RFC 3339)"
+            )
+        return value
