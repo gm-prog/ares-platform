@@ -1654,14 +1654,26 @@ def _excluded_from_docker_context(path: str) -> bool:
     """Whether a repository-relative path is excluded by `.dockerignore`.
 
     Implements the pattern forms this repository uses (directory prefixes,
-    ``*.extension`` suffixes, and ``name.*`` dotted-name patterns) so the
-    boundary is regression-checked at test speed. It is not a reimplementation
-    of Docker's matcher; the authoritative check for the shipped image is the
-    container build in CI.
+    ``*.extension`` suffixes, ``name.*`` dotted-name patterns, and ``**/``
+    recursive prefixes) so the boundary is regression-checked at test speed.
+    It is not a full reimplementation of Docker's matcher; the authoritative
+    check for the shipped image is the container build in CI.
     """
     normalized = path.strip("/")
     for rule in _dockerignore_rules():
         candidate = rule.strip("/")
+        # ``**/name`` matches ``name`` at any depth.
+        if candidate.startswith("**/"):
+            target = candidate[3:]
+            if normalized == target or normalized.endswith("/" + target):
+                return True
+            # ``**/name.*`` also covers dotted suffixes at any depth.
+            if target.endswith(".*"):
+                prefix = target[:-1]
+                basename = normalized.rsplit("/", 1)[-1]
+                if basename.startswith(prefix):
+                    return True
+            continue
         if normalized == candidate or normalized.startswith(candidate + "/"):
             return True
         if candidate.startswith("*.") and normalized.endswith(candidate[1:]):
@@ -1921,6 +1933,185 @@ def test_metrics_global_counters_are_unaffected_by_per_service_cap():
     assert snap["counters"]["ares_incident_telemetry_ingest_attempts_total"] == MAX_TRACKED_SERVICE_NAMES + 50
 
 
+def test_metrics_concurrent_same_key_increments_are_accurate():
+    """Multiple threads incrementing the same service must produce the correct total."""
+    import threading as _threading
+    from services.incident_service.main import Counters, TELEMETRY_BY_SERVICE_PREFIX
+
+    c = Counters()
+    barrier = _threading.Barrier(10)
+    per_thread = 100
+
+    def increment_service() -> None:
+        barrier.wait()
+        for _ in range(per_thread):
+            c.increment_by_service(TELEMETRY_BY_SERVICE_PREFIX, "payment_service")
+
+    threads = [_threading.Thread(target=increment_service) for _ in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    by_service = c.snapshot()["telemetry_ingest_by_service"]
+    # 10 threads × 100 increments = 1000 total
+    assert by_service["payment_service"] == 10 * per_thread
+
+
+def test_metrics_concurrent_overflow_aggregation_is_exact():
+    """Concurrent overflow increments must aggregate correctly into __other__."""
+    import threading as _threading
+    from services.incident_service.main import (
+        Counters,
+        MAX_TRACKED_SERVICE_NAMES,
+        OVERFLOW_SERVICE_LABEL,
+        TELEMETRY_BY_SERVICE_PREFIX,
+    )
+
+    c = Counters()
+    # Fill the cap first.
+    for i in range(MAX_TRACKED_SERVICE_NAMES):
+        c.increment_by_service(TELEMETRY_BY_SERVICE_PREFIX, f"svc-{i:04d}")
+
+    barrier = _threading.Barrier(10)
+    per_thread = 50
+
+    def increment_overflow(offset: int) -> None:
+        barrier.wait()
+        for i in range(per_thread):
+            # These names are beyond the cap, so they go to overflow.
+            c.increment_by_service(TELEMETRY_BY_SERVICE_PREFIX, f"overflow-{offset}-{i}")
+
+    threads = [_threading.Thread(target=increment_overflow, args=(t,)) for t in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    by_service = c.snapshot()["telemetry_ingest_by_service"]
+    # 10 threads × 50 increments = 500 overflow total
+    assert by_service[OVERFLOW_SERVICE_LABEL] == 10 * per_thread
+    # Total: 64 individual + 500 overflow = 564
+    assert sum(by_service.values()) == MAX_TRACKED_SERVICE_NAMES + 10 * per_thread
+
+
+def test_metrics_concurrent_registration_respects_cap():
+    """Concurrent first-time registrations must not exceed the cardinality cap."""
+    import threading as _threading
+    from services.incident_service.main import (
+        Counters,
+        MAX_TRACKED_SERVICE_NAMES,
+        TELEMETRY_BY_SERVICE_PREFIX,
+    )
+
+    c = Counters()
+    barrier = _threading.Barrier(20)
+
+    def register_one(name: str) -> None:
+        barrier.wait()
+        c.increment_by_service(TELEMETRY_BY_SERVICE_PREFIX, name)
+
+    # 200 distinct names, registered concurrently.
+    threads = [_threading.Thread(target=register_one, args=(f"svc-{i:04d}",)) for i in range(200)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    by_service = c.snapshot()["telemetry_ingest_by_service"]
+    individual_keys = [k for k in by_service if k != "__other__"]
+    assert len(individual_keys) <= MAX_TRACKED_SERVICE_NAMES
+    # All 200 increments must be accounted for.
+    assert sum(by_service.values()) == 200
+
+
+def test_metrics_snapshot_consistent_during_concurrent_updates():
+    """Snapshot reads must not raise during concurrent mutations."""
+    import threading as _threading
+    from services.incident_service.main import Counters, TELEMETRY_BY_SERVICE_PREFIX
+
+    c = Counters()
+    stop_event = _threading.Event()
+    snapshot_errors: list[Exception] = []
+    snapshot_count = [0]
+
+    def writer() -> None:
+        for i in range(500):
+            c.increment_by_service(TELEMETRY_BY_SERVICE_PREFIX, f"svc-{i % 100}")
+            if stop_event.is_set():
+                break
+
+    def reader() -> None:
+        while not stop_event.is_set():
+            try:
+                snap = c.snapshot()
+                # Snapshot must have the expected structure.
+                assert isinstance(snap["counters"], dict)
+                assert isinstance(snap["telemetry_ingest_by_service"], dict)
+                snapshot_count[0] += 1
+            except Exception as exc:
+                snapshot_errors.append(exc)
+                break
+
+    writer_thread = _threading.Thread(target=writer)
+    reader_threads = [_threading.Thread(target=reader) for _ in range(4)]
+
+    for t in reader_threads:
+        t.start()
+    writer_thread.start()
+
+    writer_thread.join()
+    stop_event.set()
+    for t in reader_threads:
+        t.join()
+
+    # No mutation-during-iteration errors.
+    assert snapshot_errors == [], f"Snapshot errors: {snapshot_errors}"
+    # At least some snapshots were taken.
+    assert snapshot_count[0] > 0
+
+
+def test_overflow_observations_are_persisted_with_original_service_name(client):
+    """Metric-cardinality overflow must not discard or corrupt stored telemetry.
+
+    This test submits enough distinct service names to exceed the per-service
+    metric cap, then submits an observation from an additional service name.
+    The overflow name should be aggregated in metrics but the persisted
+    observation must retain the original service name.
+    """
+    from services.incident_service.main import MAX_TRACKED_SERVICE_NAMES
+
+    # Fill the per-service metric cap with distinct service names.
+    for i in range(MAX_TRACKED_SERVICE_NAMES):
+        obs = observation_payload(
+            observation_id=f"obs-fill-{i:04d}",
+            service_name=f"filler-service-{i:04d}",
+            source_run=f"run-fill-{i:04d}",
+        )
+        response = client.post("/api/v1/telemetry/observations", json=obs)
+        assert response.status_code == 201
+
+    # Now submit an observation from an overflow service name.
+    overflow_service = "overflow-service-xyz"
+    overflow_obs = observation_payload(
+        observation_id="obs-overflow-xyz",
+        service_name=overflow_service,
+        source_run="run-overflow-xyz",
+    )
+    response = client.post("/api/v1/telemetry/observations", json=overflow_obs)
+    assert response.status_code == 201
+
+    # The overflow service name should be in metrics under __other__.
+    metrics = client.get("/metrics").json()
+    assert "__other__" in metrics["telemetry_ingest_by_service"]
+
+    # The persisted observation must retain the original service name.
+    fetched = client.get("/api/v1/telemetry/observations/obs-overflow-xyz")
+    assert fetched.status_code == 200
+    body = fetched.json()
+    assert body["service_name"] == overflow_service
+
+
 # --- Docker context and Compose port hardening --------------------------------
 
 
@@ -1932,6 +2123,9 @@ def test_metrics_global_counters_are_unaffected_by_per_service_cap():
         ".env.production",
         "services/anomaly_service/.env",
         "services/incident_service/.env.local",
+        "a/b/c/.env",
+        "a/b/c/.env.local",
+        "a/b/c/d/.env.production",
     ],
 )
 def test_docker_context_excludes_environment_files(path):

@@ -455,3 +455,124 @@ def test_chaos_float_latencyMs_rejected_by_body():
         json=valid_payload("network_delay", latencyMs=1.5),
     )
     assert response.status_code == 422
+
+
+# --- chaos timestamp validation -----------------------------------------------
+
+
+def test_chaos_timestamp_with_utc_z_is_accepted(monkeypatch):
+    """A valid RFC 3339 timestamp ending in Z must be accepted."""
+    calls = []
+
+    async def fake_latency(self, ms):
+        calls.append(ms)
+
+    monkeypatch.setattr(ChaosInjector, "inject_latency", fake_latency)
+
+    payload = {
+        "time": "2026-10-04T12:00:00Z",
+        "targetService": "base_service",
+        "scenario": "network_delay",
+        "latencyMs": 100,
+    }
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 200
+    assert calls == [100]
+
+
+def test_chaos_timestamp_with_positive_offset_is_accepted(monkeypatch):
+    """A valid timestamp with a positive UTC offset must be accepted."""
+    calls = []
+
+    async def fake_latency(self, ms):
+        calls.append(ms)
+
+    monkeypatch.setattr(ChaosInjector, "inject_latency", fake_latency)
+
+    payload = {
+        "time": "2026-10-04T12:00:00+05:30",
+        "targetService": "base_service",
+        "scenario": "network_delay",
+        "latencyMs": 200,
+    }
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 200
+    assert calls == [200]
+
+
+def test_chaos_timestamp_with_negative_offset_is_accepted(monkeypatch):
+    """A valid timestamp with a negative UTC offset must be accepted."""
+    calls = []
+
+    async def fake_latency(self, ms):
+        calls.append(ms)
+
+    monkeypatch.setattr(ChaosInjector, "inject_latency", fake_latency)
+
+    payload = {
+        "time": "2026-10-04T12:00:00-07:00",
+        "targetService": "base_service",
+        "scenario": "network_delay",
+        "latencyMs": 300,
+    }
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 200
+    assert calls == [300]
+
+
+def test_chaos_timezone_naive_timestamp_is_rejected():
+    """A timezone-naive timestamp must be rejected per RFC 3339 contract."""
+    payload = {
+        "time": "2026-10-04T12:00:00",  # No timezone
+        "targetService": "base_service",
+        "scenario": "network_delay",
+    }
+    before = chaos_counter_value("network_delay", "success")
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 422
+    # No side effects.
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_invalid_timestamp_is_rejected():
+    """An invalid timestamp must be rejected."""
+    payload = {
+        "time": "not-a-timestamp",
+        "targetService": "base_service",
+        "scenario": "network_delay",
+    }
+    before = chaos_counter_value("network_delay", "success")
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 422
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_missing_timestamp_is_rejected():
+    """A missing required timestamp must be rejected."""
+    payload = {
+        "targetService": "base_service",
+        "scenario": "network_delay",
+    }
+    before = chaos_counter_value("network_delay", "success")
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 422
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_naive_timestamp_via_header_is_rejected():
+    """A timezone-naive timestamp in the header must also be rejected."""
+    before = chaos_counter_value("network_delay", "success")
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps(
+                {
+                    "time": "2026-10-04T12:00:00",  # Naive
+                    "targetService": "base_service",
+                    "scenario": "network_delay",
+                }
+            ),
+        },
+    )
+    assert response.status_code == 400
+    assert chaos_counter_value("network_delay", "success") == before

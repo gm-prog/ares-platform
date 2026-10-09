@@ -126,6 +126,10 @@ class Counters:
     aggregated into the ``OVERFLOW_SERVICE_LABEL`` bucket. This is a metrics-only
     restriction: telemetry rows with overflow service names are still persisted
     normally, and global counters are unaffected.
+
+    All counter mutations and snapshot reads are protected by a single lock to
+    prevent concurrent mutation during iteration and ensure the cardinality cap
+    is enforced atomically.
     """
 
     def __init__(self) -> None:
@@ -136,36 +140,42 @@ class Counters:
         self._tracked_services: set[str] = set()
         self._lock = threading.Lock()
 
-    def _resolve_service_metric_name(
+    def _resolve_service_metric_name_locked(
         self, prefix: str, service_name: str
     ) -> str:
         """Return the counter key for a per-service metric.
 
-        If the service is already tracked or capacity remains, it gets its own
-        key. Otherwise the overflow bucket key is returned. The overflow name
-        is never added to ``_tracked_services`` so it cannot grow unbounded.
-        Caller-supplied names equal to ``OVERFLOW_SERVICE_LABEL`` are also
-        mapped to the overflow bucket.
+        Must be called with ``_lock`` held. If the service is already tracked or
+        capacity remains, it gets its own key. Otherwise the overflow bucket key
+        is returned. The overflow name is never added to ``_tracked_services``
+        so it cannot grow unbounded. Caller-supplied names equal to
+        ``OVERFLOW_SERVICE_LABEL`` are also mapped to the overflow bucket.
         """
         if service_name == OVERFLOW_SERVICE_LABEL:
             return f"{prefix}{OVERFLOW_SERVICE_LABEL}"
-        with self._lock:
-            if service_name in self._tracked_services:
-                return f"{prefix}{service_name}"
-            if len(self._tracked_services) < MAX_TRACKED_SERVICE_NAMES:
-                self._tracked_services.add(service_name)
-                return f"{prefix}{service_name}"
-            return f"{prefix}{OVERFLOW_SERVICE_LABEL}"
+        if service_name in self._tracked_services:
+            return f"{prefix}{service_name}"
+        if len(self._tracked_services) < MAX_TRACKED_SERVICE_NAMES:
+            self._tracked_services.add(service_name)
+            return f"{prefix}{service_name}"
+        return f"{prefix}{OVERFLOW_SERVICE_LABEL}"
 
     def increment(self, name: str, amount: int = 1) -> None:
-        self.values[name] += amount
+        with self._lock:
+            self.values[name] += amount
 
     def increment_by_service(
         self, prefix: str, service_name: str, amount: int = 1
     ) -> None:
-        """Increment a per-service metric counter with bounded cardinality."""
-        key = self._resolve_service_metric_name(prefix, service_name)
-        self.values[key] += amount
+        """Increment a per-service metric counter with bounded cardinality.
+
+        The name resolution and counter increment are atomic: the lock is held
+        for the entire operation so concurrent calls cannot violate the cap or
+        lose counts.
+        """
+        with self._lock:
+            key = self._resolve_service_metric_name_locked(prefix, service_name)
+            self.values[key] += amount
 
     def telemetry_by_service(self) -> dict[str, int]:
         """Per-service breakdown; overflow names are aggregated under the
@@ -185,16 +195,22 @@ class Counters:
         return breakdown
 
     def snapshot(self) -> dict[str, Any]:
-        return {
-            "service_name": SERVICE_NAME,
-            "counters": {
-                name: self.values[name]
-                for name in sorted(self.values)
-                if self.values[name]
-            },
-            "telemetry_ingest_by_service": self.telemetry_by_service(),
-            "observations_stored_by_service": self.observations_stored_by_service(),
-        }
+        """Return a consistent snapshot of all counters.
+
+        The lock is held during iteration so a snapshot cannot observe a
+        partially-mutated counter dictionary.
+        """
+        with self._lock:
+            return {
+                "service_name": SERVICE_NAME,
+                "counters": {
+                    name: self.values[name]
+                    for name in sorted(self.values)
+                    if self.values[name]
+                },
+                "telemetry_ingest_by_service": self.telemetry_by_service(),
+                "observations_stored_by_service": self.observations_stored_by_service(),
+            }
 
 
 counters = Counters()

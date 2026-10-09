@@ -1,7 +1,6 @@
-from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt
 
 #: Chaos parameter bounds. These are finite, documented, and local-prototype
 #: safe: they prevent accidental or malicious long sleeps and CPU spins.
@@ -32,7 +31,7 @@ SCENARIO_PARAMETERS: dict[str, frozenset[str]] = {
 class ChaosPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    time: datetime
+    time: AwareDatetime
     targetService: str = Field(
         min_length=1, max_length=CHAOS_TARGET_SERVICE_MAX_LENGTH
     )
