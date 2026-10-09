@@ -657,6 +657,112 @@ def test_calibration_source_runs_overlap_evaluation_source_fails_closed(tmp_path
     assert report["verdict"]["is_superiority_evidence"] is False
 
 
+def test_reverse_calibration_source_matches_evaluation_source_runs_only(tmp_path):
+    """Genuinely distinct reverse direction: identity X appears as calibration's
+    direct ``source`` and only in evaluation's ``source_runs`` (not as an
+    evaluation direct ``source``). This tests the opposite asymmetric placement
+    from test_calibration_source_runs_overlap_evaluation_source_fails_closed
+    (where X appeared only in calibration source_runs).
+
+    The evaluation manifest is a prepared candidate manifest: its direct source
+    is the candidate file Y, and its source_runs include the originating
+    telemetry X. The calibration manifest is a telemetry manifest with X as a
+    direct source. The overlap is detected because X is in the evaluation
+    identity union (via source_runs) even though X is not an evaluation direct
+    source. The independence gate runs before observation loading, so the
+    candidate row loader's project-root resolution does not block this test.
+    """
+    data = scenario(tmp_path)
+    base = data["base"]
+
+    # Create shared telemetry file X in a dedicated directory.
+    calib_telemetry_dir = base / "reverse-calib-telemetry"
+    calib_telemetry_dir.mkdir(parents=True, exist_ok=True)
+    shared_rows = [
+        observation(f"2026-10-04T09:{index:02d}+00:00", latency=10.0 + index * 0.5)
+        for index in range(6)
+    ]
+    shared_telemetry = calib_telemetry_dir / "shared-source.jsonl"
+    write_rows(shared_telemetry, shared_rows)
+
+    # Build calibration telemetry manifest rooted at the directory containing X.
+    calib_manifest = build_manifest(
+        roots=[calib_telemetry_dir],
+        base=base,
+        output=tmp_path / "reverse-calib.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=TEST_COMMIT,
+    )
+    write_manifest(tmp_path / "reverse-calib.json", calib_manifest)
+
+    # Build an evaluation candidate manifest whose candidate file references X
+    # via source_runs. The candidate file Y is the direct evaluation source.
+    portable_telemetry = str(
+        shared_telemetry.resolve().relative_to(base.resolve()).as_posix()
+    )
+    eval_candidate_dir = base / "reverse-eval-candidates"
+    eval_candidate_path = eval_candidate_dir / "eval-candidate.jsonl"
+    from scripts.prepare_training_data import PreparedRow, write_candidate
+    write_candidate(
+        eval_candidate_path,
+        [
+            PreparedRow(
+                timestamp=row.timestamp,
+                source=portable_telemetry,
+                line_number=position,
+                features=(row.avg_latency_ms, row.error_rate_pct),
+                observation_json="{}",
+            )
+            for position, row in enumerate(shared_rows, 1)
+        ],
+    )
+    eval_manifest = build_manifest(
+        roots=[eval_candidate_dir],
+        base=base,
+        output=tmp_path / "reverse-eval.json",
+        created_utc=PINNED_CREATED,
+        execution_commit=TEST_COMMIT,
+    )
+    write_manifest(tmp_path / "reverse-eval.json", eval_manifest)
+
+    # Prove the fixture represents the intended asymmetric placement.
+    eval_sources = [str(e["source"]) for e in eval_manifest["source_files"]]
+    eval_runs = [
+        str(run) for e in eval_manifest["source_files"] for run in e["source_runs"]
+    ]
+    calib_sources = [str(e["source"]) for e in calib_manifest["source_files"]]
+
+    # X is in calibration direct sources.
+    assert any("shared-source.jsonl" in s for s in calib_sources)
+    # X is in evaluation source_runs.
+    assert any("shared-source.jsonl" in r for r in eval_runs)
+    # X is NOT in evaluation direct sources (only the candidate file is).
+    assert not any("shared-source.jsonl" in s for s in eval_sources)
+    assert any("eval-candidate" in s for s in eval_sources)
+
+    report = run_evaluation(
+        data,
+        calibration_manifest=tmp_path / "reverse-calib.json",
+        dataset_manifest=tmp_path / "reverse-eval.json",
+    )
+    independence = report["independence"]
+
+    # The overlap must be detected.
+    assert independence["counts"]["calibration_evaluation_overlap"] >= 1
+    assert independence["calibration_evaluation_disjoint"] is False
+    assert independence["established"] is False
+    assert independence["status"] == "violated"
+    assert report["verdict"]["verdict"] == VERDICT_INVALID
+    assert report["verdict"]["is_superiority_evidence"] is False
+    # No scoring occurred.
+    assert report["model_quality_comparison"]["computed"] is False
+    assert report["runtime_policy_replay"]["computed"] is False
+    assert report["per_source_results"] == {}
+    # The invalid-comparison reason identifies calibration/evaluation overlap.
+    reasons = report["model_quality_comparison"]["independence_failure_reasons"]
+    assert any("calibration and evaluation" in r for r in reasons)
+
+
 def test_calibration_identity_union_catches_overlap_via_source_runs(tmp_path):
     """The calibration identity union (sources ∪ source_runs) must be exactly
     what is compared against evaluation identity. Verify that the reported
