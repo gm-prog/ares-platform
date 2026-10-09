@@ -3018,3 +3018,155 @@ def test_break_event_writes_helper_is_self_contained(store):
                       '2026-10-05T10:00:00.000000+00:00', 1)
             """
         )
+
+
+# --- datetime input type enforcement ----------------------------------------
+#
+# Pydantic's default datetime coercion accepts numeric Unix timestamps and
+# numeric strings. The incident service contract requires explicit ISO 8601
+# date-time strings with timezone information. These tests verify that numeric
+# and non-string inputs are rejected for both ``observed_at`` (telemetry
+# observations) and ``fired_at`` (alerts).
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [
+        pytest.param(1696420800, id="numeric-int"),
+        pytest.param("1696420800", id="numeric-str"),
+        pytest.param(1696420800.5, id="numeric-float"),
+        pytest.param(None, id="null"),
+        pytest.param(True, id="bool"),
+    ],
+)
+def test_observation_rejects_numeric_timestamp_for_observed_at(client, invalid_value):
+    """``observed_at`` must be a string, not a numeric timestamp or non-string."""
+    payload = {
+        "observation_id": "obs_reject_numeric",
+        "observed_at": invalid_value,
+        "service_name": "payment_service",
+        "window_seconds": 10.0,
+        "request_count": 100,
+        "error_count": 5,
+        "error_rate_pct": 5.0,
+        "avg_latency_ms": 50.0,
+    }
+    response = client.post("/api/v1/telemetry/observations", json=payload)
+    assert response.status_code == 400, (
+        f"Expected 400 for {invalid_value!r}, got {response.status_code}: {response.text}"
+    )
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [
+        pytest.param(1696420800, id="numeric-int"),
+        pytest.param("1696420800", id="numeric-str"),
+        pytest.param(1696420800.5, id="numeric-float"),
+        pytest.param(None, id="null"),
+        pytest.param(True, id="bool"),
+    ],
+)
+def test_alert_rejects_numeric_timestamp_for_fired_at(client, invalid_value):
+    """``fired_at`` must be a string, not a numeric timestamp or non-string."""
+    payload = {
+        "alert_id": "alert_reject_numeric",
+        "status": "firing",
+        "service_name": "payment_service",
+        "severity": "high",
+        "condition": "error_rate > 5%",
+        "summary": "High error rate detected",
+        "fired_at": invalid_value,
+    }
+    response = client.post("/api/v1/alerts", json=payload)
+    assert response.status_code == 400, (
+        f"Expected 400 for {invalid_value!r}, got {response.status_code}: {response.text}"
+    )
+
+
+def test_observation_accepts_valid_utc_observed_at(client):
+    """A valid RFC 3339 timestamp with timezone must be accepted."""
+    payload = {
+        "observation_id": "obs_accept_utc",
+        "observed_at": "2026-10-04T12:00:00Z",
+        "service_name": "payment_service",
+        "window_seconds": 10.0,
+        "request_count": 100,
+        "error_count": 5,
+        "error_rate_pct": 5.0,
+        "avg_latency_ms": 50.0,
+    }
+    response = client.post("/api/v1/telemetry/observations", json=payload)
+    assert response.status_code == 201, (
+        f"Expected 201 for valid UTC, got {response.status_code}: {response.text}"
+    )
+
+
+def test_observation_accepts_valid_offset_observed_at(client):
+    """A valid RFC 3339 timestamp with numeric offset must be accepted."""
+    payload = {
+        "observation_id": "obs_accept_offset",
+        "observed_at": "2026-10-04T12:00:00+05:30",
+        "service_name": "payment_service",
+        "window_seconds": 10.0,
+        "request_count": 100,
+        "error_count": 5,
+        "error_rate_pct": 5.0,
+        "avg_latency_ms": 50.0,
+    }
+    response = client.post("/api/v1/telemetry/observations", json=payload)
+    assert response.status_code == 201, (
+        f"Expected 201 for valid offset, got {response.status_code}: {response.text}"
+    )
+
+
+def test_observation_rejects_naive_observed_at(client):
+    """A timezone-naive timestamp must be rejected."""
+    payload = {
+        "observation_id": "obs_reject_naive",
+        "observed_at": "2026-10-04T12:00:00",
+        "service_name": "payment_service",
+        "window_seconds": 10.0,
+        "request_count": 100,
+        "error_count": 5,
+        "error_rate_pct": 5.0,
+        "avg_latency_ms": 50.0,
+    }
+    response = client.post("/api/v1/telemetry/observations", json=payload)
+    assert response.status_code == 400, (
+        f"Expected 400 for naive timestamp, got {response.status_code}: {response.text}"
+    )
+
+
+def test_alert_accepts_valid_utc_fired_at(client):
+    """A valid RFC 3339 timestamp with timezone must be accepted for alerts."""
+    payload = {
+        "alert_id": "alert_accept_utc",
+        "status": "firing",
+        "service_name": "payment_service",
+        "severity": "high",
+        "condition": "error_rate > 5%",
+        "summary": "High error rate detected",
+        "fired_at": "2026-10-04T12:00:00Z",
+    }
+    response = client.post("/api/v1/alerts", json=payload)
+    assert response.status_code in (200, 201), (
+        f"Expected 200/201 for valid UTC, got {response.status_code}: {response.text}"
+    )
+
+
+def test_alert_rejects_naive_fired_at(client):
+    """A timezone-naive timestamp must be rejected for alerts."""
+    payload = {
+        "alert_id": "alert_reject_naive",
+        "status": "firing",
+        "service_name": "payment_service",
+        "severity": "high",
+        "condition": "error_rate > 5%",
+        "summary": "High error rate detected",
+        "fired_at": "2026-10-04T12:00:00",
+    }
+    response = client.post("/api/v1/alerts", json=payload)
+    assert response.status_code == 400, (
+        f"Expected 400 for naive timestamp, got {response.status_code}: {response.text}"
+    )
