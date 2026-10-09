@@ -1,3 +1,4 @@
+import re
 from datetime import datetime
 from typing import Literal, Optional
 
@@ -28,6 +29,25 @@ SCENARIO_PARAMETERS: dict[str, frozenset[str]] = {
     "combined_chaos": frozenset({"latencyMs", "durationSec"}),
 }
 
+#: RFC 3339 date-time grammar (section 5.6).
+#:
+#:   full-date   = YYYY-MM-DD
+#:   separator   = T (uppercase)
+#:   full-time   = HH:MM:SS [.fractional] (Z | +HH:MM | -HH:MM)
+#:
+#: This regex is intentionally strict: it rejects space-separated date-times,
+#: ISO week-date representations, ordinal dates, and any other syntax that
+#: Python's permissive ``datetime.fromisoformat`` would accept but that
+#: falls outside the RFC 3339 grammar declared by the JSON Schema contract.
+_RFC3339_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}"       # full-date: YYYY-MM-DD
+    r"T"                         # date-time separator (uppercase T only)
+    r"\d{2}:\d{2}:\d{2}"        # partial-time: HH:MM:SS
+    r"(?:\.\d+)?"               # optional time-secfrac
+    r"(?:Z|[+-]\d{2}:\d{2})"   # time-offset: Z or ±HH:MM
+    r"$"
+)
+
 
 class ChaosPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -53,27 +73,34 @@ class ChaosPayload(BaseModel):
     @field_validator("time", mode="before")
     @classmethod
     def _validate_time_is_rfc3339_with_timezone(cls, value: object) -> str:
-        """Enforce that ``time`` is an RFC 3339 date-time string with timezone.
+        """Enforce strict RFC 3339 date-time syntax with timezone.
 
-        The JSON Schema declares ``time`` as ``{"type": "string", "format": "date-time"}``.
-        This validator rejects numeric Unix timestamps, numeric strings,
-        timezone-naive values, and malformed strings that Pydantic's default
-        datetime coercion would otherwise accept.
+        The JSON Schema declares ``time`` as
+        ``{"type": "string", "format": "date-time"}`` (RFC 3339).
+        This validator performs a two-stage check:
+
+        1. **Lexical**: a regex matching the RFC 3339 grammar rejects
+           numeric timestamps, numeric strings, space separators,
+           ISO week-dates, ordinal dates, and malformed strings.
+        2. **Semantic**: ``datetime.fromisoformat`` verifies that the
+           calendar date and clock values are actually valid (e.g.,
+           rejects ``2026-02-30T00:00:00Z``).
         """
         if not isinstance(value, str):
             raise ValueError(
                 "time must be an RFC 3339 date-time string, not "
                 f"{type(value).__name__}"
             )
-        # Parse as ISO 8601 / RFC 3339. Accept the common "Z" suffix.
+        if not _RFC3339_DATETIME_RE.match(value):
+            raise ValueError(
+                "time must be a valid RFC 3339 date-time string "
+                "(YYYY-MM-DDTHH:MM:SS[Z|±HH:MM])"
+            )
+        # Semantic validation: ensure the date/time values are real.
         try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError as exc:
             raise ValueError(
-                "time must be a valid RFC 3339 date-time string"
+                "time contains invalid date or time values"
             ) from exc
-        if parsed.tzinfo is None:
-            raise ValueError(
-                "time must include explicit timezone information (RFC 3339)"
-            )
         return value

@@ -678,3 +678,66 @@ def test_chaos_boolean_timestamp_rejected_by_body():
     response = client.post("/api/v1/chaos/inject", json=payload)
     assert response.status_code == 422
     assert chaos_counter_value("network_delay", "success") == before
+
+
+# --- chaos RFC 3339 strict syntax enforcement --------------------------------
+
+
+def test_chaos_space_separator_rejected_by_body():
+    """A space separator instead of T must be rejected per RFC 3339 grammar."""
+    before = chaos_counter_value("network_delay", "success")
+    payload = {
+        "time": "2026-10-04 12:00:00+00:00",
+        "targetService": "base_service",
+        "scenario": "network_delay",
+    }
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 422
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_space_separator_rejected_by_header():
+    """A space separator in the header must also be rejected."""
+    before = chaos_counter_value("network_delay", "success")
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps({
+                "time": "2026-10-04 12:00:00+00:00",
+                "targetService": "base_service",
+                "scenario": "network_delay",
+            }),
+        },
+    )
+    assert response.status_code == 400
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_iso_week_date_rejected_by_body():
+    """An ISO week-date representation must be rejected per RFC 3339 grammar."""
+    before = chaos_counter_value("network_delay", "success")
+    payload = {
+        "time": "2026-W40-7T12:00:00+00:00",
+        "targetService": "base_service",
+        "scenario": "network_delay",
+    }
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 422
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_iso_week_date_rejected_by_header():
+    """An ISO week-date in the header must also be rejected."""
+    before = chaos_counter_value("network_delay", "success")
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps({
+                "time": "2026-W40-7T12:00:00+00:00",
+                "targetService": "base_service",
+                "scenario": "network_delay",
+            }),
+        },
+    )
+    assert response.status_code == 400
+    assert chaos_counter_value("network_delay", "success") == before
