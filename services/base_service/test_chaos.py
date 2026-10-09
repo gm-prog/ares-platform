@@ -3,6 +3,7 @@ import logging
 from io import StringIO
 from datetime import datetime, timezone
 
+import pytest
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
 
@@ -740,4 +741,111 @@ def test_chaos_iso_week_date_rejected_by_header():
         },
     )
     assert response.status_code == 400
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+
+
+# --- chaos timezone offset bounds enforcement --------------------------------
+
+
+@pytest.mark.parametrize(
+    "valid_time",
+    [
+        pytest.param("2026-10-04T12:00:00Z", id="UTC-Z"),
+        pytest.param("2026-10-04T12:00:00+05:30", id="positive-offset"),
+        pytest.param("2026-10-04T12:00:00-07:00", id="negative-offset"),
+        pytest.param("2026-10-04T12:00:00+00:00", id="zero-offset"),
+        pytest.param("2026-10-04T12:00:00+23:59", id="max-valid-offset"),
+    ],
+)
+def test_chaos_valid_timezone_offsets_accepted_by_body(monkeypatch, valid_time):
+    """Valid timezone offsets must be accepted by the POST body path."""
+    async def fake_latency(self, ms):
+        pass
+
+    monkeypatch.setattr(ChaosInjector, "inject_latency", fake_latency)
+    before = chaos_counter_value("network_delay", "success")
+    payload = {
+        "time": valid_time,
+        "targetService": "base_service",
+        "scenario": "network_delay",
+    }
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 200, f"Expected 200 for {valid_time}, got {response.status_code}: {response.text}"
+    assert chaos_counter_value("network_delay", "success") == before + 1
+
+
+@pytest.mark.parametrize(
+    "valid_time",
+    [
+        pytest.param("2026-10-04T12:00:00+05:30", id="positive-offset"),
+        pytest.param("2026-10-04T12:00:00-07:00", id="negative-offset"),
+    ],
+)
+def test_chaos_valid_timezone_offsets_accepted_by_header(monkeypatch, valid_time):
+    """Valid timezone offsets must be accepted by the header path."""
+    async def fake_latency(self, ms):
+        pass
+
+    monkeypatch.setattr(ChaosInjector, "inject_latency", fake_latency)
+    before = chaos_counter_value("network_delay", "success")
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps({
+                "time": valid_time,
+                "targetService": "base_service",
+                "scenario": "network_delay",
+            }),
+        },
+    )
+    assert response.status_code == 200, f"Expected 200 for {valid_time}, got {response.status_code}: {response.text}"
+    assert chaos_counter_value("network_delay", "success") == before + 1
+
+
+@pytest.mark.parametrize(
+    "invalid_time",
+    [
+        pytest.param("2026-10-04T12:00:00+05:60", id="minute-60"),
+        pytest.param("2026-10-04T12:00:00-07:99", id="minute-99"),
+        pytest.param("2026-10-04T12:00:00+24:00", id="hour-24"),
+        pytest.param("2026-10-04T12:00:00+05", id="missing-minutes"),
+    ],
+)
+def test_chaos_invalid_timezone_offsets_rejected_by_body(invalid_time):
+    """Invalid timezone offsets must be rejected by the POST body path (422)."""
+    before = chaos_counter_value("network_delay", "success")
+    payload = {
+        "time": invalid_time,
+        "targetService": "base_service",
+        "scenario": "network_delay",
+    }
+    response = client.post("/api/v1/chaos/inject", json=payload)
+    assert response.status_code == 422, f"Expected 422 for {invalid_time}, got {response.status_code}: {response.text}"
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+@pytest.mark.parametrize(
+    "invalid_time",
+    [
+        pytest.param("2026-10-04T12:00:00+05:60", id="minute-60"),
+        pytest.param("2026-10-04T12:00:00-07:99", id="minute-99"),
+        pytest.param("2026-10-04T12:00:00+24:00", id="hour-24"),
+    ],
+)
+def test_chaos_invalid_timezone_offsets_rejected_by_header(invalid_time):
+    """Invalid timezone offsets must be rejected by the header path (400)."""
+    before = chaos_counter_value("network_delay", "success")
+    response = client.get(
+        "/api/v1/resource",
+        headers={
+            "x-ares-chaos": json.dumps({
+                "time": invalid_time,
+                "targetService": "base_service",
+                "scenario": "network_delay",
+            }),
+        },
+    )
+    assert response.status_code == 400, f"Expected 400 for {invalid_time}, got {response.status_code}: {response.text}"
     assert chaos_counter_value("network_delay", "success") == before

@@ -35,17 +35,24 @@ SCENARIO_PARAMETERS: dict[str, frozenset[str]] = {
 #:   separator   = T (uppercase)
 #:   full-time   = HH:MM:SS [.fractional] (Z | +HH:MM | -HH:MM)
 #:
-#: This regex is intentionally strict: it rejects space-separated date-times,
-#: ISO week-date representations, ordinal dates, and any other syntax that
-#: Python's permissive ``datetime.fromisoformat`` would accept but that
-#: falls outside the RFC 3339 grammar declared by the JSON Schema contract.
+#: This regex is intentionally strict:
+#: - Uses ``re.ASCII`` so ``\d`` matches only ASCII digits 0-9 (RFC 3339
+#:   requires ASCII digits; Python's default ``\d`` matches Unicode digits).
+#: - Enforces RFC 3339 offset bounds: hour 00-23, minute 00-59.
+#:   Python's ``datetime.fromisoformat`` normalizes out-of-range offsets
+#:   (e.g., ``+05:60`` → ``+06:00``) rather than rejecting them, which
+#:   would silently accept malformed input.
+#: - Rejects space-separated date-times, ISO week-dates, ordinal dates,
+#:   and any other syntax that ``fromisoformat`` would accept but that
+#:   falls outside the RFC 3339 grammar declared by the JSON Schema contract.
 _RFC3339_DATETIME_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}"       # full-date: YYYY-MM-DD
-    r"T"                         # date-time separator (uppercase T only)
-    r"\d{2}:\d{2}:\d{2}"        # partial-time: HH:MM:SS
-    r"(?:\.\d+)?"               # optional time-secfrac
-    r"(?:Z|[+-]\d{2}:\d{2})"   # time-offset: Z or ±HH:MM
-    r"$"
+    r"^\d{4}-\d{2}-\d{2}"                       # full-date: YYYY-MM-DD
+    r"T"                                          # date-time separator (uppercase T)
+    r"\d{2}:\d{2}:\d{2}"                         # partial-time: HH:MM:SS
+    r"(?:\.\d+)?"                                # optional time-secfrac
+    r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)"      # time-offset: Z or ±HH:MM (bounded)
+    r"$",
+    re.ASCII,
 )
 
 
@@ -81,10 +88,22 @@ class ChaosPayload(BaseModel):
 
         1. **Lexical**: a regex matching the RFC 3339 grammar rejects
            numeric timestamps, numeric strings, space separators,
-           ISO week-dates, ordinal dates, and malformed strings.
+           ISO week-dates, ordinal dates, Unicode digits, and malformed
+           strings. The regex enforces RFC 3339 offset bounds (hour
+           00-23, minute 00-59) to prevent ``fromisoformat`` from
+           silently normalizing out-of-range offsets.
+
         2. **Semantic**: ``datetime.fromisoformat`` verifies that the
            calendar date and clock values are actually valid (e.g.,
-           rejects ``2026-02-30T00:00:00Z``).
+           rejects ``2026-02-30T00:00:00Z`` or ``2026-10-04T25:00:00Z``).
+
+        Leap-second support (second value 60): RFC 3339 permits leap
+        seconds under specific conditions, but Python's ``datetime``
+        does not accept second 60. This implementation intentionally
+        accepts a restricted subset of RFC 3339 that excludes leap
+        seconds. The ``time`` field is request metadata and does not
+        schedule injection, so leap-second precision is not required
+        for the application's use case.
         """
         if not isinstance(value, str):
             raise ValueError(
