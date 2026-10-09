@@ -177,9 +177,11 @@ portable source-file path as its `source_runs` identity, so for telemetry the
 source-file identity and the source/run identity coincide. A prepared
 **candidate** manifest instead records the candidate file as `source` and the
 originating telemetry files as `source_runs`. The evaluator therefore compares
-the artifact's recorded training source identities against the evaluation
-manifest's recorded **source files *and* recorded source/run identities**, so a
-training source that appears only as a run label cannot slip past the check.
+identities using the union of **recorded source files *and* recorded
+source/run identities** on both sides: evaluation and calibration each use this
+symmetric identity set. A training source that appears only as a run label, or
+a calibration lineage recorded only in `source_runs`, cannot slip past the
+check.
 
 ### Identity comparison
 
@@ -192,8 +194,8 @@ overlap.
 
 The report exposes both identity lists, the overlap entries with the keys they
 matched on, the ambiguous matches, the counts (training sources, evaluation
-sources, evaluation source/runs, calibration sources, and each overlap count),
-the disjointness booleans, and the resulting status:
+sources, evaluation source/runs, calibration sources, calibration source/runs,
+and each overlap count), the disjointness booleans, and the resulting status:
 `established`, `violated`, or `unestablished`.
 
 When independence fails, the evaluator **does not load or score any

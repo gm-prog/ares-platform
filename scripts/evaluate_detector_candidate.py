@@ -1072,9 +1072,21 @@ def evaluate_candidate(
     calibration_sources = [
         str(entry["source"]) for entry in calibration["source_files"]
     ]
+    calibration_runs = sorted(
+        {
+            str(run)
+            for entry in calibration["source_files"]
+            for run in entry["source_runs"]
+        }
+    )
+    # Calibration identity is symmetric with evaluation identity: the union of
+    # recorded source-file paths and recorded source/run identities. A prepared
+    # candidate manifest may record the originating telemetry file only as a
+    # source/run, so omitting source_runs would let a shared lineage slip past.
+    calibration_identity_values = sorted(set(calibration_sources) | set(calibration_runs))
     training_table = _identity_table(training_sources, base)
     evaluation_table = _identity_table(evaluation_identity_values, base)
-    calibration_table = _identity_table(calibration_sources, base)
+    calibration_table = _identity_table(calibration_identity_values, base)
     training_vs_evaluation = _compare_identity_sets(training_table, evaluation_table)
     calibration_vs_evaluation = _compare_identity_sets(calibration_table, evaluation_table)
     training_vs_calibration = _compare_identity_sets(training_table, calibration_table)
@@ -1132,24 +1144,40 @@ def evaluate_candidate(
             "recorded source files and recorded source/run identities"
         ),
         "calibration_sources": sorted(calibration_sources),
+        "calibration_source_runs": calibration_runs,
+        "calibration_identity_scope": (
+            "recorded source files and recorded source/run identities"
+        ),
         "counts": {
             "training_sources": len(training_sources),
             "evaluation_sources": len(evaluation_sources),
             "evaluation_source_runs": len(evaluation_runs),
             "calibration_sources": len(calibration_sources),
+            "calibration_source_runs": len(calibration_runs),
             "training_evaluation_overlap": len(overlap["training_evaluation"]),
             "calibration_evaluation_overlap": len(overlap["calibration_evaluation"]),
             "training_calibration_overlap": len(overlap["training_calibration"]),
         },
         "overlap": overlap,
         "ambiguous_matches": ambiguous,
-        "training_evaluation_disjoint": not overlap["training_evaluation"],
-        "calibration_evaluation_disjoint": not overlap["calibration_evaluation"],
+        "training_evaluation_disjoint": (
+            not overlap["training_evaluation"]
+            and not ambiguous["training_evaluation"]
+        ),
+        "calibration_evaluation_disjoint": (
+            not overlap["calibration_evaluation"]
+            and not ambiguous["calibration_evaluation"]
+        ),
         "established": established,
         "status": (
             "established"
             if established
-            else ("violated" if (overlap["training_evaluation"] or ambiguous["training_evaluation"]) else "unestablished")
+            else ("violated" if (
+                overlap["training_evaluation"]
+                or ambiguous["training_evaluation"]
+                or overlap["calibration_evaluation"]
+                or ambiguous["calibration_evaluation"]
+            ) else "unestablished")
         ),
         "notes": notes,
     }
@@ -1685,6 +1713,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"{independence['counts']['training_evaluation_overlap']}"
     )
     lines.append(
+        f"- calibration source/run(s): "
+        f"{independence['counts']['calibration_sources']} files, "
+        f"{independence['counts']['calibration_source_runs']} recorded source/run identities"
+    )
+    lines.append(
         f"- calibration vs evaluation overlap: "
         f"{independence['counts']['calibration_evaluation_overlap']}"
     )
@@ -1701,6 +1734,10 @@ def render_markdown(report: dict[str, Any]) -> str:
         "recorded source/run identities"
     )
     lines.append(
+        "- calibration identities compared: recorded source files **and** "
+        "recorded source/run identities"
+    )
+    lines.append(
         "- recorded provenance is evidence for this check, not cryptographic "
         "proof of historical training-data usage"
     )
@@ -1714,6 +1751,23 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("")
     for source in independence["evaluation_sources"]:
         lines.append(f"- `{source}`")
+    if independence.get("evaluation_source_runs"):
+        lines.append("")
+        lines.append("**Recorded source/run identities:**")
+        lines.append("")
+        for run in independence["evaluation_source_runs"]:
+            lines.append(f"- `{run}`")
+    lines.append("")
+    lines.append("### Calibration source/run identities")
+    lines.append("")
+    for source in independence["calibration_sources"]:
+        lines.append(f"- `{source}`")
+    if independence.get("calibration_source_runs"):
+        lines.append("")
+        lines.append("**Recorded source/run identities:**")
+        lines.append("")
+        for run in independence["calibration_source_runs"]:
+            lines.append(f"- `{run}`")
     lines.append("")
     lines.append("## Methodology")
     lines.append("")
