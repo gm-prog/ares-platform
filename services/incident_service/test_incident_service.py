@@ -157,6 +157,11 @@ def counters_snapshot(client) -> dict:
     return client.get("/metrics").json()["counters"]
 
 
+def metrics_snapshot(client) -> dict:
+    """Full metrics payload including counters and per-service breakdowns."""
+    return client.get("/metrics").json()
+
+
 # --- health --------------------------------------------------------------------
 
 
@@ -3049,7 +3054,7 @@ def test_break_event_writes_helper_is_self_contained(store):
 def test_observation_rejects_numeric_timestamp_for_observed_at(client, store, invalid_value):
     """observed_at rejects numeric timestamp representations without side effects."""
     before_db = _database_content_hash(store.db_path)
-    before_counters = counters_snapshot(client)
+    before_metrics = metrics_snapshot(client)
     payload = {
         "observation_id": "obs_reject_numeric",
         "observed_at": invalid_value,
@@ -3066,7 +3071,7 @@ def test_observation_rejects_numeric_timestamp_for_observed_at(client, store, in
     )
     assert store.get_observation("obs_reject_numeric") is None
     assert _database_content_hash(store.db_path) == before_db
-    assert counters_snapshot(client) == before_counters
+    assert metrics_snapshot(client) == before_metrics
 
 
 @pytest.mark.parametrize(
@@ -3088,7 +3093,7 @@ def test_observation_rejects_numeric_timestamp_for_observed_at(client, store, in
 def test_alert_rejects_numeric_timestamp_for_fired_at(client, store, invalid_value):
     """fired_at rejects numeric timestamp representations without side effects."""
     before_db = _database_content_hash(store.db_path)
-    before_counters = counters_snapshot(client)
+    before_metrics = metrics_snapshot(client)
     payload = {
         "alert_id": "alert_reject_numeric",
         "status": "firing",
@@ -3104,7 +3109,7 @@ def test_alert_rejects_numeric_timestamp_for_fired_at(client, store, invalid_val
     )
     assert store.get_alert("alert_reject_numeric") is None
     assert _database_content_hash(store.db_path) == before_db
-    assert counters_snapshot(client) == before_counters
+    assert metrics_snapshot(client) == before_metrics
 
 
 def test_observation_accepts_valid_utc_observed_at(client, store):
@@ -3154,9 +3159,9 @@ def test_observation_accepts_valid_offset_observed_at(client, store):
 
 
 def test_observation_rejects_naive_observed_at(client, store):
-    """A timezone-naive timestamp is rejected without persistence or counter changes."""
+    """A timezone-naive timestamp is rejected without persistence or metric changes."""
     before_db = _database_content_hash(store.db_path)
-    before_counters = counters_snapshot(client)
+    before_metrics = metrics_snapshot(client)
     payload = {
         "observation_id": "obs_reject_naive",
         "observed_at": "2026-10-04T12:00:00",
@@ -3173,7 +3178,7 @@ def test_observation_rejects_naive_observed_at(client, store):
     )
     assert store.get_observation("obs_reject_naive") is None
     assert _database_content_hash(store.db_path) == before_db
-    assert counters_snapshot(client) == before_counters
+    assert metrics_snapshot(client) == before_metrics
 
 
 def test_alert_accepts_valid_utc_fired_at(client, store):
@@ -3200,7 +3205,7 @@ def test_alert_accepts_valid_utc_fired_at(client, store):
 def test_alert_rejects_naive_fired_at(client, store):
     """A timezone-naive alert timestamp is rejected without side effects."""
     before_db = _database_content_hash(store.db_path)
-    before_counters = counters_snapshot(client)
+    before_metrics = metrics_snapshot(client)
     payload = {
         "alert_id": "alert_reject_naive",
         "status": "firing",
@@ -3216,4 +3221,4 @@ def test_alert_rejects_naive_fired_at(client, store):
     )
     assert store.get_alert("alert_reject_naive") is None
     assert _database_content_hash(store.db_path) == before_db
-    assert counters_snapshot(client) == before_counters
+    assert metrics_snapshot(client) == before_metrics
