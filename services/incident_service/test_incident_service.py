@@ -157,6 +157,11 @@ def counters_snapshot(client) -> dict:
     return client.get("/metrics").json()["counters"]
 
 
+def metrics_snapshot(client) -> dict:
+    """Full metrics payload including counters and per-service breakdowns."""
+    return client.get("/metrics").json()
+
+
 # --- health --------------------------------------------------------------------
 
 
@@ -3018,3 +3023,202 @@ def test_break_event_writes_helper_is_self_contained(store):
                       '2026-10-05T10:00:00.000000+00:00', 1)
             """
         )
+
+
+# --- datetime input type enforcement ----------------------------------------
+#
+# Pydantic's default datetime coercion accepts numeric Unix timestamps and
+# numeric strings. The incident service contract requires explicit ISO 8601
+# date-time strings with timezone information. These tests reject numeric,
+# scientific-notation, and non-string representations for both observed_at and
+# fired_at, and prove rejected payloads do not change database state or custom
+# route counters.
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [
+        pytest.param(1696420800, id="numeric-int"),
+        pytest.param("1696420800", id="numeric-str"),
+        pytest.param(1696420800.5, id="numeric-float"),
+        pytest.param(None, id="null"),
+        pytest.param(True, id="bool"),
+        pytest.param("1.6964208e9", id="numeric-scientific-lower"),
+        pytest.param("1.6964208e+9", id="numeric-scientific-explicit-plus"),
+        pytest.param("1.6964208e-9", id="numeric-scientific-negative-exponent"),
+        pytest.param("-1.6964208e9", id="numeric-scientific-negative-value"),
+        pytest.param("+1.6964208E9", id="numeric-scientific-uppercase-e"),
+        pytest.param(" 1.6964208e9 ", id="numeric-scientific-surrounding-whitespace"),
+    ],
+)
+def test_observation_rejects_numeric_timestamp_for_observed_at(client, store, invalid_value):
+    """observed_at rejects numeric timestamp representations without side effects."""
+    before_db = _database_content_hash(store.db_path)
+    before_metrics = metrics_snapshot(client)
+    payload = {
+        "observation_id": "obs_reject_numeric",
+        "observed_at": invalid_value,
+        "service_name": "payment_service",
+        "window_seconds": 10.0,
+        "request_count": 100,
+        "error_count": 5,
+        "error_rate_pct": 5.0,
+        "avg_latency_ms": 50.0,
+    }
+    response = client.post("/api/v1/telemetry/observations", json=payload)
+    assert response.status_code == 400, (
+        f"Expected 400 for {invalid_value!r}, got {response.status_code}: {response.text}"
+    )
+    assert store.get_observation("obs_reject_numeric") is None
+    assert _database_content_hash(store.db_path) == before_db
+    assert metrics_snapshot(client) == before_metrics
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [
+        pytest.param(1696420800, id="numeric-int"),
+        pytest.param("1696420800", id="numeric-str"),
+        pytest.param(1696420800.5, id="numeric-float"),
+        pytest.param(None, id="null"),
+        pytest.param(True, id="bool"),
+        pytest.param("1.6964208e9", id="numeric-scientific-lower"),
+        pytest.param("1.6964208e+9", id="numeric-scientific-explicit-plus"),
+        pytest.param("1.6964208e-9", id="numeric-scientific-negative-exponent"),
+        pytest.param("-1.6964208e9", id="numeric-scientific-negative-value"),
+        pytest.param("+1.6964208E9", id="numeric-scientific-uppercase-e"),
+        pytest.param(" 1.6964208e9 ", id="numeric-scientific-surrounding-whitespace"),
+    ],
+)
+def test_alert_rejects_numeric_timestamp_for_fired_at(client, store, invalid_value):
+    """fired_at rejects numeric timestamp representations without side effects."""
+    before_db = _database_content_hash(store.db_path)
+    before_metrics = metrics_snapshot(client)
+    payload = {
+        "alert_id": "alert_reject_numeric",
+        "status": "firing",
+        "service_name": "payment_service",
+        "severity": "high",
+        "condition": "error_rate > 5%",
+        "summary": "High error rate detected",
+        "fired_at": invalid_value,
+    }
+    response = client.post("/api/v1/alerts", json=payload)
+    assert response.status_code == 400, (
+        f"Expected 400 for {invalid_value!r}, got {response.status_code}: {response.text}"
+    )
+    assert store.get_alert("alert_reject_numeric") is None
+    assert _database_content_hash(store.db_path) == before_db
+    assert metrics_snapshot(client) == before_metrics
+
+
+def test_observation_accepts_valid_utc_observed_at(client, store):
+    """Valid UTC timestamps are accepted, persisted, and counted."""
+    before_counters = counters_snapshot(client)
+    payload = {
+        "observation_id": "obs_accept_utc",
+        "observed_at": "2026-10-04T12:00:00Z",
+        "service_name": "payment_service",
+        "window_seconds": 10.0,
+        "request_count": 100,
+        "error_count": 5,
+        "error_rate_pct": 5.0,
+        "avg_latency_ms": 50.0,
+    }
+    response = client.post("/api/v1/telemetry/observations", json=payload)
+    assert response.status_code == 201, (
+        f"Expected 201 for valid UTC, got {response.status_code}: {response.text}"
+    )
+    assert store.get_observation("obs_accept_utc") is not None
+    after_counters = counters_snapshot(client)
+    assert after_counters.get("ares_incident_telemetry_ingest_attempts_total", 0) == before_counters.get("ares_incident_telemetry_ingest_attempts_total", 0) + 1
+    assert after_counters.get("ares_incident_telemetry_observations_stored_total", 0) == before_counters.get("ares_incident_telemetry_observations_stored_total", 0) + 1
+
+
+def test_observation_accepts_valid_offset_observed_at(client, store):
+    """Valid offset timestamps are accepted, persisted, and counted."""
+    before_counters = counters_snapshot(client)
+    payload = {
+        "observation_id": "obs_accept_offset",
+        "observed_at": "2026-10-04T12:00:00+05:30",
+        "service_name": "payment_service",
+        "window_seconds": 10.0,
+        "request_count": 100,
+        "error_count": 5,
+        "error_rate_pct": 5.0,
+        "avg_latency_ms": 50.0,
+    }
+    response = client.post("/api/v1/telemetry/observations", json=payload)
+    assert response.status_code == 201, (
+        f"Expected 201 for valid offset, got {response.status_code}: {response.text}"
+    )
+    assert store.get_observation("obs_accept_offset") is not None
+    after_counters = counters_snapshot(client)
+    assert after_counters.get("ares_incident_telemetry_ingest_attempts_total", 0) == before_counters.get("ares_incident_telemetry_ingest_attempts_total", 0) + 1
+    assert after_counters.get("ares_incident_telemetry_observations_stored_total", 0) == before_counters.get("ares_incident_telemetry_observations_stored_total", 0) + 1
+
+
+def test_observation_rejects_naive_observed_at(client, store):
+    """A timezone-naive timestamp is rejected without persistence or metric changes."""
+    before_db = _database_content_hash(store.db_path)
+    before_metrics = metrics_snapshot(client)
+    payload = {
+        "observation_id": "obs_reject_naive",
+        "observed_at": "2026-10-04T12:00:00",
+        "service_name": "payment_service",
+        "window_seconds": 10.0,
+        "request_count": 100,
+        "error_count": 5,
+        "error_rate_pct": 5.0,
+        "avg_latency_ms": 50.0,
+    }
+    response = client.post("/api/v1/telemetry/observations", json=payload)
+    assert response.status_code == 400, (
+        f"Expected 400 for naive timestamp, got {response.status_code}: {response.text}"
+    )
+    assert store.get_observation("obs_reject_naive") is None
+    assert _database_content_hash(store.db_path) == before_db
+    assert metrics_snapshot(client) == before_metrics
+
+
+def test_alert_accepts_valid_utc_fired_at(client, store):
+    """Valid UTC alert timestamps are accepted, persisted, and counted."""
+    before_counters = counters_snapshot(client)
+    payload = {
+        "alert_id": "alert_accept_utc",
+        "status": "firing",
+        "service_name": "payment_service",
+        "severity": "high",
+        "condition": "error_rate > 5%",
+        "summary": "High error rate detected",
+        "fired_at": "2026-10-04T12:00:00Z",
+    }
+    response = client.post("/api/v1/alerts", json=payload)
+    assert response.status_code == 201, (
+        f"Expected 201 for new valid alert, got {response.status_code}: {response.text}"
+    )
+    assert store.get_alert("alert_accept_utc") is not None
+    after_counters = counters_snapshot(client)
+    assert after_counters.get("ares_incident_alerts_received_total", 0) == before_counters.get("ares_incident_alerts_received_total", 0) + 1
+
+
+def test_alert_rejects_naive_fired_at(client, store):
+    """A timezone-naive alert timestamp is rejected without side effects."""
+    before_db = _database_content_hash(store.db_path)
+    before_metrics = metrics_snapshot(client)
+    payload = {
+        "alert_id": "alert_reject_naive",
+        "status": "firing",
+        "service_name": "payment_service",
+        "severity": "high",
+        "condition": "error_rate > 5%",
+        "summary": "High error rate detected",
+        "fired_at": "2026-10-04T12:00:00",
+    }
+    response = client.post("/api/v1/alerts", json=payload)
+    assert response.status_code == 400, (
+        f"Expected 400 for naive timestamp, got {response.status_code}: {response.text}"
+    )
+    assert store.get_alert("alert_reject_naive") is None
+    assert _database_content_hash(store.db_path) == before_db
+    assert metrics_snapshot(client) == before_metrics
