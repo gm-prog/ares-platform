@@ -2,7 +2,7 @@ import re
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 #: Chaos parameter bounds. These are finite, documented, and local-prototype
 #: safe: they prevent accidental or malicious long sleeps and CPU spins.
@@ -123,3 +123,26 @@ class ChaosPayload(BaseModel):
                 "time contains invalid date or time values"
             ) from exc
         return value
+
+    @model_validator(mode="after")
+    def _reject_explicit_null_for_optional_numeric_fields(self) -> "ChaosPayload":
+        """Reject explicitly supplied ``null`` for optional numeric fields.
+
+        ``durationSec`` and ``latencyMs`` are ``Optional[StrictInt]`` with
+        ``default=None``. When the caller omits the field, the default applies.
+        When the caller explicitly supplies ``null``, Pydantic treats it
+        identically to omission — but the JSON Schema declares these as
+        ``integer`` (not nullable). Explicit ``null`` is therefore ambiguous
+        and inconsistent with the schema contract.
+
+        ``model_fields_set`` distinguishes omitted fields (not in the set) from
+        explicitly supplied ``null`` (in the set with value ``None``). Only the
+        latter is rejected.
+        """
+        for field_name in ("durationSec", "latencyMs"):
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(
+                    f"{field_name} must be an integer when supplied; "
+                    f"omit the field to use the default"
+                )
+        return self

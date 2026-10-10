@@ -904,3 +904,188 @@ def test_chaos_whitespace_or_newline_timestamp_rejected_by_header(invalid_time):
         f"Expected 400 for {invalid_time!r}, got {response.status_code}: {response.text}"
     )
     assert chaos_counter_value("network_delay", "success") == before
+
+
+# --- Finding A regression: double-injection prevention ------------------------
+
+
+def test_chaos_header_plus_body_on_inject_route_rejected():
+    """POST /api/v1/chaos/inject with x-ares-chaos header returns 400.
+
+    The body route is the sole input path for this endpoint. Supplying both
+    header and body is ambiguous; the middleware rejects the request before
+    any injection occurs.
+    """
+    payload = valid_payload("pod_failure")
+    before_success = chaos_counter_value("pod_failure", "success")
+
+    response = client.post(
+        "/api/v1/chaos/inject",
+        json=payload,
+        headers={"x-ares-chaos": json.dumps(payload)},
+    )
+
+    assert response.status_code == 400, (
+        f"Expected 400 for header+body on inject route, "
+        f"got {response.status_code}: {response.text}"
+    )
+    assert chaos_counter_value("pod_failure", "success") == before_success
+
+
+def test_chaos_header_plus_invalid_body_causes_no_injection():
+    """Header + invalid body: zero injections, no counter change.
+
+    When both x-ares-chaos and an invalid body are sent to /api/v1/chaos/inject,
+    the middleware must reject before any injection, and the body route must
+    never be reached.
+    """
+    header_payload = valid_payload("pod_failure")
+    invalid_body = {"time": "not-a-date", "targetService": "base_service", "scenario": "pod_failure"}
+    before_success = chaos_counter_value("pod_failure", "success")
+
+    response = client.post(
+        "/api/v1/chaos/inject",
+        json=invalid_body,
+        headers={"x-ares-chaos": json.dumps(header_payload)},
+    )
+
+    assert response.status_code == 400, (
+        f"Expected 400 (header rejected on inject route), "
+        f"got {response.status_code}: {response.text}"
+    )
+    assert chaos_counter_value("pod_failure", "success") == before_success
+
+
+def test_chaos_header_on_non_inject_route_still_works(monkeypatch):
+    """x-ares-chaos on /api/v1/resource still triggers header injection."""
+    calls = []
+
+    async def fake_apply(self, payload):
+        calls.append(payload.scenario)
+        return {"triggered": True, "scenario": payload.scenario}
+
+    monkeypatch.setattr(ChaosInjector, "apply", fake_apply)
+
+    payload = valid_payload("pod_failure")
+    response = client.get("/api/v1/resource", headers={"x-ares-chaos": json.dumps(payload)})
+
+    assert response.status_code == 200
+    assert len(calls) == 1
+    assert calls[0] == "pod_failure"
+
+
+def test_chaos_body_without_header_still_works(monkeypatch):
+    """POST /api/v1/chaos/inject without header still works normally."""
+    calls = []
+
+    async def fake_apply(self, payload):
+        calls.append(payload.scenario)
+        return {"triggered": True, "scenario": payload.scenario}
+
+    monkeypatch.setattr(ChaosInjector, "apply", fake_apply)
+
+    payload = valid_payload("pod_failure")
+    response = client.post("/api/v1/chaos/inject", json=payload)
+
+    assert response.status_code == 200
+    assert len(calls) == 1
+
+
+# --- Finding B regression: explicit null for optional numeric fields ----------
+
+
+def test_chaos_explicit_null_durationSec_rejected_by_body():
+    """Explicit null for durationSec is rejected (not treated as omission)."""
+    payload = valid_payload("network_delay", durationSec=None)
+    before = chaos_counter_value("network_delay", "success")
+
+    response = client.post("/api/v1/chaos/inject", json=payload)
+
+    assert response.status_code in (400, 422), (
+        f"Expected 400/422 for explicit null durationSec, "
+        f"got {response.status_code}: {response.text}"
+    )
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_explicit_null_durationSec_rejected_by_header():
+    """Explicit null for durationSec via header is rejected."""
+    payload = valid_payload("network_delay", durationSec=None)
+    before = chaos_counter_value("network_delay", "success")
+
+    response = client.get(
+        "/api/v1/resource",
+        headers={"x-ares-chaos": json.dumps(payload)},
+    )
+
+    assert response.status_code == 400, (
+        f"Expected 400 for explicit null durationSec via header, "
+        f"got {response.status_code}: {response.text}"
+    )
+    assert chaos_counter_value("network_delay", "success") == before
+
+
+def test_chaos_explicit_null_latencyMs_rejected_by_body():
+    """Explicit null for latencyMs is rejected."""
+    payload = valid_payload("cpu_spike", latencyMs=None)
+    before = chaos_counter_value("cpu_spike", "success")
+
+    response = client.post("/api/v1/chaos/inject", json=payload)
+
+    assert response.status_code in (400, 422), (
+        f"Expected 400/422 for explicit null latencyMs, "
+        f"got {response.status_code}: {response.text}"
+    )
+    assert chaos_counter_value("cpu_spike", "success") == before
+
+
+def test_chaos_explicit_null_on_scenario_with_no_params_rejected():
+    """Explicit null on pod_failure (accepts neither param) is rejected."""
+    payload = valid_payload("pod_failure", latencyMs=None)
+    before = chaos_counter_value("pod_failure", "success")
+
+    response = client.post("/api/v1/chaos/inject", json=payload)
+
+    assert response.status_code in (400, 422), (
+        f"Expected 400/422 for explicit null on parameterless scenario, "
+        f"got {response.status_code}: {response.text}"
+    )
+    assert chaos_counter_value("pod_failure", "success") == before
+
+
+def test_chaos_omitted_optional_params_still_use_defaults(monkeypatch):
+    """Omitted optional parameters still work (not confused with explicit null)."""
+    calls = []
+
+    async def fake_latency(self, ms):
+        calls.append(("latency", ms))
+
+    monkeypatch.setattr(ChaosInjector, "inject_latency", fake_latency)
+
+    payload = valid_payload("network_delay")  # latencyMs omitted
+    response = client.post("/api/v1/chaos/inject", json=payload)
+
+    assert response.status_code == 200
+    assert len(calls) == 1
+    assert calls[0] == ("latency", 1000)  # default value
+
+
+def test_chaos_explicit_valid_params_still_accepted(monkeypatch):
+    """Explicit valid values for accepted params still work."""
+    calls = []
+
+    async def fake_latency(self, ms):
+        calls.append(("latency", ms))
+
+    async def fake_cpu(self, sec):
+        calls.append(("cpu", sec))
+
+    monkeypatch.setattr(ChaosInjector, "inject_latency", fake_latency)
+    monkeypatch.setattr(ChaosInjector, "inject_cpu_spike", fake_cpu)
+
+    payload = valid_payload("combined_chaos", latencyMs=500, durationSec=3)
+    response = client.post("/api/v1/chaos/inject", json=payload)
+
+    assert response.status_code == 200
+    assert ("latency", 500) in calls
+    assert ("cpu", 3) in calls

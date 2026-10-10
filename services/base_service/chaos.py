@@ -112,6 +112,22 @@ def register_chaos_handlers(app: FastAPI, injector: ChaosInjector) -> None:
     async def chaos_header_middleware(request: Request, call_next):
         chaos_header = request.headers.get("x-ares-chaos")
         if chaos_header:
+            # The POST /api/v1/chaos/inject route uses the request body as its
+            # sole input. Supplying x-ares-chaos on that route is ambiguous
+            # (two ingress mechanisms for one endpoint) and is rejected before
+            # any injection to prevent double-injection or side-effects before
+            # body validation.
+            if request.url.path == "/api/v1/chaos/inject":
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={
+                        "detail": (
+                            "x-ares-chaos header is not accepted on "
+                            "/api/v1/chaos/inject; use the request body"
+                        ),
+                    },
+                )
+
             try:
                 data = json.loads(chaos_header)
             except (json.JSONDecodeError, ValueError):
