@@ -116,10 +116,27 @@ def _require_string_datetime(value: object, field: str) -> str:
         raise ValueError(
             f"{field} must be an ISO 8601 date-time string, not {type(value).__name__}"
         )
-    # Reject pure numeric strings that Pydantic would coerce to datetime.
-    # A valid date-time string contains non-digit characters (e.g., '-', 'T', ':').
-    stripped = value.replace(".", "").replace("-", "").replace("+", "")
-    if stripped.isdigit():
+    # Reject numeric timestamp representations, including scientific notation
+    # (e.g. "1.6964208e9") and surrounding whitespace, before datetime coercion.
+    # This intentionally recognizes numeric literals only; ordinary date-time
+    # strings contain date/time separators and therefore do not match.
+    candidate = value.strip()
+    if candidate[:1] in {"+", "-"}:
+        candidate = candidate[1:]
+    mantissa, exponent_marker, exponent = candidate.lower().partition("e")
+    if exponent_marker and exponent[:1] in {"+", "-"}:
+        exponent = exponent[1:]
+    mantissa_digits = mantissa.replace(".", "")
+    numeric_mantissa = (
+        bool(mantissa_digits)
+        and mantissa.count(".") <= 1
+        and mantissa_digits.isascii()
+        and mantissa_digits.isdigit()
+    )
+    numeric_exponent = not exponent_marker or (
+        bool(exponent) and exponent.isascii() and exponent.isdigit()
+    )
+    if numeric_mantissa and numeric_exponent:
         raise ValueError(
             f"{field} must be an ISO 8601 date-time string, not a numeric timestamp"
         )

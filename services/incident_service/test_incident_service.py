@@ -3024,9 +3024,10 @@ def test_break_event_writes_helper_is_self_contained(store):
 #
 # Pydantic's default datetime coercion accepts numeric Unix timestamps and
 # numeric strings. The incident service contract requires explicit ISO 8601
-# date-time strings with timezone information. These tests verify that numeric
-# and non-string inputs are rejected for both ``observed_at`` (telemetry
-# observations) and ``fired_at`` (alerts).
+# date-time strings with timezone information. These tests reject numeric,
+# scientific-notation, and non-string representations for both observed_at and
+# fired_at, and prove rejected payloads do not change database state or custom
+# route counters.
 
 
 @pytest.mark.parametrize(
@@ -3037,10 +3038,18 @@ def test_break_event_writes_helper_is_self_contained(store):
         pytest.param(1696420800.5, id="numeric-float"),
         pytest.param(None, id="null"),
         pytest.param(True, id="bool"),
+        pytest.param("1.6964208e9", id="numeric-scientific-lower"),
+        pytest.param("1.6964208e+9", id="numeric-scientific-explicit-plus"),
+        pytest.param("1.6964208e-9", id="numeric-scientific-negative-exponent"),
+        pytest.param("-1.6964208e9", id="numeric-scientific-negative-value"),
+        pytest.param("+1.6964208E9", id="numeric-scientific-uppercase-e"),
+        pytest.param(" 1.6964208e9 ", id="numeric-scientific-surrounding-whitespace"),
     ],
 )
-def test_observation_rejects_numeric_timestamp_for_observed_at(client, invalid_value):
-    """``observed_at`` must be a string, not a numeric timestamp or non-string."""
+def test_observation_rejects_numeric_timestamp_for_observed_at(client, store, invalid_value):
+    """observed_at rejects numeric timestamp representations without side effects."""
+    before_db = _database_content_hash(store.db_path)
+    before_counters = counters_snapshot(client)
     payload = {
         "observation_id": "obs_reject_numeric",
         "observed_at": invalid_value,
@@ -3055,6 +3064,9 @@ def test_observation_rejects_numeric_timestamp_for_observed_at(client, invalid_v
     assert response.status_code == 400, (
         f"Expected 400 for {invalid_value!r}, got {response.status_code}: {response.text}"
     )
+    assert store.get_observation("obs_reject_numeric") is None
+    assert _database_content_hash(store.db_path) == before_db
+    assert counters_snapshot(client) == before_counters
 
 
 @pytest.mark.parametrize(
@@ -3065,10 +3077,18 @@ def test_observation_rejects_numeric_timestamp_for_observed_at(client, invalid_v
         pytest.param(1696420800.5, id="numeric-float"),
         pytest.param(None, id="null"),
         pytest.param(True, id="bool"),
+        pytest.param("1.6964208e9", id="numeric-scientific-lower"),
+        pytest.param("1.6964208e+9", id="numeric-scientific-explicit-plus"),
+        pytest.param("1.6964208e-9", id="numeric-scientific-negative-exponent"),
+        pytest.param("-1.6964208e9", id="numeric-scientific-negative-value"),
+        pytest.param("+1.6964208E9", id="numeric-scientific-uppercase-e"),
+        pytest.param(" 1.6964208e9 ", id="numeric-scientific-surrounding-whitespace"),
     ],
 )
-def test_alert_rejects_numeric_timestamp_for_fired_at(client, invalid_value):
-    """``fired_at`` must be a string, not a numeric timestamp or non-string."""
+def test_alert_rejects_numeric_timestamp_for_fired_at(client, store, invalid_value):
+    """fired_at rejects numeric timestamp representations without side effects."""
+    before_db = _database_content_hash(store.db_path)
+    before_counters = counters_snapshot(client)
     payload = {
         "alert_id": "alert_reject_numeric",
         "status": "firing",
@@ -3082,10 +3102,14 @@ def test_alert_rejects_numeric_timestamp_for_fired_at(client, invalid_value):
     assert response.status_code == 400, (
         f"Expected 400 for {invalid_value!r}, got {response.status_code}: {response.text}"
     )
+    assert store.get_alert("alert_reject_numeric") is None
+    assert _database_content_hash(store.db_path) == before_db
+    assert counters_snapshot(client) == before_counters
 
 
-def test_observation_accepts_valid_utc_observed_at(client):
-    """A valid RFC 3339 timestamp with timezone must be accepted."""
+def test_observation_accepts_valid_utc_observed_at(client, store):
+    """Valid UTC timestamps are accepted, persisted, and counted."""
+    before_counters = counters_snapshot(client)
     payload = {
         "observation_id": "obs_accept_utc",
         "observed_at": "2026-10-04T12:00:00Z",
@@ -3100,10 +3124,15 @@ def test_observation_accepts_valid_utc_observed_at(client):
     assert response.status_code == 201, (
         f"Expected 201 for valid UTC, got {response.status_code}: {response.text}"
     )
+    assert store.get_observation("obs_accept_utc") is not None
+    after_counters = counters_snapshot(client)
+    assert after_counters.get("ares_incident_telemetry_ingest_attempts_total", 0) == before_counters.get("ares_incident_telemetry_ingest_attempts_total", 0) + 1
+    assert after_counters.get("ares_incident_telemetry_observations_stored_total", 0) == before_counters.get("ares_incident_telemetry_observations_stored_total", 0) + 1
 
 
-def test_observation_accepts_valid_offset_observed_at(client):
-    """A valid RFC 3339 timestamp with numeric offset must be accepted."""
+def test_observation_accepts_valid_offset_observed_at(client, store):
+    """Valid offset timestamps are accepted, persisted, and counted."""
+    before_counters = counters_snapshot(client)
     payload = {
         "observation_id": "obs_accept_offset",
         "observed_at": "2026-10-04T12:00:00+05:30",
@@ -3118,6 +3147,10 @@ def test_observation_accepts_valid_offset_observed_at(client):
     assert response.status_code == 201, (
         f"Expected 201 for valid offset, got {response.status_code}: {response.text}"
     )
+    assert store.get_observation("obs_accept_offset") is not None
+    after_counters = counters_snapshot(client)
+    assert after_counters.get("ares_incident_telemetry_ingest_attempts_total", 0) == before_counters.get("ares_incident_telemetry_ingest_attempts_total", 0) + 1
+    assert after_counters.get("ares_incident_telemetry_observations_stored_total", 0) == before_counters.get("ares_incident_telemetry_observations_stored_total", 0) + 1
 
 
 def test_observation_rejects_naive_observed_at(client):
@@ -3138,8 +3171,9 @@ def test_observation_rejects_naive_observed_at(client):
     )
 
 
-def test_alert_accepts_valid_utc_fired_at(client):
-    """A valid RFC 3339 timestamp with timezone must be accepted for alerts."""
+def test_alert_accepts_valid_utc_fired_at(client, store):
+    """Valid UTC alert timestamps are accepted, persisted, and counted."""
+    before_counters = counters_snapshot(client)
     payload = {
         "alert_id": "alert_accept_utc",
         "status": "firing",
@@ -3153,6 +3187,9 @@ def test_alert_accepts_valid_utc_fired_at(client):
     assert response.status_code in (200, 201), (
         f"Expected 200/201 for valid UTC, got {response.status_code}: {response.text}"
     )
+    assert store.get_alert("alert_accept_utc") is not None
+    after_counters = counters_snapshot(client)
+    assert after_counters.get("ares_incident_alerts_received_total", 0) == before_counters.get("ares_incident_alerts_received_total", 0) + 1
 
 
 def test_alert_rejects_naive_fired_at(client):
