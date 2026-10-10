@@ -102,6 +102,47 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
+def _require_string_datetime(value: object, field: str) -> str:
+    """Reject non-string datetime inputs and numeric timestamp strings.
+
+    Pydantic's default ``datetime`` coercion accepts numeric Unix timestamps
+    (int, float) and numeric strings like ``"1696420800"``, silently converting
+    them to timezone-aware datetimes. The incident service contract requires
+    explicit ISO 8601 date-time strings with timezone information; numeric
+    representations are rejected to prevent ambiguous or unintended values
+    from entering the operational record.
+    """
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{field} must be an ISO 8601 date-time string, not {type(value).__name__}"
+        )
+    # Reject numeric timestamp representations, including scientific notation
+    # (e.g. "1.6964208e9") and surrounding whitespace, before datetime coercion.
+    # This intentionally recognizes numeric literals only; ordinary date-time
+    # strings contain date/time separators and therefore do not match.
+    candidate = value.strip()
+    if candidate[:1] in {"+", "-"}:
+        candidate = candidate[1:]
+    mantissa, exponent_marker, exponent = candidate.lower().partition("e")
+    if exponent_marker and exponent[:1] in {"+", "-"}:
+        exponent = exponent[1:]
+    mantissa_digits = mantissa.replace(".", "")
+    numeric_mantissa = (
+        bool(mantissa_digits)
+        and mantissa.count(".") <= 1
+        and mantissa_digits.isascii()
+        and mantissa_digits.isdigit()
+    )
+    numeric_exponent = not exponent_marker or (
+        bool(exponent) and exponent.isascii() and exponent.isdigit()
+    )
+    if numeric_mantissa and numeric_exponent:
+        raise ValueError(
+            f"{field} must be an ISO 8601 date-time string, not a numeric timestamp"
+        )
+    return value
+
+
 def _require_aware(value: datetime, field: str = "observed_at") -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{field} must include a timezone offset")
@@ -122,6 +163,11 @@ class TelemetryObservationIn(StrictModel):
     avg_success_latency_ms: float | None = Field(default=None, strict=True, ge=0)
     avg_error_latency_ms: float | None = Field(default=None, strict=True, ge=0)
     source_run: str | None = Field(default=None, min_length=1, max_length=300)
+
+    @field_validator("observed_at", mode="before")
+    @classmethod
+    def validate_observed_at_raw(cls, value: object) -> object:
+        return _require_string_datetime(value, "observed_at")
 
     @field_validator("observed_at")
     @classmethod
@@ -185,6 +231,11 @@ class AlertIn(StrictModel):
     fired_at: datetime
     observation_id: str | None = Field(default=None, min_length=1, max_length=200)
     labels: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("fired_at", mode="before")
+    @classmethod
+    def validate_fired_at_raw(cls, value: object) -> object:
+        return _require_string_datetime(value, "fired_at")
 
     @field_validator("fired_at")
     @classmethod
