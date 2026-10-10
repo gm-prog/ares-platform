@@ -3153,8 +3153,10 @@ def test_observation_accepts_valid_offset_observed_at(client, store):
     assert after_counters.get("ares_incident_telemetry_observations_stored_total", 0) == before_counters.get("ares_incident_telemetry_observations_stored_total", 0) + 1
 
 
-def test_observation_rejects_naive_observed_at(client):
-    """A timezone-naive timestamp must be rejected."""
+def test_observation_rejects_naive_observed_at(client, store):
+    """A timezone-naive timestamp is rejected without persistence or counter changes."""
+    before_db = _database_content_hash(store.db_path)
+    before_counters = counters_snapshot(client)
     payload = {
         "observation_id": "obs_reject_naive",
         "observed_at": "2026-10-04T12:00:00",
@@ -3169,6 +3171,9 @@ def test_observation_rejects_naive_observed_at(client):
     assert response.status_code == 400, (
         f"Expected 400 for naive timestamp, got {response.status_code}: {response.text}"
     )
+    assert store.get_observation("obs_reject_naive") is None
+    assert _database_content_hash(store.db_path) == before_db
+    assert counters_snapshot(client) == before_counters
 
 
 def test_alert_accepts_valid_utc_fired_at(client, store):
@@ -3184,16 +3189,18 @@ def test_alert_accepts_valid_utc_fired_at(client, store):
         "fired_at": "2026-10-04T12:00:00Z",
     }
     response = client.post("/api/v1/alerts", json=payload)
-    assert response.status_code in (200, 201), (
-        f"Expected 200/201 for valid UTC, got {response.status_code}: {response.text}"
+    assert response.status_code == 201, (
+        f"Expected 201 for new valid alert, got {response.status_code}: {response.text}"
     )
     assert store.get_alert("alert_accept_utc") is not None
     after_counters = counters_snapshot(client)
     assert after_counters.get("ares_incident_alerts_received_total", 0) == before_counters.get("ares_incident_alerts_received_total", 0) + 1
 
 
-def test_alert_rejects_naive_fired_at(client):
-    """A timezone-naive timestamp must be rejected for alerts."""
+def test_alert_rejects_naive_fired_at(client, store):
+    """A timezone-naive alert timestamp is rejected without side effects."""
+    before_db = _database_content_hash(store.db_path)
+    before_counters = counters_snapshot(client)
     payload = {
         "alert_id": "alert_reject_naive",
         "status": "firing",
@@ -3207,3 +3214,6 @@ def test_alert_rejects_naive_fired_at(client):
     assert response.status_code == 400, (
         f"Expected 400 for naive timestamp, got {response.status_code}: {response.text}"
     )
+    assert store.get_alert("alert_reject_naive") is None
+    assert _database_content_hash(store.db_path) == before_db
+    assert counters_snapshot(client) == before_counters
