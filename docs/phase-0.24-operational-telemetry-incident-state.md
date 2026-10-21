@@ -432,3 +432,43 @@ does not enable or serve detector weights (`POST /api/v1/detect` still returns
 `503 detector_not_ready`), does not make the platform autonomous, does not add
 remediation, and is not production-ready or production-certified. Nothing here
 should be read as an incident-response capability.
+
+## Operational safety hardening
+
+A focused pass constrains the local prototype's exposure boundaries without
+adding a new feature phase. These changes are hardening, not authentication or
+production security.
+
+**Docker build context.** The root `.dockerignore` excludes `.env` and `.env.*`
+files (at any depth) from root-context builds, so a developer's local
+environment/secret files cannot enter the anomaly-detector, payment-target, or
+incident-manager images. Required build inputs (services/, scripts/, schemas/)
+remain available.
+
+**Compose host ports.** All three Compose services bind host ports to loopback
+(`127.0.0.1:8001`, `127.0.0.1:8002`, `127.0.0.1:8003`). Container-internal
+server bindings and healthchecks are unchanged. Container-to-container
+communication by service names still works.
+
+**Chaos injection.** Both ingress paths (the POST body and the `x-ares-chaos`
+header) validate through the same `ChaosPayload` schema. Parameter bounds are
+enforced: `latencyMs` 0–10,000 ms, `durationSec` 1–5 s, `targetService` max 100
+characters. Strict integer validation rejects booleans and floats. `packetLoss`
+is not implemented and is rejected if supplied. The base-service endpoint only
+accepts `targetService="base_service"`; a different target name is rejected
+rather than silently injecting a local fault under a remote name.
+Scenario/parameter mismatches (e.g. `durationSec` on `network_delay`) are
+rejected rather than silently ignored. Malformed or non-object header values
+return 400 without invoking the injector or incrementing success counters.
+
+**Incident metric cardinality.** Per-service metric counters are bounded to at
+most 64 distinct service names. Additional unseen names are aggregated into one
+`__other__` overflow bucket. This is a metrics-only restriction: telemetry rows
+with overflow service names are still persisted normally, and global counters
+are unaffected. The overflow bucket label is reserved so a caller-supplied
+service name equal to `__other__` is mapped to the same bucket. The
+check-and-assign operation is protected by a lock for thread safety.
+
+**What this is not.** These changes do not add authentication, authorization,
+remote-exposure guarantees, or production security. The system remains a local
+prototype. Remote deployment still requires a separate security review.

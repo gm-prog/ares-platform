@@ -9,12 +9,13 @@
     "time": {
       "type": "string",
       "format": "date-time",
-      "description": "RFC 3339 timestamp for the failure injection."
+      "description": "RFC 3339 date-time string (YYYY-MM-DDTHH:MM:SS[Z|±HH:MM]) for the failure injection. The base-service endpoint acts on receipt; this field is request metadata and does not schedule future injection. Requires uppercase T separator and explicit timezone (Z or ±HH:MM with hour 00-23, minute 00-59). Leap seconds (second value 60) are not supported."
     },
     "targetService": {
       "type": "string",
       "minLength": 1,
-      "description": "Logical service targeted by the scenario."
+      "maxLength": 100,
+      "description": "Logical service targeted by the scenario. The base-service chaos endpoint only accepts targetService=\"base_service\"; it injects faults into the local base-service process only and does not remotely dispatch faults to other services."
     },
     "scenario": {
       "type": "string",
@@ -30,18 +31,14 @@
     "durationSec": {
       "type": "integer",
       "minimum": 1,
-      "description": "Optional scenario duration in seconds."
-    },
-    "packetLoss": {
-      "type": "number",
-      "minimum": 0,
-      "maximum": 100,
-      "description": "Optional packet loss percentage."
+      "maximum": 5,
+      "description": "Optional scenario duration in seconds (cpu_spike, combined_chaos). Bounded to prevent long CPU spins."
     },
     "latencyMs": {
       "type": "integer",
       "minimum": 0,
-      "description": "Optional injected network latency in milliseconds."
+      "maximum": 10000,
+      "description": "Optional injected network latency in milliseconds (network_delay, combined_chaos). Bounded to prevent long sleeps."
     }
   }
 }

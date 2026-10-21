@@ -13,6 +13,17 @@
 data/telemetry/
 data/runtime/
 
+# Local environment and secret files (developer credentials, API keys, tokens).
+# .gitignore does not protect the Docker build context, so these must be
+# excluded explicitly regardless of whether they are committed or untracked.
+# Patterns without a path separator match at any depth in Docker's matcher.
+# The explicit **/.env and **/.env.* forms document the recursive intent and
+# provide defense-in-depth across Docker versions and pattern matchers.
+.env
+.env.*
+**/.env
+**/.env.*
+
 # Dependency and tooling caches
 .venv/
 venv/

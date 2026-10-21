@@ -1,10 +1,10 @@
 import logging
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, status
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from chaos import ChaosInjector, register_chaos_handlers
-from models import ChaosPayload
+from models import CHAOS_LOCAL_TARGET_SERVICE, ChaosPayload
 from telemetry import configure_json_logging, register_telemetry
 
 
@@ -31,6 +31,17 @@ async def get_resource():
 
 @app.post("/api/v1/chaos/inject")
 async def inject_chaos(payload: ChaosPayload):
+    # The base service chaos endpoint injects faults into the local base-service
+    # process only. Rejecting a remote target name prevents the response from
+    # misrepresenting a local fault as though a different service was targeted.
+    if payload.targetService != CHAOS_LOCAL_TARGET_SERVICE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"base_service chaos endpoint only accepts "
+                f"targetService={CHAOS_LOCAL_TARGET_SERVICE!r}"
+            ),
+        )
     logger.info(
         "Chaos scenario triggered",
         extra={
@@ -38,4 +49,4 @@ async def inject_chaos(payload: ChaosPayload):
             "target_service": payload.targetService,
         },
     )
-    return await chaos_injector.apply(payload.model_dump(exclude_none=True))
+    return await chaos_injector.apply(payload)
