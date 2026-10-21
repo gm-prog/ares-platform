@@ -16,6 +16,7 @@ from scripts.run_rate_preserved_fault_campaign import (
     CampaignError,
     FaultResetError,
     PaymentClient,
+    WindowResult,
     build_observation,
     ensure_absent_outputs,
     planned_start_offsets,
@@ -883,26 +884,41 @@ def test_campaign_preflight_failure_does_not_call_reset_faults(tmp_path: Path):
 
 
 def test_campaign_after_successful_preflight_still_resets_on_failure(tmp_path: Path):
-    """After successful preflight, a campaign failure still attempts reset and leaves zero faults."""
-
-    class FailingClient(FakeClient):
-        """Client that succeeds preflight but fails during campaign execution."""
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.post_count = 0
-
-        async def post(self, url: str, json: dict = None, timeout: float = 5.0):
-            # Succeed on fault configuration during preflight and first setup
-            if "faults/configure" in url:
-                self.post_count += 1
-                # Fail after the first successful configuration (during window execution)
-                if self.post_count > 1:
-                    raise RuntimeError("Simulated campaign failure during window execution")
-            return await super().post(url, json, timeout)
-
-    client = FailingClient(latency_s=0.001)
+    """After successful preflight and degraded fault activation, a campaign failure still resets faults to zero."""
+    from scripts.run_rate_preserved_fault_campaign import RequestAttempt
+    client = FakeClient(latency_s=0.001)
     reset_called = False
     original_reset = reset_faults
+    original_run_window = run_open_loop_window
+
+    # Track which phase we're in by counting window calls
+    window_call_count = 0
+
+    async def failing_degraded_window(*args, **kwargs):
+        """Raise during the degraded window (2nd window: normal=1st, degraded=2nd)."""
+        nonlocal window_call_count
+        window_call_count += 1
+        if window_call_count == 2:
+            raise RuntimeError("Simulated failure during degraded window execution")
+        # For other windows, use a simple mock that returns valid results
+        # Create minimal attempts for the properties to work
+        attempts = [
+            RequestAttempt(
+                index=i,
+                planned_start=float(i) * 0.1,
+                actual_start=float(i) * 0.1,
+                completed_at=float(i) * 0.1 + 0.01,
+                succeeded=True,
+            )
+            for i in range(10)
+        ]
+        return WindowResult(
+            offered_request_rate_rps=kwargs.get("target_rate_rps", 10.0),
+            planned_request_starts=10,
+            attempts=attempts,
+            window_seconds=1.0,
+            concurrency_saturation_events=0,
+        )
 
     async def tracking_reset(payment):
         nonlocal reset_called
@@ -911,8 +927,9 @@ def test_campaign_after_successful_preflight_still_resets_on_failure(tmp_path: P
 
     import scripts.run_rate_preserved_fault_campaign as campaign_module
     campaign_module.reset_faults = tracking_reset
+    campaign_module.run_open_loop_window = failing_degraded_window
     try:
-        with pytest.raises(RuntimeError, match="Simulated campaign failure"):
+        with pytest.raises(RuntimeError, match="Simulated failure during degraded window"):
             asyncio.run(
                 run_campaign(
                     output_dir=tmp_path,
@@ -928,8 +945,21 @@ def test_campaign_after_successful_preflight_still_resets_on_failure(tmp_path: P
                     progress=lambda msg: None,
                 )
             )
+        # Verify that:
+        # 1. Reset was attempted after failure
         assert reset_called, "reset_faults must be called after campaign failure"
-        # Verify fault configuration is reset to zero
+        # 2. Fault configuration is exactly 0 ms / 0%
         assert client.fault_config == {"inject_latency_ms": 0.0, "error_rate_pct": 0.0}
+        # 3. The failure occurred after degraded faults were activated
+        # (window_call_count == 2 means normal window succeeded, degraded window raised)
+        assert window_call_count == 2, "Failure must occur during degraded window"
+        # 4. Degraded faults were successfully configured before the failure
+        # For "latency-only" profile, degraded config is (500.0, 0.0)
+        degraded_config = {"inject_latency_ms": 500.0, "error_rate_pct": 0.0}
+        assert degraded_config in client.configure_calls, "Degraded faults must be configured"
+        # 5. Reset was called with zero faults
+        reset_config = {"inject_latency_ms": 0.0, "error_rate_pct": 0.0}
+        assert reset_config in client.configure_calls, "Reset must configure zero faults"
     finally:
         campaign_module.reset_faults = original_reset
+        campaign_module.run_open_loop_window = original_run_window
