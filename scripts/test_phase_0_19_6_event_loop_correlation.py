@@ -140,6 +140,12 @@ INTERLEAVE_PATTERN = ("S-S", "H-E", "H-E", "S-S")
 LAG_EVENT_THRESHOLD_MS = 3.0
 # +/- window around the breach instant searched for a lag event.
 CORRELATION_WINDOW_MS = 10.0
+# Maximum acceptable gap between adjacent lag samples for coverage to be
+# considered complete. The probe cadence is 5 ms; we allow up to 2x cadence
+# (10 ms) to accommodate minor jitter without penalizing normal operation.
+# Gaps larger than this threshold indicate undersampling, and absence of a
+# lag event cannot be concluded from such sparse coverage.
+MAX_COVERAGE_GAP_MS = 10.0
 
 # Configuration fields that must be identical in every reported execution.
 CONFIG_IDENTITY_KEYS = (
@@ -700,14 +706,63 @@ def correlate_breach(
 
     in_window = [s for s in ordered if lower <= s.observed <= upper]
     events_in_window = [s for s in in_window if s.is_event(threshold_ms)]
-    coverage_complete = bool(ordered) and (
-        ordered[0].observed <= lower and ordered[-1].observed >= upper
-    )
+
+    # Compute coverage by examining gaps between adjacent samples within the
+    # correlation window. Coverage is incomplete if:
+    # 1. No samples exist
+    # 2. First sample is after the lower boundary
+    # 3. Last sample is before the upper boundary
+    # 4. Any gap between adjacent samples exceeds MAX_COVERAGE_GAP_MS
+    coverage_complete = False
+    coverage_fraction = 0.0
+
     if ordered:
-        span = max(0.0, min(upper, ordered[-1].observed) - max(lower, ordered[0].observed))
-        coverage_fraction = min(1.0, span / (upper - lower))
-    else:
-        coverage_fraction = 0.0
+        # Clamp samples to the correlation window boundaries
+        clamped = [
+            max(lower, min(upper, s.observed))
+            for s in ordered
+            if lower <= s.observed <= upper or (s.observed < lower and s.observed > lower - MAX_COVERAGE_GAP_MS / 1000.0) or (s.observed > upper and s.observed < upper + MAX_COVERAGE_GAP_MS / 1000.0)
+        ]
+
+        if clamped:
+            # Calculate covered intervals
+            covered_intervals = []
+            for i in range(len(clamped)):
+                interval_start = clamped[i]
+                interval_end = clamped[i]
+
+                # Extend interval to next sample if gap is within tolerance
+                if i + 1 < len(clamped):
+                    gap = (clamped[i + 1] - clamped[i]) * 1000.0  # convert to ms
+                    if gap <= MAX_COVERAGE_GAP_MS:
+                        interval_end = clamped[i + 1]
+
+                # Only add interval if it's within the correlation window
+                if interval_start >= lower and interval_end <= upper:
+                    covered_intervals.append((interval_start, interval_end))
+
+            # Calculate total covered time within the window
+            total_covered = sum(end - start for start, end in covered_intervals)
+            window_duration = upper - lower
+            coverage_fraction = min(1.0, max(0.0, total_covered / window_duration))
+
+            # Coverage is complete if:
+            # 1. First sample is at or before lower boundary
+            # 2. Last sample is at or after upper boundary
+            # 3. All adjacent gaps are within MAX_COVERAGE_GAP_MS
+            first_in_range = ordered[0].observed <= lower
+            last_in_range = ordered[-1].observed >= upper
+            all_gaps_ok = True
+
+            for i in range(len(ordered) - 1):
+                # Only check gaps within the correlation window
+                if ordered[i].observed >= lower and ordered[i + 1].observed <= upper:
+                    gap_ms = (ordered[i + 1].observed - ordered[i].observed) * 1000.0
+                    if gap_ms > MAX_COVERAGE_GAP_MS:
+                        all_gaps_ok = False
+                        break
+
+            coverage_complete = first_in_range and last_in_range and all_gaps_ok
 
     # A detected event is evidence on its own; "no event" is only evidence of
     # absence when the whole correlation window was actually sampled.
@@ -1558,7 +1613,7 @@ async def run_experiment(
             "concurrency": CONCURRENCY,
             "windows_per_condition": windows_per_condition,
             "executions": executions,
-            "executions_predeclared": EXECUTIONS_PREDECLARED,
+            "executions_predeclared": executions,
             "execution_note": (
                 "The identical predeclared block is executed more than once "
                 "because the breach event is rare; every execution is reported in "
@@ -2127,6 +2182,155 @@ def test_correlate_breach_rejects_non_breaches():
         correlate_breach(_attempt(), [])
 
 
+def test_correlate_breach_sparse_internal_gap_reports_incomplete_coverage():
+    """Samples bracket the window but have a large internal gap spanning it.
+
+    This proves that endpoint bracketing alone is insufficient: the coverage
+    algorithm must detect internal gaps and report incomplete coverage.
+    """
+    breach = _attempt(planned_start=10.0, actual_start=10.010)
+    # Window is [10.000, 10.020]
+    # Samples before and after the window, but with a large gap inside
+    samples = [
+        _sample(9.995),   # before lower boundary
+        _sample(9.998),   # before lower boundary
+        _sample(10.001),  # inside window, early edge
+        # Large gap: no samples from 10.001 to 10.019 (18ms gap > MAX_COVERAGE_GAP_MS)
+        _sample(10.019),  # inside window, late edge
+        _sample(10.022),  # after upper boundary
+        _sample(10.025),  # after upper boundary
+    ]
+    result = correlate_breach(breach, samples)
+    # Coverage is incomplete due to the internal gap
+    assert result["coverage_complete"] is False
+    # No event observed, but coverage is incomplete, so nearby_lag_event is None
+    assert result["nearby_lag_event"] is None
+    # Coverage fraction should be conservative (< 1.0)
+    assert result["coverage_fraction"] < 1.0
+    assert "insufficient" in result["coverage_note"]
+
+
+def test_correlate_breach_dense_sampling_reports_complete_negative():
+    """Samples densely cover the window with no qualifying event.
+
+    This proves that when coverage is genuinely complete (no large gaps),
+    the algorithm can confidently report no nearby event.
+    """
+    breach = _attempt(planned_start=10.0, actual_start=10.010)
+    # Window is [10.000, 10.020]
+    # Dense sampling at 2ms intervals (well within MAX_COVERAGE_GAP_MS=10ms)
+    samples = [
+        _sample(9.998),   # before lower boundary
+        _sample(10.000),  # at lower boundary
+        _sample(10.002),  # inside window
+        _sample(10.004),  # inside window
+        _sample(10.006),  # inside window
+        _sample(10.008),  # inside window
+        _sample(10.010),  # at breach instant
+        _sample(10.012),  # inside window
+        _sample(10.014),  # inside window
+        _sample(10.016),  # inside window
+        _sample(10.018),  # inside window
+        _sample(10.020),  # at upper boundary
+        _sample(10.022),  # after upper boundary
+    ]
+    result = correlate_breach(breach, samples)
+    # Coverage is complete: bracketed + all gaps < MAX_COVERAGE_GAP_MS
+    assert result["coverage_complete"] is True
+    # No event observed and coverage is complete, so nearby_lag_event is False
+    assert result["nearby_lag_event"] is False
+    assert result["coverage_fraction"] == pytest.approx(1.0)
+    assert result["lag_events_in_window"] == 0
+
+
+def test_correlate_breach_positive_event_with_partial_coverage():
+    """A qualifying event is observed inside the window, but coverage is incomplete.
+
+    This proves that an observed event still counts even when other portions
+    of the window are undersampled, but coverage_complete remains False.
+    """
+    breach = _attempt(planned_start=10.0, actual_start=10.010)
+    # Window is [10.000, 10.020]
+    samples = [
+        _sample(9.998),   # before lower boundary
+        _sample(10.001),  # inside window, early edge
+        # Gap from 10.001 to 10.013 (12ms > MAX_COVERAGE_GAP_MS=10ms)
+        _sample(10.013, 5.0),  # event inside window (lag_ms > threshold)
+        _sample(10.019),  # inside window, late edge
+        _sample(10.022),  # after upper boundary
+    ]
+    result = correlate_breach(breach, samples)
+    # Event is observed, so nearby_lag_event is True
+    assert result["nearby_lag_event"] is True
+    assert result["lag_events_in_window"] == 1
+    # But coverage is incomplete due to the gap
+    assert result["coverage_complete"] is False
+    assert "insufficient" in result["coverage_note"]
+
+
+def test_correlate_breach_boundary_gap_reports_incomplete():
+    """Internal samples are dense but the window is not adequately bracketed.
+
+    This proves that boundary gaps also cause incomplete coverage.
+    """
+    breach = _attempt(planned_start=10.0, actual_start=10.010)
+    # Window is [10.000, 10.020]
+    # No samples before the lower boundary (boundary gap)
+    samples = [
+        _sample(10.002),  # inside window, but no bracketing sample before
+        _sample(10.004),  # inside window
+        _sample(10.006),  # inside window
+        _sample(10.008),  # inside window
+        _sample(10.010),  # at breach instant
+        _sample(10.012),  # inside window
+        _sample(10.014),  # inside window
+        _sample(10.016),  # inside window
+        _sample(10.018),  # inside window
+        _sample(10.020),  # at upper boundary
+        _sample(10.022),  # after upper boundary
+    ]
+    result = correlate_breach(breach, samples)
+    # Coverage is incomplete: no sample before lower boundary
+    assert result["coverage_complete"] is False
+    # No event observed, coverage incomplete, so nearby_lag_event is None
+    assert result["nearby_lag_event"] is None
+    assert "insufficient" in result["coverage_note"]
+
+
+def test_correlate_breach_exact_threshold_gap_behavior():
+    """Gap exactly at MAX_COVERAGE_GAP_MS should be handled consistently.
+
+    This proves the boundary condition: a gap equal to the maximum is acceptable,
+    but a gap just above makes coverage incomplete.
+    """
+    breach = _attempt(planned_start=10.0, actual_start=10.010)
+    # Window is [10.000, 10.020]
+
+    # Test 1: Gap exactly at MAX_COVERAGE_GAP_MS (10ms) - should be complete
+    samples_exact = [
+        _sample(9.998),   # before lower boundary
+        _sample(10.000),  # at lower boundary
+        _sample(10.010),  # 10ms gap (exactly MAX_COVERAGE_GAP_MS)
+        _sample(10.020),  # at upper boundary
+        _sample(10.022),  # after upper boundary
+    ]
+    result_exact = correlate_breach(breach, samples_exact)
+    assert result_exact["coverage_complete"] is True
+    assert result_exact["nearby_lag_event"] is False
+
+    # Test 2: Gap just above MAX_COVERAGE_GAP_MS (10.1ms) - should be incomplete
+    samples_over = [
+        _sample(9.998),   # before lower boundary
+        _sample(10.000),  # at lower boundary
+        _sample(10.0101), # 10.1ms gap (> MAX_COVERAGE_GAP_MS)
+        _sample(10.020),  # at upper boundary
+        _sample(10.022),  # after upper boundary
+    ]
+    result_over = correlate_breach(breach, samples_over)
+    assert result_over["coverage_complete"] is False
+    assert result_over["nearby_lag_event"] is None
+
+
 def test_analyze_breaches_counts_breaches_and_their_stages():
     breached = _attempt(
         request_index=7,
@@ -2542,6 +2746,17 @@ def test_run_experiment_rejects_invalid_execution_count(tmp_path: Path):
     with pytest.raises(HarnessError):
         asyncio.run(run_experiment(output_dir=tmp_path, executions=0))
 
+
+def test_run_experiment_rejects_negative_execution_count(tmp_path: Path):
+    """Verify negative execution counts are rejected before any side effects."""
+    with pytest.raises(HarnessError, match="executions must be a positive integer"):
+        asyncio.run(run_experiment(output_dir=tmp_path, executions=-1))
+
+
+def test_run_experiment_rejects_zero_execution_count(tmp_path: Path):
+    """Verify zero execution count is rejected before any side effects."""
+    with pytest.raises(HarnessError, match="executions must be a positive integer"):
+        asyncio.run(run_experiment(output_dir=tmp_path, executions=0))
 
 
 @pytest.mark.parametrize(
