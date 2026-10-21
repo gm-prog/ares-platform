@@ -49,6 +49,24 @@ class TelemetryObservation(BaseModel):
     detector_result: dict[str, Any] | None
     detector_skip_reason: str | None
     experiment_phase: Literal["normal", "degraded", "recovery"] | None = None
+    # Phase 0.19 open-loop experiment metadata. These describe the workload
+    # generator, not the detector input contract, and stay optional so every
+    # earlier Phase 0.15/0.17/0.18 JSONL row remains loadable unchanged.
+    offered_request_rate_rps: float | None = Field(default=None, gt=0)
+    scheduler_mean_lateness_ms: float | None = Field(default=None, ge=0)
+    scheduler_max_lateness_ms: float | None = Field(default=None, ge=0)
+    # Phase 0.19.2 experiment evidence: persisted so concurrency validity and
+    # event-loop stalls are independently auditable from telemetry alone.
+    concurrency_saturation_events: int | None = Field(default=None, ge=0)
+    event_loop_lag_mean_ms: float | None = Field(default=None, ge=0)
+    event_loop_lag_max_ms: float | None = Field(default=None, ge=0)
+    # Phase 0.19.3 scheduler-tail diagnostics: separate the deadline wait from
+    # event-loop task dispatch. Optional and null by default; experiment
+    # diagnostics only, never detector features.
+    scheduler_wait_overshoot_mean_ms: float | None = Field(default=None, ge=0)
+    scheduler_wait_overshoot_max_ms: float | None = Field(default=None, ge=0)
+    scheduler_dispatch_delay_mean_ms: float | None = Field(default=None, ge=0)
+    scheduler_dispatch_delay_max_ms: float | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def validate_counts_and_detector_result(self) -> TelemetryObservation:
@@ -79,6 +97,17 @@ NON_OPERATIONAL_LOCAL_FIELDS = (
     "detector_evaluated",
     "detector_result",
     "detector_skip_reason",
+    # Phase 0.19 experiment metadata: workload generator diagnostics, not operational.
+    "offered_request_rate_rps",
+    "scheduler_mean_lateness_ms",
+    "scheduler_max_lateness_ms",
+    "concurrency_saturation_events",
+    "event_loop_lag_mean_ms",
+    "event_loop_lag_max_ms",
+    "scheduler_wait_overshoot_mean_ms",
+    "scheduler_wait_overshoot_max_ms",
+    "scheduler_dispatch_delay_mean_ms",
+    "scheduler_dispatch_delay_max_ms",
 )
 
 
@@ -314,6 +343,16 @@ def load_observations_detailed(
         "packet_loss_pct",
         "fault_latency_ms",
         "fault_error_rate_pct",
+        "offered_request_rate_rps",
+        "scheduler_mean_lateness_ms",
+        "scheduler_max_lateness_ms",
+        "concurrency_saturation_events",
+        "event_loop_lag_mean_ms",
+        "event_loop_lag_max_ms",
+        "scheduler_wait_overshoot_mean_ms",
+        "scheduler_wait_overshoot_max_ms",
+        "scheduler_dispatch_delay_mean_ms",
+        "scheduler_dispatch_delay_max_ms",
     }
     with Path(path).open("r", encoding="utf-8") as source:
         for line_number, line in enumerate(source, start=1):
