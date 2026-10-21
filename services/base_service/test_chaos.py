@@ -1175,6 +1175,63 @@ def test_chaos_openapi_schema_excludes_null_for_optional_integers():
         assert prop.get("type") == "integer"
 
 
+def test_chaos_generated_schema_uses_standard_bounds():
+    """Generated JSON Schema uses standard minimum/maximum instead of ge/le.
+
+    The standalone chaos_scenario_schema.json contract uses minimum/maximum.
+    The generated schema must match to ensure consistency and interoperability
+    with standard JSON Schema validators. Pydantic's Field(ge=..., le=...)
+    generates non-standard ge/le keys by default, which must be converted.
+    """
+    from models import ChaosPayload
+
+    schema = ChaosPayload.model_json_schema()
+
+    # durationSec: minimum=1, maximum=5
+    duration_prop = schema["properties"]["durationSec"]
+    assert duration_prop["type"] == "integer"
+    assert duration_prop["minimum"] == 1
+    assert duration_prop["maximum"] == 5
+    assert "ge" not in duration_prop, "Schema should not contain non-standard 'ge' key"
+    assert "le" not in duration_prop, "Schema should not contain non-standard 'le' key"
+
+    # latencyMs: minimum=0, maximum=10000
+    latency_prop = schema["properties"]["latencyMs"]
+    assert latency_prop["type"] == "integer"
+    assert latency_prop["minimum"] == 0
+    assert latency_prop["maximum"] == 10000
+    assert "ge" not in latency_prop, "Schema should not contain non-standard 'ge' key"
+    assert "le" not in latency_prop, "Schema should not contain non-standard 'le' key"
+
+
+def test_chaos_openapi_schema_uses_standard_bounds():
+    """OpenAPI schema uses standard minimum/maximum instead of ge/le.
+
+    The /openapi.json endpoint must expose the same contract as model_json_schema()
+    and the standalone chaos_scenario_schema.json. Standard JSON Schema keywords
+    ensure interoperability with OpenAPI tooling and validators.
+    """
+    openapi = app.openapi()
+    chaos_schema = openapi["components"]["schemas"]["ChaosPayload"]
+
+    # durationSec: minimum=1, maximum=5
+    duration_prop = chaos_schema["properties"]["durationSec"]
+    assert duration_prop["type"] == "integer"
+    # OpenAPI may represent as float (1.0) or int (1); both are valid
+    assert duration_prop["minimum"] == 1 or duration_prop["minimum"] == 1.0
+    assert duration_prop["maximum"] == 5 or duration_prop["maximum"] == 5.0
+    assert "ge" not in duration_prop, "OpenAPI should not contain non-standard 'ge' key"
+    assert "le" not in duration_prop, "OpenAPI should not contain non-standard 'le' key"
+
+    # latencyMs: minimum=0, maximum=10000
+    latency_prop = chaos_schema["properties"]["latencyMs"]
+    assert latency_prop["type"] == "integer"
+    assert latency_prop["minimum"] == 0 or latency_prop["minimum"] == 0.0
+    assert latency_prop["maximum"] == 10000 or latency_prop["maximum"] == 10000.0
+    assert "ge" not in latency_prop, "OpenAPI should not contain non-standard 'ge' key"
+    assert "le" not in latency_prop, "OpenAPI should not contain non-standard 'le' key"
+
+
 def test_chaos_explicit_null_still_rejected_at_runtime():
     """Explicit null for durationSec is rejected (runtime + schema consistency)."""
     from pydantic import ValidationError
@@ -1215,3 +1272,122 @@ def test_chaos_valid_integer_still_accepted():
     })
     assert payload.latencyMs == 500
     assert payload.durationSec == 3
+
+
+def test_chaos_durationSec_boundary_values():
+    """durationSec accepts boundary values and rejects out-of-range."""
+    from pydantic import ValidationError
+    from models import ChaosPayload
+
+    # Lower boundary (1) accepted
+    payload = ChaosPayload.model_validate({
+        "time": "2026-10-04T12:00:00Z",
+        "targetService": "base_service",
+        "scenario": "cpu_spike",
+        "durationSec": 1,
+    })
+    assert payload.durationSec == 1
+
+    # Upper boundary (5) accepted
+    payload = ChaosPayload.model_validate({
+        "time": "2026-10-04T12:00:00Z",
+        "targetService": "base_service",
+        "scenario": "cpu_spike",
+        "durationSec": 5,
+    })
+    assert payload.durationSec == 5
+
+    # Below lower boundary (0) rejected
+    with pytest.raises(ValidationError):
+        ChaosPayload.model_validate({
+            "time": "2026-10-04T12:00:00Z",
+            "targetService": "base_service",
+            "scenario": "cpu_spike",
+            "durationSec": 0,
+        })
+
+    # Above upper boundary (6) rejected
+    with pytest.raises(ValidationError):
+        ChaosPayload.model_validate({
+            "time": "2026-10-04T12:00:00Z",
+            "targetService": "base_service",
+            "scenario": "cpu_spike",
+            "durationSec": 6,
+        })
+
+
+def test_chaos_latencyMs_boundary_values():
+    """latencyMs accepts boundary values and rejects out-of-range."""
+    from pydantic import ValidationError
+    from models import ChaosPayload
+
+    # Lower boundary (0) accepted
+    payload = ChaosPayload.model_validate({
+        "time": "2026-10-04T12:00:00Z",
+        "targetService": "base_service",
+        "scenario": "network_delay",
+        "latencyMs": 0,
+    })
+    assert payload.latencyMs == 0
+
+    # Upper boundary (10000) accepted
+    payload = ChaosPayload.model_validate({
+        "time": "2026-10-04T12:00:00Z",
+        "targetService": "base_service",
+        "scenario": "network_delay",
+        "latencyMs": 10000,
+    })
+    assert payload.latencyMs == 10000
+
+    # Below lower boundary (-1) rejected
+    with pytest.raises(ValidationError):
+        ChaosPayload.model_validate({
+            "time": "2026-10-04T12:00:00Z",
+            "targetService": "base_service",
+            "scenario": "network_delay",
+            "latencyMs": -1,
+        })
+
+    # Above upper boundary (10001) rejected
+    with pytest.raises(ValidationError):
+        ChaosPayload.model_validate({
+            "time": "2026-10-04T12:00:00Z",
+            "targetService": "base_service",
+            "scenario": "network_delay",
+            "latencyMs": 10001,
+        })
+
+
+def test_chaos_optional_integers_reject_type_coercion():
+    """Optional integer fields reject float, string, and boolean coercion."""
+    from pydantic import ValidationError
+    from models import ChaosPayload
+
+    base = {
+        "time": "2026-10-04T12:00:00Z",
+        "targetService": "base_service",
+        "scenario": "cpu_spike",
+    }
+
+    # Float rejected (strict integer validation)
+    with pytest.raises(ValidationError):
+        ChaosPayload.model_validate({**base, "durationSec": 3.5})
+
+    # String rejected
+    with pytest.raises(ValidationError):
+        ChaosPayload.model_validate({**base, "durationSec": "3"})
+
+    # Boolean rejected
+    with pytest.raises(ValidationError):
+        ChaosPayload.model_validate({**base, "durationSec": True})
+
+    # Same for latencyMs
+    base_latency = {**base, "scenario": "network_delay"}
+    with pytest.raises(ValidationError):
+        ChaosPayload.model_validate({**base_latency, "latencyMs": 500.5})
+
+    with pytest.raises(ValidationError):
+        ChaosPayload.model_validate({**base_latency, "latencyMs": "500"})
+
+    with pytest.raises(ValidationError):
+        ChaosPayload.model_validate({**base_latency, "latencyMs": False})

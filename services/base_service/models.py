@@ -101,7 +101,24 @@ class _OptionalStrictInt:
     def __get_pydantic_json_schema__(
         cls, schema: CoreSchema, handler: GetJsonSchemaHandler
     ) -> JsonSchemaValue:
+        # Return only the integer type; bounds are added via json_schema_extra
+        # in the Field definition to ensure standard JSON Schema keywords.
         return {"type": "integer"}
+
+
+def _convert_bounds_to_standard_json_schema(schema: dict) -> None:
+    """Convert Pydantic's internal ``ge``/``le`` to standard JSON Schema ``minimum``/``maximum``.
+
+    Pydantic's ``Field(ge=..., le=...)`` generates non-standard ``ge``/``le`` keys
+    in the JSON Schema. Standard JSON Schema uses ``minimum``/``maximum`` instead.
+    This function modifies the schema in-place to use the standard keywords,
+    ensuring the generated schema matches the standalone ``chaos_scenario_schema.json``
+    contract and is interpretable by standard JSON Schema validators.
+    """
+    if "ge" in schema:
+        schema["minimum"] = schema.pop("ge")
+    if "le" in schema:
+        schema["maximum"] = schema.pop("le")
 
 
 class ChaosPayload(BaseModel):
@@ -119,10 +136,14 @@ class ChaosPayload(BaseModel):
         "combined_chaos",
     ]
     durationSec: Annotated[_OptionalStrictInt, Field(
-        ge=CHAOS_DURATION_SEC_MIN, le=CHAOS_DURATION_SEC_MAX
+        ge=CHAOS_DURATION_SEC_MIN,
+        le=CHAOS_DURATION_SEC_MAX,
+        json_schema_extra=_convert_bounds_to_standard_json_schema,
     )] = None
     latencyMs: Annotated[_OptionalStrictInt, Field(
-        ge=CHAOS_LATENCY_MS_MIN, le=CHAOS_LATENCY_MS_MAX
+        ge=CHAOS_LATENCY_MS_MIN,
+        le=CHAOS_LATENCY_MS_MAX,
+        json_schema_extra=_convert_bounds_to_standard_json_schema,
     )] = None
 
     @field_validator("time", mode="before")
