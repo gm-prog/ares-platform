@@ -707,62 +707,27 @@ def correlate_breach(
     in_window = [s for s in ordered if lower <= s.observed <= upper]
     events_in_window = [s for s in in_window if s.is_event(threshold_ms)]
 
-    # Compute coverage by examining gaps between adjacent samples within the
-    # correlation window. Coverage is incomplete if:
-    # 1. No samples exist
-    # 2. First sample is after the lower boundary
-    # 3. Last sample is before the upper boundary
-    # 4. Any gap between adjacent samples exceeds MAX_COVERAGE_GAP_MS
-    coverage_complete = False
-    coverage_fraction = 0.0
+    # Treat the correlation window as covered only by adjacent observations
+    # whose gap is within the predeclared tolerance. Clip each accepted interval
+    # to the window; this checks internal gaps and both boundary-crossing gaps.
+    # A distant sample outside either boundary cannot prove local coverage.
+    window_duration = upper - lower
+    covered_intervals: list[tuple[float, float]] = []
+    for previous, current in zip(ordered, ordered[1:]):
+        gap_ms = (current.observed - previous.observed) * 1000.0
+        if gap_ms > MAX_COVERAGE_GAP_MS:
+            continue
 
-    if ordered:
-        # Clamp samples to the correlation window boundaries
-        clamped = [
-            max(lower, min(upper, s.observed))
-            for s in ordered
-            if lower <= s.observed <= upper or (s.observed < lower and s.observed > lower - MAX_COVERAGE_GAP_MS / 1000.0) or (s.observed > upper and s.observed < upper + MAX_COVERAGE_GAP_MS / 1000.0)
-        ]
+        interval_start = max(lower, previous.observed)
+        interval_end = min(upper, current.observed)
+        if interval_end > interval_start:
+            covered_intervals.append((interval_start, interval_end))
 
-        if clamped:
-            # Calculate covered intervals
-            covered_intervals = []
-            for i in range(len(clamped)):
-                interval_start = clamped[i]
-                interval_end = clamped[i]
-
-                # Extend interval to next sample if gap is within tolerance
-                if i + 1 < len(clamped):
-                    gap = (clamped[i + 1] - clamped[i]) * 1000.0  # convert to ms
-                    if gap <= MAX_COVERAGE_GAP_MS:
-                        interval_end = clamped[i + 1]
-
-                # Only add interval if it's within the correlation window
-                if interval_start >= lower and interval_end <= upper:
-                    covered_intervals.append((interval_start, interval_end))
-
-            # Calculate total covered time within the window
-            total_covered = sum(end - start for start, end in covered_intervals)
-            window_duration = upper - lower
-            coverage_fraction = min(1.0, max(0.0, total_covered / window_duration))
-
-            # Coverage is complete if:
-            # 1. First sample is at or before lower boundary
-            # 2. Last sample is at or after upper boundary
-            # 3. All adjacent gaps are within MAX_COVERAGE_GAP_MS
-            first_in_range = ordered[0].observed <= lower
-            last_in_range = ordered[-1].observed >= upper
-            all_gaps_ok = True
-
-            for i in range(len(ordered) - 1):
-                # Only check gaps within the correlation window
-                if ordered[i].observed >= lower and ordered[i + 1].observed <= upper:
-                    gap_ms = (ordered[i + 1].observed - ordered[i].observed) * 1000.0
-                    if gap_ms > MAX_COVERAGE_GAP_MS:
-                        all_gaps_ok = False
-                        break
-
-            coverage_complete = first_in_range and last_in_range and all_gaps_ok
+    # Adjacent-pair intervals are monotonic and non-overlapping after clipping,
+    # so their duration sum is the observed interval coverage within this window.
+    total_covered = sum(end - start for start, end in covered_intervals)
+    coverage_fraction = min(1.0, max(0.0, total_covered / window_duration))
+    coverage_complete = total_covered >= window_duration - 1e-12
 
     # A detected event is evidence on its own; "no event" is only evidence of
     # absence when the whole correlation window was actually sampled.
@@ -2268,6 +2233,30 @@ def test_correlate_breach_positive_event_with_partial_coverage():
     assert "insufficient" in result["coverage_note"]
 
 
+def test_correlate_breach_distant_outer_samples_do_not_certify_boundary_coverage():
+    """Far-away outside samples cannot hide gaps at both correlation boundaries."""
+    breach = _attempt(planned_start=10.0, actual_start=10.010)
+    # Correlation window is [10.000, 10.020]. Interior samples are dense, but
+    # outer samples sit 22 ms away from the nearest in-window sample on each side.
+    samples = [
+        _sample(9.980),
+        _sample(10.002),
+        _sample(10.004),
+        _sample(10.006),
+        _sample(10.008),
+        _sample(10.010),
+        _sample(10.012),
+        _sample(10.014),
+        _sample(10.016),
+        _sample(10.018),
+        _sample(10.040),
+    ]
+    result = correlate_breach(breach, samples)
+    assert result["coverage_complete"] is False
+    assert result["coverage_fraction"] == pytest.approx(0.8)
+    assert result["nearby_lag_event"] is None
+
+
 def test_correlate_breach_boundary_gap_reports_incomplete():
     """Internal samples are dense but the window is not adequately bracketed.
 
@@ -2740,6 +2729,74 @@ def test_integrity_checks_flag_a_dirty_fault_state():
         unchanged=validate_unchanged_production_parameters(),
     )
     assert checks["fault_states_all_clean"] is False
+
+
+def test_run_experiment_nondefault_execution_count_metadata_is_consistent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A supported non-default count must agree across all report inventories."""
+    async def fake_run_execution(**kwargs):
+        execution_index = kwargs["execution_index"]
+        windows_per_condition = kwargs["windows_per_condition"]
+        schedule = interleave_schedule(windows_per_condition)
+        windows = [
+            _window(
+                execution=execution_index,
+                condition=condition,
+                window=1,
+                slot=slot,
+                attempts=[],
+                lag_samples=[],
+            )
+            for slot, condition in enumerate(schedule, start=1)
+        ]
+        configuration = {
+            "target_rate_rps": TARGET_RATE_RPS,
+            "window_seconds": WINDOW_SECONDS,
+            "planned_starts_per_window": PLANNED_STARTS,
+            "concurrency": CONCURRENCY,
+            "windows_per_condition": windows_per_condition,
+            "interleave_schedule": list(schedule),
+            "scheduler_gate_ms": GATE_MS,
+            "lag_event_threshold_ms": LAG_EVENT_THRESHOLD_MS,
+            "correlation_window_ms": CORRELATION_WINDOW_MS,
+        }
+        return (
+            {
+                "execution": execution_index,
+                "per_window": [window.row() for window in windows],
+                "harness": {"sha256": "synthetic-test-harness-hash"},
+                "configuration": configuration,
+                "fault_evidence": {
+                    "preflight": [0.0, 0.0],
+                    "final": [0.0, 0.0],
+                },
+                "artifacts": {"raw_telemetry": []},
+            },
+            windows,
+        )
+
+    monkeypatch.setattr(sys.modules[__name__], "run_execution", fake_run_execution)
+    report = asyncio.run(
+        run_experiment(
+            output_dir=tmp_path,
+            executions=3,
+            windows_per_condition=1,
+            progress=lambda _message: None,
+        )
+    )
+
+    assert report["configuration"]["executions"] == 3
+    assert report["configuration"]["executions_predeclared"] == 3
+    assert report["inventory"]["executions"] == 3
+    assert len(report["executions"]) == 3
+    assert [entry["execution"] for entry in report["executions"]] == [1, 2, 3]
+    assert report["inventory"]["windows"] == 6
+    checks = report["integrity_checks_pooled"]
+    assert checks["executions_reported"] == 3
+    assert checks["windows_expected"] == 6
+    assert checks["windows_recorded"] == 6
+    assert checks["executions_with_all_planned_windows"] == 3
 
 
 def test_run_experiment_rejects_invalid_execution_count(tmp_path: Path):
