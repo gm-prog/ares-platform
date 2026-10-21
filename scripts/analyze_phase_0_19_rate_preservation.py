@@ -60,6 +60,7 @@ class SourceRunSummary:
     concurrency_saturation_events: int | None
     event_loop_lag_max_ms: float | None
     scheduler_valid: bool
+    scheduler_evidence_complete: bool
     concurrency_valid: bool
     offered_rate_consistent: bool
     classification: str
@@ -90,20 +91,46 @@ def analyze_source_run(
     if issues:
         reasons.append(f"{len(issues)} malformed telemetry rows")
 
+    # Check that rate and profile are recognized
+    rate_valid = rate_name in RATES
+    profile_valid = profile in FAULT_PROFILES
+    if not rate_valid:
+        reasons.append(f"unknown rate directory: {rate_name}")
+    if not profile_valid:
+        reasons.append(f"unknown fault profile: {profile}")
+
     by_phase = {phase: [o for o in observations if o.experiment_phase == phase] for phase in PHASES}
+    # Check for unknown phases
+    unknown_phases = [o.experiment_phase for o in observations if o.experiment_phase not in PHASES]
+    if unknown_phases:
+        reasons.append(f"unknown experiment phases: {set(unknown_phases)}")
     counts = {phase: len(items) for phase, items in by_phase.items()}
     if any(count != windows_per_phase for count in counts.values()):
         reasons.append(f"unexpected window counts {counts}")
 
+    # Check window_seconds > 0
+    zero_duration = [o for o in observations if o.window_seconds <= 0]
+    if zero_duration:
+        reasons.append(f"{len(zero_duration)} windows with duration <= 0")
+
     offered_values = {
         o.offered_request_rate_rps for o in observations if o.offered_request_rate_rps
     }
+    # Check for missing offered rate
+    missing_offered = [o for o in observations if o.offered_request_rate_rps is None]
+    if missing_offered:
+        reasons.append(f"{len(missing_offered)} rows missing offered_request_rate_rps")
     offered = next(iter(offered_values)) if len(offered_values) == 1 else None
-    offered_consistent = len(offered_values) == 1
-    if not offered_consistent:
+    offered_consistent = len(offered_values) == 1 and not missing_offered
+    if not offered_consistent and len(offered_values) > 1:
         reasons.append(f"offered rate not constant across phases: {sorted(offered_values)}")
-    if expected_rate_rps is not None and offered is not None and offered != expected_rate_rps:
-        reasons.append(f"offered rate {offered} does not match expected {expected_rate_rps}")
+    # Check offered rate matches expected (if expected is known)
+    if rate_valid and expected_rate_rps is not None:
+        if not missing_offered and offered != expected_rate_rps:
+            reasons.append(f"offered rate {offered} does not match expected {expected_rate_rps}")
+            offered_consistent = False
+        elif missing_offered:
+            offered_consistent = False
 
     fault_ok = True
     if profile in FAULT_PROFILES:
@@ -132,23 +159,36 @@ def analyze_source_run(
     normal_rps = achieved("normal")
     degraded_rps = achieved("degraded")
     recovery_rps = achieved("recovery")
-    lateness_mean = _mean(
-        [o.scheduler_mean_lateness_ms for o in observations if o.scheduler_mean_lateness_ms is not None]
-    )
-    lateness_max_values = [
-        o.scheduler_max_lateness_ms for o in observations if o.scheduler_max_lateness_ms is not None
-    ]
-    lateness_max = max(lateness_max_values) if lateness_max_values else None
-    gate = scheduler_gate_ms(offered) if offered else None
+    # Check scheduler measurement completeness
+    missing_scheduler_mean = [o for o in observations if o.scheduler_mean_lateness_ms is None]
+    missing_scheduler_max = [o for o in observations if o.scheduler_max_lateness_ms is None]
+    scheduler_evidence_complete = not missing_scheduler_mean and not missing_scheduler_max
+    if missing_scheduler_mean or missing_scheduler_max:
+        reasons.append(
+            f"scheduler evidence incomplete: {len(missing_scheduler_mean)} rows missing mean, "
+            f"{len(missing_scheduler_max)} rows missing max"
+        )
+    # Only compute stats if evidence is complete
+    if scheduler_evidence_complete:
+        lateness_mean = _mean([o.scheduler_mean_lateness_ms for o in observations])
+        lateness_max_values = [o.scheduler_max_lateness_ms for o in observations]
+        lateness_max = max(lateness_max_values) if lateness_max_values else None
+    else:
+        lateness_mean = None
+        lateness_max = None
+    # Gate must be based on offered rate (or expected rate if offered is missing but expected is known)
+    gate_rate = offered if offered is not None else (expected_rate_rps if rate_valid else None)
+    gate = scheduler_gate_ms(gate_rate) if gate_rate else None
 
     scheduler_valid = bool(
-        gate is not None
+        scheduler_evidence_complete
+        and gate is not None
         and lateness_max is not None
         and lateness_mean is not None
         and lateness_max <= gate
         and lateness_mean <= gate
     )
-    if gate is not None and not scheduler_valid:
+    if gate is not None and not scheduler_valid and scheduler_evidence_complete:
         reasons.append(
             f"scheduler lateness exceeds gate ({lateness_max} ms max vs {gate} ms gate)"
         )
@@ -190,10 +230,16 @@ def analyze_source_run(
 
     integrity_ok = (
         not issues
+        and rate_valid
+        and profile_valid
+        and not unknown_phases
+        and not zero_duration
         and all(count == windows_per_phase for count in counts.values())
+        and not missing_offered
         and offered_consistent
         and fault_ok
         and not saturation_evidence_mixed
+        and scheduler_evidence_complete
     )
     if not integrity_ok:
         classification = INVALID
@@ -235,6 +281,7 @@ def analyze_source_run(
         concurrency_saturation_events=saturation_total,
         event_loop_lag_max_ms=event_loop_lag_max,
         scheduler_valid=scheduler_valid,
+        scheduler_evidence_complete=scheduler_evidence_complete,
         concurrency_valid=concurrency_valid,
         offered_rate_consistent=offered_consistent,
         classification=classification,

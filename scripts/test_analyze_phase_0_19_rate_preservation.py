@@ -264,3 +264,99 @@ def test_main_writes_report_and_fails_on_missing_input(tmp_path: Path):
     payload = json.loads(report_path.read_text(encoding="utf-8"))
     assert payload["inventory"]["source_runs"] == 1
     assert main(["--input-dir", str(tmp_path / "missing"), "--report", str(report_path)]) == 1
+
+
+# --- Regression tests for integrity gaps ---
+
+
+def test_wrong_offered_rate_for_workload_is_invalid(tmp_path: Path):
+    """All rows consistently report the wrong rate for the workload directory."""
+    rows = good_rows()
+    # Set offered rate to 16.0 but workload directory is "medium" (expected 10.0)
+    for item in rows:
+        item["offered_request_rate_rps"] = 16.0
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2, expected_rate_rps=10.0)
+    assert summary.classification == INVALID
+    assert summary.offered_rate_consistent is False
+    assert any("does not match expected" in reason for reason in summary.reasons)
+
+
+def test_missing_offered_rate_metadata_is_invalid(tmp_path: Path):
+    """One row has missing offered-request-rate metadata."""
+    rows = good_rows()
+    del rows[2]["offered_request_rate_rps"]
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.classification == INVALID
+    assert any("missing offered_request_rate_rps" in reason for reason in summary.reasons)
+
+
+def test_missing_scheduler_lateness_is_invalid(tmp_path: Path):
+    """One row has missing scheduler mean and/or max lateness."""
+    rows = good_rows()
+    rows[1]["scheduler_mean_lateness_ms"] = None
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.classification == INVALID
+    assert summary.scheduler_evidence_complete is False
+    assert any("scheduler evidence incomplete" in reason for reason in summary.reasons)
+
+
+def test_unknown_rate_directory_is_invalid(tmp_path: Path):
+    """Unknown rate directory name cannot produce PRESERVED."""
+    rows = good_rows()
+    path = write_source_run(tmp_path, "ultra", "latency-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.classification == INVALID
+    assert any("unknown rate directory" in reason for reason in summary.reasons)
+
+
+def test_unknown_fault_profile_is_invalid(tmp_path: Path):
+    """Unknown fault-profile directory name cannot produce PRESERVED."""
+    rows = good_rows()
+    path = write_source_run(tmp_path, "medium", "unknown-profile", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.classification == INVALID
+    assert any("unknown fault profile" in reason for reason in summary.reasons)
+
+
+def test_unknown_experiment_phase_is_invalid(tmp_path: Path):
+    """An extra unknown-phase row cannot be ignored."""
+    rows = good_rows()
+    rows.append(row(phase="unknown-phase"))
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.classification == INVALID
+    # Unknown phase is caught by Pydantic validation as malformed telemetry
+    assert any("malformed telemetry" in reason for reason in summary.reasons)
+
+
+def test_zero_duration_window_is_invalid(tmp_path: Path):
+    """Zero-duration evidence cannot be PRESERVED."""
+    rows = good_rows()
+    rows[0]["window_seconds"] = 0.0
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.classification == INVALID
+    assert any("duration <= 0" in reason for reason in summary.reasons)
+
+
+def test_valid_complete_run_still_preserved(tmp_path: Path):
+    """A valid complete run is still PRESERVED after the integrity fixes."""
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, good_rows())
+    summary = analyze_source_run(path, windows_per_phase=2, expected_rate_rps=10.0)
+    assert summary.classification == PRESERVED
+    assert summary.scheduler_evidence_complete is True
+    assert summary.offered_rate_consistent is True
+
+
+def test_complete_run_with_gate_breach_still_not_preserved(tmp_path: Path):
+    """A complete run with a genuine max-lateness breach is still NOT_PRESERVED."""
+    rows = good_rows()
+    rows[0]["scheduler_max_lateness_ms"] = 99.0
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    summary = analyze_source_run(path, windows_per_phase=2, expected_rate_rps=10.0)
+    assert summary.classification == NOT_PRESERVED
+    assert summary.scheduler_evidence_complete is True
+    assert summary.scheduler_valid is False

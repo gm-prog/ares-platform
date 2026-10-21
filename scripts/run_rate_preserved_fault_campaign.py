@@ -677,8 +677,10 @@ async def run_campaign(
         response.raise_for_status()
 
     results: list[dict[str, Any]] = []
+    preflight_succeeded = False
     try:
         await preflight(payment=payment, anomaly_health=anomaly_health)
+        preflight_succeeded = True
         for (rate_name, profile, run), output in zip(planned, outputs):
             output.parent.mkdir(parents=True, exist_ok=True)
             results.append(
@@ -699,7 +701,8 @@ async def run_campaign(
             )
     finally:
         try:
-            await reset_faults(payment)
+            if preflight_succeeded:
+                await reset_faults(payment)
         finally:
             aclose = getattr(client, "aclose", None)
             if aclose is not None:

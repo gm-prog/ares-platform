@@ -840,3 +840,78 @@ def test_tail_diagnostic_fields_stay_backward_compatible(tmp_path: Path):
     assert observation.scheduler_wait_overshoot_max_ms is None
     assert observation.scheduler_dispatch_delay_mean_ms is None
     assert observation.scheduler_dispatch_delay_max_ms is None
+
+
+def test_campaign_preflight_failure_does_not_call_reset_faults(tmp_path: Path):
+    """Preflight failure must not mutate existing fault configuration."""
+    client = FakeClient()
+    client.fault_config = {"inject_latency_ms": 500.0, "error_rate_pct": 0.0}
+    reset_called = False
+    original_reset = reset_faults
+
+    async def tracking_reset(payment):
+        nonlocal reset_called
+        reset_called = True
+        return await original_reset(payment)
+
+    async def anomaly_health() -> None:
+        return None
+
+    import scripts.run_rate_preserved_fault_campaign as campaign_module
+    campaign_module.reset_faults = tracking_reset
+    try:
+        with pytest.raises(CampaignError):
+            asyncio.run(
+                run_campaign(
+                    output_dir=tmp_path,
+                    rate_names=["low"],
+                    profiles=["latency-only"],
+                    runs_per_profile=1,
+                    windows_per_phase=1,
+                    window_duration_seconds=0.1,
+                    concurrency=4,
+                    payment_url="http://payment",
+                    anomaly_url="http://anomaly",
+                    client_factory=lambda: client,
+                    progress=lambda msg: None,
+                )
+            )
+        assert not reset_called, "reset_faults must not be called after preflight failure"
+        assert client.fault_config == {"inject_latency_ms": 500.0, "error_rate_pct": 0.0}
+    finally:
+        campaign_module.reset_faults = original_reset
+
+
+def test_campaign_after_successful_preflight_still_resets_on_failure(tmp_path: Path):
+    """After successful preflight, a campaign failure still attempts reset."""
+    client = FakeClient(latency_s=0.001)
+    reset_called = False
+    original_reset = reset_faults
+
+    async def tracking_reset(payment):
+        nonlocal reset_called
+        reset_called = True
+        return await original_reset(payment)
+
+    import scripts.run_rate_preserved_fault_campaign as campaign_module
+    campaign_module.reset_faults = tracking_reset
+    try:
+        asyncio.run(
+            run_campaign(
+                output_dir=tmp_path,
+                rate_names=["low"],
+                profiles=["latency-only"],
+                runs_per_profile=1,
+                windows_per_phase=1,
+                window_duration_seconds=1.0,  # Increased to allow at least 1 request
+                concurrency=4,
+                payment_url="http://payment",
+                anomaly_url="http://anomaly",
+                client_factory=lambda: client,
+                progress=lambda msg: None,
+            )
+        )
+        assert reset_called, "reset_faults must be called after successful preflight"
+        assert client.fault_config == {"inject_latency_ms": 0.0, "error_rate_pct": 0.0}
+    finally:
+        campaign_module.reset_faults = original_reset
