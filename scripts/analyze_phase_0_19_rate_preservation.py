@@ -124,10 +124,14 @@ def analyze_source_run(
     offered_consistent = len(offered_values) == 1 and not missing_offered
     if not offered_consistent and len(offered_values) > 1:
         reasons.append(f"offered rate not constant across phases: {sorted(offered_values)}")
+    # Determine the expected rate: use explicit value if provided, otherwise look up from RATES
+    effective_expected_rate = expected_rate_rps
+    if rate_valid and effective_expected_rate is None:
+        effective_expected_rate = RATES[rate_name]
     # Check offered rate matches expected (if expected is known)
-    if rate_valid and expected_rate_rps is not None:
-        if not missing_offered and offered != expected_rate_rps:
-            reasons.append(f"offered rate {offered} does not match expected {expected_rate_rps}")
+    if effective_expected_rate is not None:
+        if not missing_offered and offered != effective_expected_rate:
+            reasons.append(f"offered rate {offered} does not match expected {effective_expected_rate}")
             offered_consistent = False
         elif missing_offered:
             offered_consistent = False

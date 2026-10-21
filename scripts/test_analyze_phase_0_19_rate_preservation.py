@@ -360,3 +360,22 @@ def test_complete_run_with_gate_breach_still_not_preserved(tmp_path: Path):
     assert summary.classification == NOT_PRESERVED
     assert summary.scheduler_evidence_complete is True
     assert summary.scheduler_valid is False
+
+
+def test_medium_run_with_wrong_offered_rate_is_invalid_without_explicit_expected(tmp_path: Path):
+    """A medium/ run whose rows all report 16 RPS is INVALID even without explicit expected_rate_rps.
+
+    The analyzer must enforce the expected rate from RATES[rate_name] whenever the rate
+    directory is recognized, even when expected_rate_rps is omitted by the caller.
+    """
+    rows = good_rows()
+    # Set all rows to report 16 RPS (which is the "high" rate, not "medium")
+    for item in rows:
+        item["offered_request_rate_rps"] = 16.0
+    path = write_source_run(tmp_path, "medium", "latency-only", 1, rows)
+    # Call without expected_rate_rps - analyzer should look up RATES["medium"] = 10.0
+    summary = analyze_source_run(path, windows_per_phase=2)
+    assert summary.classification == INVALID
+    assert summary.offered_rate_consistent is False
+    assert any("does not match expected" in reason for reason in summary.reasons)
+    assert any("10.0" in reason for reason in summary.reasons)

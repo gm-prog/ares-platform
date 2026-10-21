@@ -883,8 +883,24 @@ def test_campaign_preflight_failure_does_not_call_reset_faults(tmp_path: Path):
 
 
 def test_campaign_after_successful_preflight_still_resets_on_failure(tmp_path: Path):
-    """After successful preflight, a campaign failure still attempts reset."""
-    client = FakeClient(latency_s=0.001)
+    """After successful preflight, a campaign failure still attempts reset and leaves zero faults."""
+
+    class FailingClient(FakeClient):
+        """Client that succeeds preflight but fails during campaign execution."""
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.post_count = 0
+
+        async def post(self, url: str, json: dict = None, timeout: float = 5.0):
+            # Succeed on fault configuration during preflight and first setup
+            if "faults/configure" in url:
+                self.post_count += 1
+                # Fail after the first successful configuration (during window execution)
+                if self.post_count > 1:
+                    raise RuntimeError("Simulated campaign failure during window execution")
+            return await super().post(url, json, timeout)
+
+    client = FailingClient(latency_s=0.001)
     reset_called = False
     original_reset = reset_faults
 
@@ -896,22 +912,24 @@ def test_campaign_after_successful_preflight_still_resets_on_failure(tmp_path: P
     import scripts.run_rate_preserved_fault_campaign as campaign_module
     campaign_module.reset_faults = tracking_reset
     try:
-        asyncio.run(
-            run_campaign(
-                output_dir=tmp_path,
-                rate_names=["low"],
-                profiles=["latency-only"],
-                runs_per_profile=1,
-                windows_per_phase=1,
-                window_duration_seconds=1.0,  # Increased to allow at least 1 request
-                concurrency=4,
-                payment_url="http://payment",
-                anomaly_url="http://anomaly",
-                client_factory=lambda: client,
-                progress=lambda msg: None,
+        with pytest.raises(RuntimeError, match="Simulated campaign failure"):
+            asyncio.run(
+                run_campaign(
+                    output_dir=tmp_path,
+                    rate_names=["low"],
+                    profiles=["latency-only"],
+                    runs_per_profile=1,
+                    windows_per_phase=1,
+                    window_duration_seconds=1.0,
+                    concurrency=4,
+                    payment_url="http://payment",
+                    anomaly_url="http://anomaly",
+                    client_factory=lambda: client,
+                    progress=lambda msg: None,
+                )
             )
-        )
-        assert reset_called, "reset_faults must be called after successful preflight"
+        assert reset_called, "reset_faults must be called after campaign failure"
+        # Verify fault configuration is reset to zero
         assert client.fault_config == {"inject_latency_ms": 0.0, "error_rate_pct": 0.0}
     finally:
         campaign_module.reset_faults = original_reset
