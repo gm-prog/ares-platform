@@ -73,6 +73,7 @@ from services.incident_service.schemas import (
     IncidentOut,
     IncidentTransitionIn,
     IncidentTransitionOut,
+    InvestigationReport,
     TelemetryObservationAccepted,
     TelemetryObservationIn,
     TelemetryObservationList,
@@ -1053,6 +1054,65 @@ def get_incident_evidence(
         after_seconds=after_seconds,
         observation_limit=limit,
     )
+
+
+@app.get(
+    "/api/v1/incidents/{incident_id}/investigation",
+    response_model=InvestigationReport,
+    tags=["incidents"],
+)
+def get_incident_investigation(
+    incident_id: str,
+    before_seconds: int = Query(default=DEFAULT_EVIDENCE_BEFORE_SECONDS, ge=0, le=MAX_EVIDENCE_WINDOW_SECONDS),
+    after_seconds: int = Query(default=DEFAULT_EVIDENCE_AFTER_SECONDS, ge=0, le=MAX_EVIDENCE_WINDOW_SECONDS),
+    limit: int = Query(default=DEFAULT_EVIDENCE_LIMIT, ge=1, le=MAX_EVIDENCE_LIMIT),
+    store: IncidentStore = Depends(get_store),
+) -> InvestigationReport:
+    """Read-only investigation report: evidence-bounded patterns and hypotheses.
+
+    The report consumes one exact Phase 0.25 evidence snapshot and produces
+    deterministic, evidence-bounded findings. It distinguishes facts, patterns,
+    hypotheses, gaps, and unknowns. It never promotes correlation to causation,
+    recommends remediation, or fabricates unavailable evidence.
+
+    The response includes:
+    - Error-rate and latency patterns around the alert anchor
+    - Joint metric patterns
+    - Data sufficiency assessment
+    - Explicit evidence gaps (including unavailable modalities)
+    - Limitations and scope statements
+
+    The investigation is bound to one exact evidence snapshot via evidence_sha256.
+    The investigation_sha256 field provides deterministic output hashing.
+
+    Out-of-range window or limit values are rejected (400) rather than silently
+    clamped. Unknown incidents return 404.
+    """
+    from .investigation import investigate
+
+    bundle = store.get_incident_evidence(
+        incident_id,
+        before_seconds=before_seconds,
+        after_seconds=after_seconds,
+        observation_limit=limit,
+    )
+    if bundle is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"detail": "unknown incident_id", "incident_id": incident_id},
+        )
+    counters.increment("ares_incident_investigation_reads_total")
+
+    # Build the evidence snapshot from the same bundle
+    snapshot = build_evidence_snapshot(
+        bundle,
+        before_seconds=before_seconds,
+        after_seconds=after_seconds,
+        observation_limit=limit,
+    )
+
+    # Run the investigation engine on the exact snapshot
+    return investigate(snapshot)
 
 
 __all__ = ["app", "build_store", "counters", "log_event", "SERVICE_NAME"]

@@ -50,7 +50,7 @@ from services.incident_service.store import (
 
 SERVICE_MODULE_DIR = Path(incident_main.__file__).parent
 SERVICE_SOURCE = sorted(
-    path for path in SERVICE_MODULE_DIR.glob("*.py") if path.name != Path(__file__).name
+    path for path in SERVICE_MODULE_DIR.glob("*.py") if not path.name.startswith("test_")
 )
 
 OBSERVED_AT = "2026-10-05T10:00:00+00:00"

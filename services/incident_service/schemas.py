@@ -556,3 +556,111 @@ class IncidentEvidenceSnapshot(IncidentEvidenceBody):
     """
 
     evidence_sha256: str
+
+
+# --- Phase 0.26 investigation report schemas ---
+
+#: Investigation report format version. Bumped only when the report schema
+#: changes, so a consumer can fail clearly instead of guessing.
+INVESTIGATION_FORMAT_VERSION = 1
+
+#: Minimum observations required on each side of the anchor for a before/after
+#: comparison to be considered sufficient evidence. This is a data-sufficiency
+#: guard, not a statistical significance threshold.
+MIN_OBSERVATIONS_PER_SIDE = 2
+
+#: Finding statuses. Each has precise semantics:
+#: - observed: the pattern satisfies its documented rule with sufficient evidence
+#: - not_observed: evidence is sufficient to evaluate the rule, and the pattern is absent
+#: - contradicted: explicit evidence contradicts a specific proposition
+#: - insufficient_evidence: cannot evaluate the rule due to missing/insufficient data
+FindingStatus = Literal["observed", "not_observed", "contradicted", "insufficient_evidence"]
+
+#: Metric direction for pattern findings
+MetricDirection = Literal["increasing", "decreasing", "stable", "unknown"]
+
+
+class EvidenceReference(StrictModel):
+    """A pointer to specific evidence supporting or contradicting a finding."""
+
+    observation_id: str | None = None
+    event_sequence: int | None = None
+    timestamp: str | None = None
+    role: Literal["supporting", "contradictory", "context"]
+
+
+class FindingMeasurement(StrictModel):
+    """Actual numeric measurements for a finding, so clients can audit comparisons."""
+
+    before_value: float | None = None
+    after_value: float | None = None
+    before_count: int | None = None
+    after_count: int | None = None
+    delta: float | None = None
+    unit: str | None = None
+
+
+class Finding(StrictModel):
+    """One observable pattern, hypothesis, or gap in the evidence.
+
+    Each finding is traceable to named evidence and includes the rule that
+    produced it, its status, and references to supporting/contradictory evidence.
+    Findings never promote correlation to causation or recommend remediation.
+    """
+
+    finding_id: str
+    rule_id: str
+    rule_version: int
+    status: FindingStatus
+    title: str
+    description: str
+    direction: MetricDirection | None = None
+    measurements: FindingMeasurement | None = None
+    supporting_evidence: list[EvidenceReference] = []
+    contradictory_evidence: list[EvidenceReference] = []
+    limitations: list[str] = []
+
+
+class DataSufficiency(StrictModel):
+    """Coverage and sufficiency of the evidence used in the investigation."""
+
+    observations_before_anchor: int
+    observations_after_anchor: int
+    observations_straddling_anchor: int
+    trigger_observation_present: bool
+    telemetry_truncated: bool
+    window_before_seconds: int
+    window_after_seconds: int
+    minimum_observations_per_side: int
+    sufficient_for_comparison: bool
+
+
+class InvestigationSummary(StrictModel):
+    """Concise neutral summary of the investigation findings."""
+
+    error_rate_pattern: MetricDirection
+    latency_pattern: MetricDirection
+    joint_pattern: MetricDirection
+    correlation_status: str
+    evidence_gaps: list[str]
+
+
+class InvestigationReport(StrictModel):
+    """Phase 0.26 read-only investigation report.
+
+    The report consumes one exact Phase 0.25 evidence snapshot and produces
+    deterministic, evidence-bounded findings. It distinguishes facts, patterns,
+    hypotheses, gaps, and unknowns. It never promotes correlation to causation,
+    recommends remediation, or fabricates unavailable evidence.
+    """
+
+    investigation_format_version: int
+    incident_id: str
+    evidence_format_version: int
+    evidence_sha256: str
+    summary: InvestigationSummary
+    findings: list[Finding]
+    data_sufficiency: DataSufficiency
+    evidence_gaps: list[str]
+    limitations: list[str]
+    investigation_sha256: str | None = None

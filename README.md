@@ -131,3 +131,15 @@ curl -s http://127.0.0.1:8003/api/v1/incidents/<incident_id>/evidence
 ```
 
 The window defaults to 300 seconds before and after the incident's `first_seen_at` and is always bounded (`before_seconds`/`after_seconds` ≤ 900, `limit` ≤ 100; invalid values are rejected rather than clamped). The response carries `evidence_format_version: 1` and an `evidence_sha256` integrity hash over a canonical serialization, so identical state and parameters always yield an identical snapshot. Phase 0.25 assembles evidence; it does not determine root cause. Logs, traces, topology, deployment history, and runbooks are reported as unavailable and are never fabricated. The endpoint reads only: it changes no incident, alert, observation, or detector state. See `docs/phase-0.25-incident-evidence-context.md`.
+
+## Phase 0.26 read-only investigation engine
+
+Fetch the read-only investigation report for an incident, which consumes the Phase 0.25 evidence snapshot and produces deterministic, evidence-bounded findings:
+
+```bash
+curl -s http://127.0.0.1:8003/api/v1/incidents/<incident_id>/investigation
+```
+
+The report describes observable patterns in error rates and latency around the alert anchor (`first_seen_at`), joint metric patterns, data sufficiency, evidence gaps, and explicit limitations. Each finding includes a stable machine-readable ID, deterministic status (`observed`, `not_observed`, `contradicted`, or `insufficient_evidence`), the rule that produced it, and references to supporting evidence. The response carries `investigation_format_version: 1` and an `investigation_sha256` integrity hash over the canonical report.
+
+Phase 0.26 reasons over evidence; it does not determine root cause or recommend remediation. Findings are candidate explanations only, not causal claims. The underlying evidence is only as truthful as stored inputs; `evidence_sha256` is an integrity identifier, not an authenticity signature. Logs, traces, topology, deployment history, and runbooks remain unavailable and are never fabricated. The endpoint reads only: it changes no incident, alert, observation, or detector state. See `docs/phase-0.26-read-only-investigation.md`.
