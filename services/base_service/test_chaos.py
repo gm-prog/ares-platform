@@ -1148,6 +1148,11 @@ def test_chaos_generated_schema_excludes_null_for_optional_integers():
     The runtime rejects explicit null while allowing omission. The generated
     schema must match: ``{"type": "integer"}`` with no ``null`` variant, so
     OpenAPI documentation does not advertise explicit null as valid.
+
+    Additionally, the schema must not contain ``default: null`` because JSON
+    Schema guidance recommends that defaults validate against the schema. A
+    ``null`` default would mislead clients into sending null, which fails
+    runtime validation.
     """
     from models import ChaosPayload
 
@@ -1161,6 +1166,14 @@ def test_chaos_generated_schema_excludes_null_for_optional_integers():
         assert prop.get("type") == "integer", (
             f"{field_name} schema type should be 'integer', got: {prop}"
         )
+        # Must not advertise null as default
+        assert "default" not in prop or prop["default"] is not None, (
+            f"{field_name} schema should not have default: null (found: {prop})"
+        )
+        # Must not be in required list (field is optional by omission)
+        assert field_name not in schema.get("required", []), (
+            f"{field_name} should not be required"
+        )
 
 
 def test_chaos_openapi_schema_excludes_null_for_optional_integers():
@@ -1173,6 +1186,14 @@ def test_chaos_openapi_schema_excludes_null_for_optional_integers():
             f"OpenAPI {field_name} should not use anyOf (found: {prop})"
         )
         assert prop.get("type") == "integer"
+        # Must not advertise null as default
+        assert "default" not in prop or prop["default"] is not None, (
+            f"OpenAPI {field_name} should not have default: null (found: {prop})"
+        )
+        # Must not be in required list
+        assert field_name not in chaos_schema.get("required", []), (
+            f"OpenAPI {field_name} should not be required"
+        )
 
 
 def test_chaos_generated_schema_uses_standard_bounds():
@@ -1194,6 +1215,10 @@ def test_chaos_generated_schema_uses_standard_bounds():
     assert duration_prop["maximum"] == 5
     assert "ge" not in duration_prop, "Schema should not contain non-standard 'ge' key"
     assert "le" not in duration_prop, "Schema should not contain non-standard 'le' key"
+    assert "default" not in duration_prop or duration_prop["default"] is not None, (
+        "Schema should not contain default: null"
+    )
+    assert "anyOf" not in duration_prop, "Schema should not contain anyOf"
 
     # latencyMs: minimum=0, maximum=10000
     latency_prop = schema["properties"]["latencyMs"]
@@ -1202,6 +1227,10 @@ def test_chaos_generated_schema_uses_standard_bounds():
     assert latency_prop["maximum"] == 10000
     assert "ge" not in latency_prop, "Schema should not contain non-standard 'ge' key"
     assert "le" not in latency_prop, "Schema should not contain non-standard 'le' key"
+    assert "default" not in latency_prop or latency_prop["default"] is not None, (
+        "Schema should not contain default: null"
+    )
+    assert "anyOf" not in latency_prop, "Schema should not contain anyOf"
 
 
 def test_chaos_openapi_schema_uses_standard_bounds():
@@ -1222,6 +1251,10 @@ def test_chaos_openapi_schema_uses_standard_bounds():
     assert duration_prop["maximum"] == 5 or duration_prop["maximum"] == 5.0
     assert "ge" not in duration_prop, "OpenAPI should not contain non-standard 'ge' key"
     assert "le" not in duration_prop, "OpenAPI should not contain non-standard 'le' key"
+    assert "default" not in duration_prop or duration_prop["default"] is not None, (
+        "OpenAPI should not contain default: null"
+    )
+    assert "anyOf" not in duration_prop, "OpenAPI should not contain anyOf"
 
     # latencyMs: minimum=0, maximum=10000
     latency_prop = chaos_schema["properties"]["latencyMs"]
@@ -1230,6 +1263,10 @@ def test_chaos_openapi_schema_uses_standard_bounds():
     assert latency_prop["maximum"] == 10000 or latency_prop["maximum"] == 10000.0
     assert "ge" not in latency_prop, "OpenAPI should not contain non-standard 'ge' key"
     assert "le" not in latency_prop, "OpenAPI should not contain non-standard 'le' key"
+    assert "default" not in latency_prop or latency_prop["default"] is not None, (
+        "OpenAPI should not contain default: null"
+    )
+    assert "anyOf" not in latency_prop, "OpenAPI should not contain anyOf"
 
 
 def test_chaos_explicit_null_still_rejected_at_runtime():

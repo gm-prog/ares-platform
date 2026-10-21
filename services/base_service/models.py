@@ -114,11 +114,19 @@ def _convert_bounds_to_standard_json_schema(schema: dict) -> None:
     This function modifies the schema in-place to use the standard keywords,
     ensuring the generated schema matches the standalone ``chaos_scenario_schema.json``
     contract and is interpretable by standard JSON Schema validators.
+
+    Additionally removes ``default: null`` from the schema because the runtime
+    rejects explicit null (only omission is allowed). Advertising ``null`` as
+    the default would mislead API clients into sending null, which fails validation.
+    The fields remain optional (not in the ``required`` list) so omission works.
     """
     if "ge" in schema:
         schema["minimum"] = schema.pop("ge")
     if "le" in schema:
         schema["maximum"] = schema.pop("le")
+    # Remove default: null to prevent schema consumers from sending null
+    if "default" in schema and schema["default"] is None:
+        schema.pop("default")
 
 
 class ChaosPayload(BaseModel):
