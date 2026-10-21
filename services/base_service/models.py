@@ -1,8 +1,16 @@
 import re
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    GetJsonSchemaHandler,
+    field_validator,
+)
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import CoreSchema, core_schema
 
 #: Chaos parameter bounds. These are finite, documented, and local-prototype
 #: safe: they prevent accidental or malicious long sleeps and CPU spins.
@@ -56,6 +64,46 @@ _RFC3339_DATETIME_RE = re.compile(
 )
 
 
+class _OptionalStrictInt:
+    """Strict-integer field that is optional-by-omission but non-null when supplied.
+
+    When the caller omits the field, the value is ``None`` (default). When the
+    caller explicitly supplies ``null``, it is rejected. When an integer is
+    supplied, it is validated strictly (no float/bool coercion).
+
+    The generated JSON Schema describes ``{"type": "integer"}`` — matching the
+    standalone ``chaos_scenario_schema.json`` contract — not ``anyOf: [integer,
+    null]``. This prevents API documentation from advertising explicit null as
+    valid when the runtime rejects it.
+    """
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, source_type: Any, handler: Any
+    ) -> CoreSchema:
+        return core_schema.no_info_before_validator_function(
+            cls._reject_null,
+            core_schema.with_default_schema(
+                core_schema.int_schema(strict=True),
+                default=None,
+            ),
+        )
+
+    @classmethod
+    def _reject_null(cls, v: Any) -> Any:
+        if v is None:
+            raise ValueError(
+                "must be an integer when supplied; omit the field to use the default"
+            )
+        return v
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, schema: CoreSchema, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        return {"type": "integer"}
+
+
 class ChaosPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -70,12 +118,12 @@ class ChaosPayload(BaseModel):
         "database_outage",
         "combined_chaos",
     ]
-    durationSec: Optional[StrictInt] = Field(
-        default=None, ge=CHAOS_DURATION_SEC_MIN, le=CHAOS_DURATION_SEC_MAX
-    )
-    latencyMs: Optional[StrictInt] = Field(
-        default=None, ge=CHAOS_LATENCY_MS_MIN, le=CHAOS_LATENCY_MS_MAX
-    )
+    durationSec: Annotated[_OptionalStrictInt, Field(
+        ge=CHAOS_DURATION_SEC_MIN, le=CHAOS_DURATION_SEC_MAX
+    )] = None
+    latencyMs: Annotated[_OptionalStrictInt, Field(
+        ge=CHAOS_LATENCY_MS_MIN, le=CHAOS_LATENCY_MS_MAX
+    )] = None
 
     @field_validator("time", mode="before")
     @classmethod
@@ -123,26 +171,3 @@ class ChaosPayload(BaseModel):
                 "time contains invalid date or time values"
             ) from exc
         return value
-
-    @model_validator(mode="after")
-    def _reject_explicit_null_for_optional_numeric_fields(self) -> "ChaosPayload":
-        """Reject explicitly supplied ``null`` for optional numeric fields.
-
-        ``durationSec`` and ``latencyMs`` are ``Optional[StrictInt]`` with
-        ``default=None``. When the caller omits the field, the default applies.
-        When the caller explicitly supplies ``null``, Pydantic treats it
-        identically to omission — but the JSON Schema declares these as
-        ``integer`` (not nullable). Explicit ``null`` is therefore ambiguous
-        and inconsistent with the schema contract.
-
-        ``model_fields_set`` distinguishes omitted fields (not in the set) from
-        explicitly supplied ``null`` (in the set with value ``None``). Only the
-        latter is rejected.
-        """
-        for field_name in ("durationSec", "latencyMs"):
-            if field_name in self.model_fields_set and getattr(self, field_name) is None:
-                raise ValueError(
-                    f"{field_name} must be an integer when supplied; "
-                    f"omit the field to use the default"
-                )
-        return self

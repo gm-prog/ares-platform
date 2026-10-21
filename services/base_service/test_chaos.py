@@ -1089,3 +1089,129 @@ def test_chaos_explicit_valid_params_still_accepted(monkeypatch):
     assert response.status_code == 200
     assert ("latency", 500) in calls
     assert ("cpu", 3) in calls
+
+
+# --- Blocker A regression: trailing-slash bypass prevention -------------------
+
+
+def test_chaos_trailing_slash_plus_header_rejected():
+    """POST /api/v1/chaos/inject/ (trailing slash) with x-ares-chaos is rejected.
+
+    The middleware's path guard must handle both the canonical and trailing-slash
+    forms. Starlette middleware sees the raw path before route normalization, so
+    a trailing-slash request could otherwise trigger header injection before the
+    router redirects to the canonical route.
+    """
+    payload = valid_payload("pod_failure")
+    before = chaos_counter_value("pod_failure", "success")
+
+    response = client.post(
+        "/api/v1/chaos/inject/",
+        json=payload,
+        headers={"x-ares-chaos": json.dumps(payload)},
+    )
+
+    assert response.status_code == 400, (
+        f"Expected 400 for header on trailing-slash inject route, "
+        f"got {response.status_code}: {response.text}"
+    )
+    assert chaos_counter_value("pod_failure", "success") == before
+
+
+def test_chaos_trailing_slash_plus_invalid_body_causes_no_injection(monkeypatch):
+    """Trailing-slash + header + invalid body: zero injections."""
+    calls = []
+
+    async def fake_apply(self, payload):
+        calls.append(payload.scenario)
+        return {"triggered": True}
+
+    monkeypatch.setattr(ChaosInjector, "apply", fake_apply)
+
+    header_payload = valid_payload("pod_failure")
+    response = client.post(
+        "/api/v1/chaos/inject/",
+        json={"time": "INVALID"},
+        headers={"x-ares-chaos": json.dumps(header_payload)},
+    )
+
+    assert response.status_code == 400
+    assert len(calls) == 0
+
+
+# --- Blocker B regression: generated schema excludes null ---------------------
+
+
+def test_chaos_generated_schema_excludes_null_for_optional_integers():
+    """Generated JSON Schema for durationSec/latencyMs describes integer only.
+
+    The runtime rejects explicit null while allowing omission. The generated
+    schema must match: ``{"type": "integer"}`` with no ``null`` variant, so
+    OpenAPI documentation does not advertise explicit null as valid.
+    """
+    from models import ChaosPayload
+
+    schema = ChaosPayload.model_json_schema()
+    for field_name in ("durationSec", "latencyMs"):
+        prop = schema["properties"][field_name]
+        # Must not contain anyOf with null, nor type: null
+        assert "anyOf" not in prop, (
+            f"{field_name} schema should not use anyOf (found: {prop})"
+        )
+        assert prop.get("type") == "integer", (
+            f"{field_name} schema type should be 'integer', got: {prop}"
+        )
+
+
+def test_chaos_openapi_schema_excludes_null_for_optional_integers():
+    """OpenAPI schema for ChaosPayload excludes null for durationSec/latencyMs."""
+    openapi = app.openapi()
+    chaos_schema = openapi["components"]["schemas"]["ChaosPayload"]
+    for field_name in ("durationSec", "latencyMs"):
+        prop = chaos_schema["properties"][field_name]
+        assert "anyOf" not in prop, (
+            f"OpenAPI {field_name} should not use anyOf (found: {prop})"
+        )
+        assert prop.get("type") == "integer"
+
+
+def test_chaos_explicit_null_still_rejected_at_runtime():
+    """Explicit null for durationSec is rejected (runtime + schema consistency)."""
+    from pydantic import ValidationError
+    from models import ChaosPayload
+
+    with pytest.raises(ValidationError):
+        ChaosPayload.model_validate({
+            "time": "2026-10-04T12:00:00Z",
+            "targetService": "base_service",
+            "scenario": "network_delay",
+            "durationSec": None,
+        })
+
+
+def test_chaos_omitted_field_still_defaults_to_none():
+    """Omitted durationSec/latencyMs still default to None (not broken by schema fix)."""
+    from models import ChaosPayload
+
+    payload = ChaosPayload.model_validate({
+        "time": "2026-10-04T12:00:00Z",
+        "targetService": "base_service",
+        "scenario": "pod_failure",
+    })
+    assert payload.durationSec is None
+    assert payload.latencyMs is None
+
+
+def test_chaos_valid_integer_still_accepted():
+    """Valid integer values for optional fields still work after schema fix."""
+    from models import ChaosPayload
+
+    payload = ChaosPayload.model_validate({
+        "time": "2026-10-04T12:00:00Z",
+        "targetService": "base_service",
+        "scenario": "combined_chaos",
+        "latencyMs": 500,
+        "durationSec": 3,
+    })
+    assert payload.latencyMs == 500
+    assert payload.durationSec == 3

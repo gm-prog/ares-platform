@@ -116,8 +116,9 @@ def register_chaos_handlers(app: FastAPI, injector: ChaosInjector) -> None:
             # sole input. Supplying x-ares-chaos on that route is ambiguous
             # (two ingress mechanisms for one endpoint) and is rejected before
             # any injection to prevent double-injection or side-effects before
-            # body validation.
-            if request.url.path == "/api/v1/chaos/inject":
+            # body validation. The rstrip('/') guards against the trailing-slash
+            # form, which middleware sees before Starlette's route normalization.
+            if request.url.path.rstrip("/") == "/api/v1/chaos/inject":
                 return JSONResponse(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     content={
