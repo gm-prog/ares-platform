@@ -202,6 +202,14 @@ def test_untrusted_or_unknown_gap_text_is_not_copied_into_plan():
 
     rendered = json.dumps(plan.model_dump(mode="json"), sort_keys=True)
     assert hostile not in rendered
+    assert plan.status == "blocked"
+    assert (
+        "investigation contains unrecognized evidence gaps requiring manual classification"
+        in plan.blocking_reasons
+    )
+    assert "classified_investigation_evidence_gaps" in next(
+        step for step in plan.steps if step.kind == "collect_evidence"
+    ).required_evidence
     assert plan.missing_evidence_sources == [
         "logs",
         "traces",
@@ -248,3 +256,13 @@ def test_plan_hash_covers_the_plan_content():
             ensure_ascii=False,
         ).encode("utf-8")
     ).hexdigest()
+
+
+
+def test_malformed_evidence_digest_is_rejected_even_when_report_is_resealed():
+    report = _make_report()
+    malformed = report.model_copy(update={"evidence_sha256": "not-a-digest"})
+    malformed = _seal(malformed)
+
+    with pytest.raises(InvalidInvestigationReport):
+        plan_remediation(malformed)
