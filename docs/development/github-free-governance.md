@@ -17,10 +17,10 @@ this repository. Do not represent a local hook or a CI workflow as a substitute
 for server-side protection.
 
 What GitHub Free does provide (and is used here): private hosting, pull
-requests with review threads, GitHub Actions CI (2,000 included Linux-hosted
-minutes/month for private repositories, shared across the account), and audit
-history. ARES's CI (`lint-and-test` + `build-containers`) takes roughly four
-minutes respectively well under the account allowance at current volume.
+requests with review threads, GitHub Actions CI (2,000 included CI/CD minutes
+per month for private repositories, shared across the account; hosted runner
+OS and type affect compute consumption), and audit history. The current ARES
+workflow completes in roughly four minutes, including its Windows hook job.
 
 Why not move hosts? GitLab Free offers private protected branches, but required
 approvals are paid, its importer does not preserve GitHub reviewer/approval
@@ -38,7 +38,7 @@ meaningfully more CI minutes).
 | Control | Type | Limits |
 |---|---|---|
 | GitHub rulesets / protected branches | Server-enforced | **Unavailable** on private GitHub Free |
-| GitHub Actions checks (`lint-and-test`, `build-containers`) | Server-run, advisory | They report; they cannot block a merge that ignores them |
+| GitHub Actions checks (`lint-and-test`, `build-containers`, `hook-governance-windows`) | Server-run, advisory | They report; they cannot block a merge that ignores them |
 | `.githooks/pre-commit`, `.githooks/pre-push` | Local, shared by all linked worktrees | Bypassable, absent on machines that never install them; installed into Git's common hooks directory (`git rev-parse --git-path hooks`), which every linked worktree of the repository shares |
 | PR template + this document | Process | Depend on the human following them |
 
@@ -54,14 +54,15 @@ guardrails, **not a security boundary**.
 3. Push the feature branch only (the `pre-push` hook blocks any push to
    `refs/heads/main`, deletions of `main`, and non-fast-forward updates).
 4. Open a pull request targeting `main` using `.github/pull_request_template.md`.
-5. Wait for `lint-and-test` and `build-containers` to complete **successfully on
-   the exact PR head SHA**. The manual pre-merge rule: open the check run and
-   compare its head SHA against the PR's current head SHA. A green run from an
-   older commit never counts — if the head moved, wait for the new run.
+5. Wait for `lint-and-test`, `build-containers`, and `hook-governance-windows`
+   to complete **successfully on the exact PR head SHA**. The manual pre-merge
+   rule: open each check run and compare its head SHA against the PR's current
+   head SHA. A green run from an older commit never counts — if the head moved,
+   wait for the new run.
 6. Independent reviewer inspects the complete diff (including generated files).
 7. Merge manually on GitHub. Never push to `main` directly, never force-push.
 
-CI concurrency: `.github/workflows/ci.yml` groups runs by workflow + ref with
+CI concurrency: `.github/workflows/ci.yml` groups runs by workflow + event + ref with
 `cancel-in-progress: true`, so pushing a new head cancels the superseded run
 for the same PR/ref. Push-to-`main` runs use a distinct group from PR runs, so
 a PR run cannot cancel the authoritative push run for the same commit.
@@ -139,7 +140,7 @@ To safely disable/remove while diagnosing a problem, use the uninstallers
 preserve any modified custom hook):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\\uninstall_git_hooks.ps1
+powershell -ExecutionPolicy Bypass -File scripts\uninstall_git_hooks.ps1
 ```
 
 ```bash
@@ -162,11 +163,11 @@ lookup.
   `HEAD:refs/heads/main` and deletion `:refs/heads/main` — and non-fast-forward
   updates to existing remote branches. Creating a new feature branch and normal
   fast-forward updates are accepted.
-- Line endings: `.gitattributes` pins LF for `.githooks/*` and the POSIX
-  installer so Git for Windows' `sh` never sees CRLF.
+- Line endings: `.gitattributes` pins LF for `.githooks/*` and both POSIX hook
+  scripts so Git for Windows' `sh` never sees CRLF.
 
 Behavior is covered by `scripts/test_git_hooks.py`, which runs real pushes and
-commits in temporary repositories (push to `main`, `HEAD:` push to `main`,\ndeletion of `main`, new/fast-forward/non-fast-forward feature pushes, commit on
+commits in temporary repositories (push to `main`, `HEAD:` push to `main`, deletion of `main`, new/fast-forward/non-fast-forward feature pushes, commit on
 `main`, commit on a feature branch, detached HEAD, installer idempotence,
 system/global/local/worktree `core.hooksPath` refusal, preflight destination-collision refusal, staged-publication rollback after an injected mid-install failure,
 real linked-worktree behaviour with real commits from both worktrees, safe
