@@ -42,8 +42,11 @@ done
 dst_pre_commit="$hooks_dir/pre-commit"
 dst_pre_push="$hooks_dir/pre-push"
 
-# Preflight both destinations before staging anything. Never follow a
-# destination symlink or overwrite a differing/custom file.
+# Preflight both destinations before staging anything. Remember which files
+# existed so publication can distinguish a pre-existing ARES hook from a
+# new path that appears after preflight.
+existing_pre_commit=0
+existing_pre_push=0
 for hook_name in pre-commit pre-push; do
     src="$root/.githooks/$hook_name"
     dst="$hooks_dir/$hook_name"
@@ -54,6 +57,10 @@ for hook_name in pre-commit pre-push; do
             echo "Back up or remove that file yourself, then re-run this installer." >&2
             exit 1
         fi
+        case "$hook_name" in
+            pre-commit) existing_pre_commit=1 ;;
+            pre-push) existing_pre_push=1 ;;
+        esac
     fi
 done
 
@@ -128,12 +135,18 @@ chmod +x "$tmp_pre_commit" "$tmp_pre_push"
 # Publish with link(2): creating a hard link is atomic and fails rather than
 # replacing a path that appeared after preflight. Staging files are in the
 # same directory, so cross-filesystem links are not involved.
-if [ -e "$dst_pre_commit" ]; then
+if [ "$existing_pre_commit" = "1" ]; then
+    if [ ! -f "$dst_pre_commit" ] || [ -L "$dst_pre_commit" ] ||
+       ! cmp -s "$src_pre_commit" "$dst_pre_commit"; then
+        echo "error: pre-commit destination changed after preflight: $dst_pre_commit" >&2
+        exit 1
+    fi
     if [ ! -x "$dst_pre_commit" ]; then
         fixed_pre_commit=1
         chmod +x "$dst_pre_commit"
     fi
 else
+    # link(2) fails atomically if any path appeared after preflight.
     ln "$tmp_pre_commit" "$dst_pre_commit"
     published_pre_commit=1
 fi
@@ -144,13 +157,24 @@ if [ "$(printenv ARES_INSTALL_TEST_FAIL_AFTER_FIRST_PUBLISH 2>/dev/null || true)
     echo "error: injected test failure after first hook publication." >&2
     exit 1
 fi
+if [ "$(printenv ARES_INSTALL_TEST_CREATE_CUSTOM_AFTER_FIRST_PUBLISH 2>/dev/null || true)" = "1" ] &&
+   [ "$published_pre_commit" = "1" ]; then
+    printf '%s\n' '# custom hook created after preflight' > "$dst_pre_push"
+    chmod +x "$dst_pre_push"
+fi
 
-if [ -e "$dst_pre_push" ]; then
+if [ "$existing_pre_push" = "1" ]; then
+    if [ ! -f "$dst_pre_push" ] || [ -L "$dst_pre_push" ] ||
+       ! cmp -s "$src_pre_push" "$dst_pre_push"; then
+        echo "error: pre-push destination changed after preflight: $dst_pre_push" >&2
+        exit 1
+    fi
     if [ ! -x "$dst_pre_push" ]; then
         fixed_pre_push=1
         chmod +x "$dst_pre_push"
     fi
 else
+    # link(2) fails atomically if any path appeared after preflight.
     ln "$tmp_pre_push" "$dst_pre_push"
     published_pre_push=1
 fi
