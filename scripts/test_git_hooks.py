@@ -691,6 +691,26 @@ def test_uninstaller_preserves_unrelated_custom_hooks(tmp_path, shell):
     assert not (hooks_dir / "pre-commit").exists()
 
 
+def test_uninstaller_preserves_symlinked_hook(tmp_path, shell):
+    repo = _init_repo(tmp_path / "uninstall-symlink-repo")
+    _copy_hooks(repo)
+    _copy_uninstaller(repo)
+    hooks_dir = _hooks_dir(repo)
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+
+    target = tmp_path / "custom-pre-commit-target"
+    shutil.copy2(REPO_ROOT / ".githooks" / "pre-commit", target)
+    target.chmod(0o755)
+    link = hooks_dir / "pre-commit"
+    link.symlink_to(target)
+
+    result = _uninstall(repo, shell)
+    assert result.returncode == 0, result.stderr
+    assert link.is_symlink()
+    assert target.exists()
+    assert target.read_bytes() == (REPO_ROOT / ".githooks" / "pre-commit").read_bytes()
+
+
 def test_uninstaller_idempotent_when_absent(tmp_path, shell):
     repo = _init_repo(tmp_path / "uninstall-absent-repo")
     _copy_hooks(repo)
