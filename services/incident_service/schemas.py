@@ -637,7 +637,17 @@ class Finding(StrictModel):
 
 
 class DataSufficiency(StrictModel):
-    """Coverage and sufficiency of the evidence used in the investigation."""
+    """Coverage and sufficiency of the evidence used in the investigation.
+
+    ``correlation_valid_for_investigation`` is the *effective* Phase 0.26 gate:
+    it is true only when the Phase 0.25 correlation is genuinely valid for
+    reasoning and its fields agree with the trigger reference in the snapshot.
+    It can be false even when the source's ``valid_for_investigation`` claims
+    true, because contradictory metadata fails closed.
+
+    ``sufficient_for_comparison`` requires minimum before/after observations,
+    untruncated telemetry, *and* an effective correlation validity of true.
+    """
 
     observations_before_anchor: int
     observations_after_anchor: int
@@ -645,6 +655,7 @@ class DataSufficiency(StrictModel):
     trigger_observation_present: bool
     telemetry_truncated: bool
     timeline_truncated: bool
+    correlation_valid_for_investigation: bool
     window_before_seconds: int
     window_after_seconds: int
     minimum_observations_per_side: int

@@ -18,7 +18,11 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .schemas import (
+    CORRELATION_VALID,
     EVIDENCE_FORMAT_VERSION,
+    TRIGGER_OBSERVATION_IN_WINDOW,
+    TRIGGER_OBSERVATION_NOT_REFERENCED,
+    TRIGGER_OBSERVATION_OUTSIDE_WINDOW,
     DataSufficiency,
     EvidenceReference,
     Finding,
@@ -99,6 +103,110 @@ def _compute_median(values: list[float]) -> float | None:
     return sorted_values[mid]
 
 
+def _correlation_is_usable_for_investigation(
+    snapshot: IncidentEvidenceSnapshot,
+) -> bool:
+    """Whether the Phase 0.25 correlation is effectively valid for reasoning.
+
+    Pure, deterministic, and coordinated with (never substituting for) the
+    Phase 0.25 contract: ``valid_for_investigation`` is the canonical gate, but
+    a malformed or contradictory in-memory snapshot must fail closed. Every
+    field below is a stored contract value; nothing is inferred from timestamp
+    proximity, observation counts, identifier prefixes, or free-text details.
+
+    The one documented exception is preserved: when the trigger alert carries
+    no observation reference, the observation check is not applicable, so
+    ``trigger_observation_matches_incident_service`` is ``"unknown"`` and the
+    state is ``not_referenced`` while the correlation is still ``valid``.
+    """
+    correlation = snapshot.correlation
+
+    # The canonical Phase 0.25 decisions, checked by identity so a truthy
+    # non-boolean value cannot pass the gate.
+    if correlation.valid_for_investigation is not True:
+        return False
+    if correlation.status != CORRELATION_VALID:
+        return False
+    if correlation.incident_service_matches_trigger is not True:
+        return False
+    # If Phase 0.25 reports the trigger alert itself unavailable, a fabricated
+    # ``valid`` status cannot make the linkage usable.
+    if snapshot.availability.alerts.available is not True:
+        return False
+
+    trigger_observation_id = snapshot.trigger.observation_id
+    referenced_observation = snapshot.telemetry.trigger_observation
+
+    if trigger_observation_id is None:
+        # Documented Phase 0.25 not-applicable case: no observation reference.
+        if correlation.trigger_observation_matches_incident_service != "unknown":
+            return False
+        if correlation.trigger_observation_state != TRIGGER_OBSERVATION_NOT_REFERENCED:
+            return False
+        if correlation.trigger_observation_present is not False:
+            return False
+        if correlation.trigger_observation_in_window is not False:
+            return False
+        return referenced_observation is None
+
+    # A referenced observation must resolve to exactly the referenced record and
+    # match the incident's service. Temporal membership is independent: an
+    # observation outside the telemetry window is still correlated when its
+    # service matches and the state/window flags agree.
+    if correlation.trigger_observation_matches_incident_service is not True:
+        return False
+    if correlation.trigger_observation_present is not True:
+        return False
+    if referenced_observation is None:
+        return False
+    if referenced_observation.observation_id != trigger_observation_id:
+        return False
+    if referenced_observation.service_name != snapshot.incident.service_name:
+        return False
+    if correlation.trigger_observation_state not in (
+        TRIGGER_OBSERVATION_IN_WINDOW,
+        TRIGGER_OBSERVATION_OUTSIDE_WINDOW,
+    ):
+        return False
+    return correlation.trigger_observation_in_window is (
+        correlation.trigger_observation_state == TRIGGER_OBSERVATION_IN_WINDOW
+    )
+
+
+def _correlation_blocker(snapshot: IncidentEvidenceSnapshot) -> str | None:
+    """Deterministic reason the correlation gate failed, or ``None`` if usable.
+
+    ``invalid`` and ``unknown`` mirror the Phase 0.25 source status; anything
+    else that fails the gate claimed ``valid`` but contradicts its own metadata.
+    """
+    if _correlation_is_usable_for_investigation(snapshot):
+        return None
+    if snapshot.correlation.status == "invalid":
+        return "invalid"
+    if snapshot.correlation.status == "unknown":
+        return "unknown"
+    return "inconsistent"
+
+
+def _correlation_blocker_statement(blocker: str | None) -> str:
+    """Stable, neutral sentence fragment describing why correlation blocks."""
+    if blocker == "invalid":
+        return (
+            "incident/trigger/observation correlation is reported as invalid, "
+            "so these metrics are not a valid before/after comparison"
+        )
+    if blocker == "unknown":
+        return (
+            "incident/trigger/observation correlation is unknown and cannot be "
+            "validated, so these metrics are not a valid before/after comparison"
+        )
+    return (
+        "incident/trigger/observation correlation metadata is internally "
+        "inconsistent and is treated as not valid for investigation, so these "
+        "metrics are not a valid before/after comparison"
+    )
+
+
 def _analyze_error_rate_pattern(
     before: list[dict[str, Any]],
     after: list[dict[str, Any]],
@@ -106,6 +214,8 @@ def _analyze_error_rate_pattern(
     anchor: datetime,
     *,
     telemetry_truncated: bool = False,
+    correlation_usable: bool = True,
+    correlation_blocker: str | None = None,
 ) -> Finding:
     """Analyze error-rate pattern around the anchor.
 
@@ -154,42 +264,31 @@ def _analyze_error_rate_pattern(
             )
         )
 
-    # Check sufficiency
-    if len(before) < MIN_OBSERVATIONS_PER_SIDE or len(after) < MIN_OBSERVATIONS_PER_SIDE:
-        return Finding(
-            finding_id=finding_id,
-            rule_id=rule_id,
-            rule_version=rule_version,
-            status="insufficient_evidence",
-            title="Error rate pattern cannot be evaluated",
-            description=(
-                f"Insufficient observations to evaluate error-rate pattern: "
-                f"{len(before)} before anchor, {len(after)} after anchor "
-                f"(minimum {MIN_OBSERVATIONS_PER_SIDE} per side required). "
-                f"first_seen_at is when the alert was ingested, not necessarily "
-                f"when the underlying condition began."
-            ),
-            direction="unknown",
-            measurements=FindingMeasurement(
-                before_value=before_median,
-                after_value=after_median,
-                before_count=len(before),
-                after_count=len(after),
-                unit="percent",
-            ),
-            supporting_evidence=supporting,
-            contradictory_evidence=contradictory,
-            limitations=[
-                f"Need at least {MIN_OBSERVATIONS_PER_SIDE} observations per side",
-                "first_seen_at is alert ingestion time, not condition start time",
-            ],
+    # Fail-closed gate. A Phase 0.26 metric comparison may be classified only
+    # when the Phase 0.25 correlation is effectively valid, telemetry is not
+    # truncated, and the minimum before/after observations exist. The blockers
+    # are independent, so every applicable reason is reported rather than
+    # stopping at the first one (a correlation reason is never silently lost).
+    blockers: list[str] = []
+    if (
+        len(before) < MIN_OBSERVATIONS_PER_SIDE
+        or len(after) < MIN_OBSERVATIONS_PER_SIDE
+    ):
+        blockers.append(
+            f"insufficient observations to evaluate the error-rate pattern: "
+            f"{len(before)} before anchor, {len(after)} after anchor "
+            f"(minimum {MIN_OBSERVATIONS_PER_SIDE} per side required)"
         )
-
-    # Telemetry truncation fails closed: the returned subset may be an
-    # incomplete prefix of the eligible population, and the Phase 0.25
-    # snapshot carries no per-side omission metadata to prove omitted rows
-    # irrelevant. Partial medians are retained descriptively only.
     if telemetry_truncated:
+        blockers.append(
+            "telemetry was truncated by the requested limit, so the returned "
+            "observations may not represent the complete before/after "
+            "comparison set"
+        )
+    if not correlation_usable:
+        blockers.append(_correlation_blocker_statement(correlation_blocker))
+
+    if blockers:
         return Finding(
             finding_id=finding_id,
             rule_id=rule_id,
@@ -197,13 +296,12 @@ def _analyze_error_rate_pattern(
             status="insufficient_evidence",
             title="Error rate pattern cannot be evaluated",
             description=(
-                "Telemetry was truncated by the requested limit, so the "
-                "returned observations may not represent the complete "
-                "before/after comparison set. No error-rate direction is "
-                "reported. Partial medians below are descriptive measurements "
-                f"over the returned subset only (before median {before_median}, "
-                f"after median {after_median}). first_seen_at is when the alert "
-                "was ingested, not necessarily when the underlying condition began."
+                "No error-rate direction is reported: "
+                + "; ".join(blockers)
+                + ". Partial medians below are descriptive measurements only "
+                f"(before median {before_median}, after median {after_median}). "
+                "first_seen_at is when the alert was ingested, not necessarily "
+                "when the underlying condition began."
             ),
             direction="unknown",
             measurements=FindingMeasurement(
@@ -216,8 +314,8 @@ def _analyze_error_rate_pattern(
             supporting_evidence=supporting,
             contradictory_evidence=contradictory,
             limitations=[
-                "Telemetry truncation prevents a complete before/after comparison; omitted observations cannot be proven irrelevant",
-                "Measurements are partial descriptive values over the returned subset only",
+                *(reason[:1].upper() + reason[1:] for reason in blockers),
+                "Measurements are descriptive values only, not an established trend",
                 "first_seen_at is alert ingestion time, not condition start time",
             ],
         )
@@ -295,6 +393,8 @@ def _analyze_latency_pattern(
     anchor: datetime,
     *,
     telemetry_truncated: bool = False,
+    correlation_usable: bool = True,
+    correlation_blocker: str | None = None,
 ) -> Finding:
     """Analyze latency pattern around the anchor.
 
@@ -342,40 +442,28 @@ def _analyze_latency_pattern(
             )
         )
 
-    # Check sufficiency
-    if len(before) < MIN_OBSERVATIONS_PER_SIDE or len(after) < MIN_OBSERVATIONS_PER_SIDE:
-        return Finding(
-            finding_id=finding_id,
-            rule_id=rule_id,
-            rule_version=rule_version,
-            status="insufficient_evidence",
-            title="Latency pattern cannot be evaluated",
-            description=(
-                f"Insufficient observations to evaluate latency pattern: "
-                f"{len(before)} before anchor, {len(after)} after anchor "
-                f"(minimum {MIN_OBSERVATIONS_PER_SIDE} per side required). "
-                f"first_seen_at is when the alert was ingested, not necessarily "
-                f"when the underlying condition began."
-            ),
-            direction="unknown",
-            measurements=FindingMeasurement(
-                before_value=before_median,
-                after_value=after_median,
-                before_count=len(before),
-                after_count=len(after),
-                unit="ms",
-            ),
-            supporting_evidence=supporting,
-            contradictory_evidence=contradictory,
-            limitations=[
-                f"Need at least {MIN_OBSERVATIONS_PER_SIDE} observations per side",
-                "first_seen_at is alert ingestion time, not condition start time",
-            ],
+    # Same fail-closed gate as the error-rate rule: correlation validity,
+    # telemetry completeness, and sample sufficiency are independent blockers.
+    blockers: list[str] = []
+    if (
+        len(before) < MIN_OBSERVATIONS_PER_SIDE
+        or len(after) < MIN_OBSERVATIONS_PER_SIDE
+    ):
+        blockers.append(
+            f"insufficient observations to evaluate the latency pattern: "
+            f"{len(before)} before anchor, {len(after)} after anchor "
+            f"(minimum {MIN_OBSERVATIONS_PER_SIDE} per side required)"
         )
-
-    # Telemetry truncation fails closed (see error-rate rule): no latency
-    # direction is reported from a possibly incomplete comparison set.
     if telemetry_truncated:
+        blockers.append(
+            "telemetry was truncated by the requested limit, so the returned "
+            "observations may not represent the complete before/after "
+            "comparison set"
+        )
+    if not correlation_usable:
+        blockers.append(_correlation_blocker_statement(correlation_blocker))
+
+    if blockers:
         return Finding(
             finding_id=finding_id,
             rule_id=rule_id,
@@ -383,13 +471,12 @@ def _analyze_latency_pattern(
             status="insufficient_evidence",
             title="Latency pattern cannot be evaluated",
             description=(
-                "Telemetry was truncated by the requested limit, so the "
-                "returned observations may not represent the complete "
-                "before/after comparison set. No latency direction is "
-                "reported. Partial medians below are descriptive measurements "
-                f"over the returned subset only (before median {before_median}, "
-                f"after median {after_median}). first_seen_at is when the alert "
-                "was ingested, not necessarily when the underlying condition began."
+                "No latency direction is reported: "
+                + "; ".join(blockers)
+                + ". Partial medians below are descriptive measurements only "
+                f"(before median {before_median}, after median {after_median}). "
+                "first_seen_at is when the alert was ingested, not necessarily "
+                "when the underlying condition began."
             ),
             direction="unknown",
             measurements=FindingMeasurement(
@@ -402,8 +489,8 @@ def _analyze_latency_pattern(
             supporting_evidence=supporting,
             contradictory_evidence=contradictory,
             limitations=[
-                "Telemetry truncation prevents a complete before/after comparison; omitted observations cannot be proven irrelevant",
-                "Measurements are partial descriptive values over the returned subset only",
+                *(reason[:1].upper() + reason[1:] for reason in blockers),
+                "Measurements are descriptive values only, not an established trend",
                 "first_seen_at is alert ingestion time, not condition start time",
             ],
         )
@@ -625,6 +712,9 @@ def _analyze_evidence_sufficiency(
     before: list[dict[str, Any]],
     after: list[dict[str, Any]],
     straddling: list[dict[str, Any]],
+    *,
+    correlation_usable: bool,
+    correlation_blocker: str | None,
 ) -> tuple[DataSufficiency, list[str]]:
     """Analyze evidence sufficiency and identify gaps."""
     gaps = []
@@ -643,6 +733,7 @@ def _analyze_evidence_sufficiency(
         observations_before >= MIN_OBSERVATIONS_PER_SIDE
         and observations_after >= MIN_OBSERVATIONS_PER_SIDE
         and not truncated
+        and correlation_usable
     )
 
     # Check trigger observation
@@ -665,6 +756,21 @@ def _analyze_evidence_sufficiency(
         gaps.append("Telemetry window truncated by limit")
     if timeline_truncated:
         gaps.append("Incident timeline truncated by limit")
+    if correlation_blocker == "invalid":
+        gaps.append(
+            "Correlation invalid for investigation: incident/trigger/observation "
+            "linkage is inconsistent, so metric comparisons are not classified"
+        )
+    elif correlation_blocker == "unknown":
+        gaps.append(
+            "Correlation unknown for investigation: incident/trigger/observation "
+            "linkage could not be evaluated, so metric comparisons are not classified"
+        )
+    elif correlation_blocker is not None:
+        gaps.append(
+            "Correlation metadata is internally inconsistent and is not valid for "
+            "investigation; metric comparisons are not classified"
+        )
 
     # Check unavailable modalities
     availability = snapshot.availability
@@ -686,6 +792,7 @@ def _analyze_evidence_sufficiency(
         trigger_observation_present=trigger_present,
         telemetry_truncated=truncated,
         timeline_truncated=timeline_truncated,
+        correlation_valid_for_investigation=correlation_usable,
         window_before_seconds=snapshot.telemetry.window.before_seconds,
         window_after_seconds=snapshot.telemetry.window.after_seconds,
         minimum_observations_per_side=MIN_OBSERVATIONS_PER_SIDE,
@@ -732,18 +839,40 @@ def investigate(snapshot: IncidentEvidenceSnapshot) -> InvestigationReport:
     # Analyze patterns. Telemetry truncation is threaded through so the
     # metric rules fail closed instead of classifying a possibly incomplete
     # subset; timeline truncation does not suppress telemetry-only rules.
+    # Correlation validity is an independent gate: a Phase 0.25 snapshot whose
+    # incident/trigger/observation linkage is invalid, unknown, or internally
+    # inconsistent must not yield an apparently valid before/after conclusion.
     telemetry_truncated = snapshot.telemetry.truncated
+    correlation_usable = _correlation_is_usable_for_investigation(snapshot)
+    correlation_blocker = _correlation_blocker(snapshot)
     error_rate_finding = _analyze_error_rate_pattern(
-        before, after, straddling, anchor, telemetry_truncated=telemetry_truncated
+        before,
+        after,
+        straddling,
+        anchor,
+        telemetry_truncated=telemetry_truncated,
+        correlation_usable=correlation_usable,
+        correlation_blocker=correlation_blocker,
     )
     latency_finding = _analyze_latency_pattern(
-        before, after, straddling, anchor, telemetry_truncated=telemetry_truncated
+        before,
+        after,
+        straddling,
+        anchor,
+        telemetry_truncated=telemetry_truncated,
+        correlation_usable=correlation_usable,
+        correlation_blocker=correlation_blocker,
     )
     joint_finding = _analyze_joint_pattern(error_rate_finding, latency_finding)
 
     # Analyze evidence sufficiency
     sufficiency, evidence_gaps = _analyze_evidence_sufficiency(
-        snapshot, before, after, straddling
+        snapshot,
+        before,
+        after,
+        straddling,
+        correlation_usable=correlation_usable,
+        correlation_blocker=correlation_blocker,
     )
 
     # Collect all findings
@@ -777,11 +906,18 @@ def investigate(snapshot: IncidentEvidenceSnapshot) -> InvestigationReport:
             "Incident timeline is truncated; claims requiring a complete event history cannot be made"
         )
 
-    # Add correlation-specific limitations
+    # Add correlation-specific limitations. ``summary.correlation_status`` stays
+    # faithful to the source snapshot; the effective gate is reported
+    # separately and may be false even when the source claims ``valid``.
     if snapshot.correlation.status == "invalid":
         limitations.append("Correlation is invalid: linkage inconsistency detected")
     elif snapshot.correlation.status == "unknown":
         limitations.append("Correlation is unknown: cannot evaluate linkage from stored data")
+    if correlation_blocker is not None:
+        limitations.append(
+            "Metric comparisons are not classified when incident/trigger/"
+            "observation correlation cannot be validated"
+        )
 
     # Build report body (without hash)
     report_body = {
@@ -819,6 +955,7 @@ def investigate(snapshot: IncidentEvidenceSnapshot) -> InvestigationReport:
 __all__ = [
     "investigate",
     "UnsupportedEvidenceFormatVersion",
+    "_correlation_is_usable_for_investigation",
     "INVESTIGATION_FORMAT_VERSION",
     "MIN_OBSERVATIONS_PER_SIDE",
 ]

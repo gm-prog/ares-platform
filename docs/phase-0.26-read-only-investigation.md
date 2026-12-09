@@ -63,6 +63,7 @@ It deliberately does not answer "why did this happen" or "what should we do abou
     "trigger_observation_present": true,
     "telemetry_truncated": false,
     "timeline_truncated": false,
+    "correlation_valid_for_investigation": true,
     "window_before_seconds": 300,
     "window_after_seconds": 300,
     "minimum_observations_per_side": 2,
@@ -74,7 +75,11 @@ It deliberately does not answer "why did this happen" or "what should we do abou
 }
 ```
 
-`investigation_format_version` remains `1` (`INVESTIGATION_FORMAT_VERSION`); adding `timeline_truncated` to the still-unmerged report does not bump it. A consumer that does not recognise the version must refuse the document rather than interpret it optimistically.
+`investigation_format_version` remains `1` (`INVESTIGATION_FORMAT_VERSION`); adding `timeline_truncated` and `correlation_valid_for_investigation` to the still-unmerged report does not bump it. A consumer that does not recognise the version must refuse the document rather than interpret it optimistically.
+
+**Correlation validity gate (Finding G)**: a metric comparison is classified only when the Phase 0.25 snapshot's correlation is effectively valid for investigation — `valid_for_investigation` is true, the source `status` is `valid`, the incident/trigger service checks agree, and the trigger-observation metadata agrees with the snapshot's trigger reference. When the alert carries **no** observation reference (Phase 0.25's documented not-applicable case: `trigger_observation_state` is `not_referenced` and the observation check is `"unknown"`), the correlation remains valid.
+
+If the correlation is `invalid`, `unknown`, or internally inconsistent, every metric and joint finding is `insufficient_evidence` with `direction = "unknown"` — even when observation counts alone meet the sample minimum. `summary.correlation_status` stays faithful to the source snapshot, while `data_sufficiency.correlation_valid_for_investigation` exposes the effective decision. Correlation validity validates linkage consistency only; it is not causal proof.
 
 **Supported evidence version**: `investigate()` requires `evidence_format_version == 1` (`EVIDENCE_FORMAT_VERSION`) exactly, checked before any classification or rule. Any other value (e.g. `2` or `0`) raises `UnsupportedEvidenceFormatVersion` (a `ValueError`) — the version is never coerced, defaulted, or reinterpreted. At the HTTP boundary this internal-contract failure maps to a generic `500 {"detail": "investigation unavailable", "error_type": "UnsupportedEvidenceFormatVersion"}` with no traceback/SQL/internals and no success-shaped report; it deliberately does not use the validation (`400`) or not-found (`404`) shapes.
 
@@ -109,13 +114,15 @@ Compares median `error_rate_pct` before and after the anchor. Reports direction 
 
 **Minimum evidence**: `MIN_OBSERVATIONS_PER_SIDE = 2` observations on each side of the anchor. **Truncation fails closed**: if `telemetry.truncated` is true, both metric findings and the joint finding are `insufficient_evidence` with `direction = "unknown"` (never increasing/decreasing/stable, and never reinterpreted as `not_observed`/`contradicted`), `sufficient_for_comparison` is false, and a gap/limitation states truncation prevents a complete before/after comparison. Medians/counts over the returned subset are retained only as clearly-marked partial descriptive measurements. The Phase 0.25 snapshot has no per-side omission metadata, so omitted rows cannot be proven irrelevant.
 
+**Correlation fails closed independently**: when the Phase 0.25 correlation is `invalid`, `unknown`, or internally inconsistent, no metric direction is classified even if counts and truncation pass (see §2).
+
 ### Latency pattern
 
 Compares median `avg_latency_ms` before and after the anchor. Reports direction and actual values. Uses a 10% relative threshold or 10ms absolute threshold (whichever is larger).
 
 **Rule**: `median(after) - median(before) > max(before * 0.1, 10ms)` → increasing; `< -max(...)` → decreasing; else stable.
 
-**Minimum evidence**: `MIN_OBSERVATIONS_PER_SIDE = 2` observations on each side.
+**Minimum evidence**: `MIN_OBSERVATIONS_PER_SIDE = 2` observations on each side, untruncated telemetry, and an effectively valid correlation (§2).
 
 ### Joint metric pattern
 
@@ -137,9 +144,10 @@ Reports whether both error rate and latency move in the same direction. Does not
 - `trigger_observation_present`: whether the trigger alert's referenced observation exists
 - `telemetry_truncated`: whether the telemetry window was truncated by the limit
 - `timeline_truncated`: whether the incident-event timeline was truncated (populated exactly from `snapshot.timeline.truncated`; separate from telemetry truncation — it means the returned timeline is incomplete and no claim requiring a complete event history can be made, but it does **not** by itself prove telemetry incomplete and does not suppress independent telemetry-only comparisons)
+- `correlation_valid_for_investigation`: the effective fail-closed correlation gate (§2). It can be false even when the source's `valid_for_investigation` claims true, because contradictory metadata invalidates the linkage.
 - `window_before_seconds`, `window_after_seconds`: the requested window bounds
 - `minimum_observations_per_side`: the named constant (2)
-- `sufficient_for_comparison`: minimum counts on both sides **and** `telemetry_truncated` is false
+- `sufficient_for_comparison`: minimum counts on both sides **and** untruncated telemetry **and** `correlation_valid_for_investigation` is true
 
 When `sufficient_for_comparison` is false, all pattern findings have `status = "insufficient_evidence"`.
 
@@ -151,6 +159,7 @@ When `sufficient_for_comparison` is false, all pattern findings have `status = "
 - Missing trigger observation
 - Truncated telemetry (`Telemetry window truncated by limit`)
 - Truncated timeline (`Incident timeline truncated by limit`, a separate gap)
+- Invalid, unknown, or internally inconsistent correlation (metric comparisons are then not classified)
 - Unavailable modalities (logs, traces, service topology, deployment history, runbooks)
 
 Each gap is a descriptive string, not a causal claim.
@@ -165,7 +174,7 @@ Each gap is a descriptive string, not a causal claim.
 - Logs, traces, topology, deployment history, and runbooks are not collected in Phase 0.25
 - Correlation validates linkage consistency, not truthfulness of measurements
 - `evidence_sha256` is an integrity identifier, not an authenticity signature
-- Correlation-specific limitations when status is `invalid` or `unknown`
+- Correlation-specific limitations when status is `invalid` or `unknown`; whenever the correlation gate blocks classification, a limitation states metric comparisons are not classified
 
 ## 9. Deterministic hashing
 
@@ -245,7 +254,9 @@ The implementation includes focused pure-engine tests in `test_investigation.py`
 - Unsupported evidence versions (`2`, `0`) rejected before interpretation; version `1` accepted
 - Every evidence reference has a stable identifier; joint references are real, deduplicated, deterministic; no placeholders
 - Timeline truncation reported separately without conflating telemetry truncation
-- Endpoint: success contract/repeat determinism, `404`, parameter validation, OpenAPI, write-denying authorizer, persistent-state invariance, single store read, unsupported-version `500`, no-I/O module imports
+- Correlation gate: valid no-reference and referenced cases stay eligible; invalid, unknown, unavailable-trigger, and contradictory snapshots withhold all metric/joint classification, with gap/limitation and hash sensitivity asserted
+- Endpoint: success contract/repeat determinism, `404`, parameter validation, OpenAPI (including `correlation_valid_for_investigation`), write-denying authorizer, persistent-state invariance, single store read, unsupported-version `500`, no-I/O module imports
+- Endpoint correlation gate: real invalid/unknown correlations return `200` reports with withheld classification; valid no-reference snapshots keep usable metric findings
 - Correlation status preservation, evidence gaps/sufficiency, unavailable modalities, untrusted input safety, straddling handling, minimum-observation constants
 
 All tests use fixed clocks/timestamps and temporary stores. No real fault-injection experiment is run.

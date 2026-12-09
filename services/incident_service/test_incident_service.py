@@ -3661,6 +3661,7 @@ def test_investigation_endpoint_success_contract_and_deterministic(client):
     assert first["evidence_sha256"] and first["investigation_sha256"]
     assert {f["rule_id"] for f in first["findings"]} == {"error-rate-pattern","latency-pattern","joint-metric-pattern"}
     assert "timeline_truncated" in first["data_sufficiency"]
+    assert "correlation_valid_for_investigation" in first["data_sufficiency"]
     second = _investigation_for(client, incident_id)
     assert first == second
 
@@ -3698,6 +3699,7 @@ def test_investigation_openapi_contract(client):
     assert params["limit"]["schema"]["minimum"] == 1
     ds = schema["components"]["schemas"]["DataSufficiency"]["properties"]
     assert "timeline_truncated" in ds and "telemetry_truncated" in ds
+    assert "correlation_valid_for_investigation" in ds
 
 
 def test_investigation_read_performs_no_write_statements(client, store, monkeypatch):
@@ -3772,3 +3774,136 @@ def test_investigation_module_has_no_io_imports():
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module.split(".")[0])
     assert imported.isdisjoint({"subprocess","os","sys","socket","urllib","http","requests","httpx","torch","openai","anthropic"})
+
+
+# --- Phase 0.26 correlation validity gate (Finding G) ---------------------------
+#
+# The incident stays readable when the Phase 0.25 correlation is invalid or
+# unknown, but the investigation must not classify any before/after metric
+# pattern: every metric/joint finding is insufficient_evidence / unknown even
+# when enough telemetry exists on both sides.
+
+
+def _gate_observations():
+    """Two same-service observations before ingestion and two after."""
+    return [
+        recent_observation(
+            seconds_offset=-180,
+            observation_id="obs-gate-before-1",
+            error_rate_pct=2.0,
+            avg_latency_ms=100.0,
+        ),
+        recent_observation(
+            seconds_offset=-120,
+            observation_id="obs-gate-before-2",
+            error_rate_pct=3.0,
+            avg_latency_ms=110.0,
+        ),
+        recent_observation(
+            seconds_offset=60,
+            observation_id="obs-gate-after-1",
+            error_rate_pct=15.0,
+            avg_latency_ms=200.0,
+        ),
+        recent_observation(
+            seconds_offset=120,
+            observation_id="obs-gate-after-2",
+            error_rate_pct=20.0,
+            avg_latency_ms=220.0,
+        ),
+    ]
+
+
+def _assert_gate_withheld(report, source_status):
+    assert report["summary"]["correlation_status"] == source_status
+    assert report["data_sufficiency"]["correlation_valid_for_investigation"] is False
+    assert report["data_sufficiency"]["sufficient_for_comparison"] is False
+    assert {
+        report["data_sufficiency"]["observations_before_anchor"],
+        report["data_sufficiency"]["observations_after_anchor"],
+    } == {2}
+    for finding in report["findings"]:
+        assert finding["status"] == "insufficient_evidence"
+        assert finding["direction"] == "unknown"
+    assert any(
+        "Metric comparisons are not classified" in limitation
+        for limitation in report["limitations"]
+    )
+
+
+def test_investigation_invalid_correlation_withholds_metric_classification(client):
+    """Cross-service trigger reference: 200 report, no classified pattern."""
+    cross_service = recent_observation(
+        seconds_offset=-150,
+        service_name="inventory_service",
+        observation_id="obs-gate-cross",
+    )
+    incident_id, evidence = incident_with_evidence(
+        client, observations=[cross_service, *_gate_observations()]
+    )
+    assert evidence["correlation"]["status"] == "invalid"
+    assert evidence["correlation"]["valid_for_investigation"] is False
+
+    report = _investigation_for(client, incident_id)
+    _assert_gate_withheld(report, "invalid")
+    assert any(
+        gap.startswith("Correlation invalid") for gap in report["evidence_gaps"]
+    )
+    assert _investigation_for(client, incident_id) == report
+
+
+def test_investigation_unknown_correlation_withholds_metric_classification(client, store):
+    """Referenced observation deleted: samples suffice, correlation blocks."""
+    trigger = recent_observation(
+        seconds_offset=-240, observation_id="obs-gate-trigger"
+    )
+    incident_id, evidence = incident_with_evidence(
+        client, observations=[trigger, *_gate_observations()]
+    )
+    assert evidence["correlation"]["status"] == "valid"
+
+    with sqlite3.connect(store.db_path) as connection:
+        connection.execute(
+            "DELETE FROM telemetry_observations WHERE observation_id = ?",
+            ("obs-gate-trigger",),
+        )
+
+    report = _investigation_for(client, incident_id)
+    _assert_gate_withheld(report, "unknown")
+    assert any(
+        gap.startswith("Correlation unknown") for gap in report["evidence_gaps"]
+    )
+    assert _investigation_for(client, incident_id) == report
+
+
+def test_investigation_valid_no_reference_keeps_metric_classification(client):
+    """The documented not-applicable case is still valid for investigation."""
+    incident_id, evidence = incident_with_evidence(
+        client,
+        observations=_gate_observations(),
+        alert_overrides={"observation_id": None},
+    )
+    assert evidence["correlation"]["status"] == "valid"
+    assert evidence["correlation"]["valid_for_investigation"] is True
+    assert evidence["correlation"]["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_NOT_REFERENCED
+    )
+    assert evidence["correlation"][
+        "trigger_observation_matches_incident_service"
+    ] == "unknown"
+
+    report = _investigation_for(client, incident_id)
+    assert report["summary"]["correlation_status"] == "valid"
+    assert report["data_sufficiency"]["correlation_valid_for_investigation"] is True
+    assert report["data_sufficiency"]["sufficient_for_comparison"] is True
+    error_rate = next(
+        finding
+        for finding in report["findings"]
+        if finding["rule_id"] == "error-rate-pattern"
+    )
+    assert error_rate["status"] == "observed"
+    assert error_rate["direction"] == "increasing"
+    assert not any(
+        gap.startswith(("Correlation invalid", "Correlation unknown"))
+        for gap in report["evidence_gaps"]
+    )

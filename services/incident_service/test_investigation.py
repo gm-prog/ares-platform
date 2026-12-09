@@ -24,6 +24,7 @@ from services.incident_service.investigation import (
     MIN_OBSERVATIONS_PER_SIDE,
     UnsupportedEvidenceFormatVersion,
     _analyze_joint_pattern,
+    _correlation_is_usable_for_investigation,
     investigate,
 )
 from services.incident_service.schemas import (
@@ -67,6 +68,9 @@ def _make_observation(
     )
 
 
+_AUTO = object()
+
+
 def _make_snapshot(
     incident_id: str = "inc-test-1",
     anchor: datetime | None = None,
@@ -76,12 +80,27 @@ def _make_snapshot(
     truncated: bool = False,
     timeline_truncated: bool = False,
     evidence_format_version: int = 1,
+    correlation_overrides: dict | None = None,
+    trigger_reference_id: object = _AUTO,
+    alerts_available: bool = True,
 ) -> IncidentEvidenceSnapshot:
-    """Helper to create a test evidence snapshot."""
+    """Helper to create a test evidence snapshot that obeys the 0.25 contract.
+
+    The default correlation mirrors Phase 0.25 rather than asserting a blanket
+    ``True``: with no trigger observation reference the observation check is
+    not applicable (``"unknown"``) while the correlation is still ``valid``.
+    """
     if anchor is None:
         anchor = datetime(2026, 10, 21, 12, 0, 0, tzinfo=timezone.utc)
     if observations is None:
         observations = []
+
+    if trigger_reference_id is _AUTO:
+        reference_id = (
+            trigger_observation.observation_id if trigger_observation else None
+        )
+    else:
+        reference_id = trigger_reference_id
 
     incident = EvidenceIncident(
         incident_id=incident_id,
@@ -102,7 +121,7 @@ def _make_snapshot(
         summary="Error rate above threshold",
         severity="high",
         fired_at=anchor,
-        observation_id=trigger_observation.observation_id if trigger_observation else None,
+        observation_id=reference_id,
     )
 
     timeline = EvidenceTimeline(
@@ -145,22 +164,38 @@ def _make_snapshot(
         trigger_observation=trigger_observation,
     )
 
-    correlation = EvidenceCorrelation(
+    if reference_id is None:
+        correlation_fields = {
+            "trigger_observation_matches_incident_service": "unknown",
+            "trigger_observation_present": False,
+            "trigger_observation_in_window": False,
+            "trigger_observation_state": "not_referenced",
+        }
+    else:
+        correlation_fields = {
+            "trigger_observation_matches_incident_service": True,
+            "trigger_observation_present": True,
+            "trigger_observation_in_window": True,
+            "trigger_observation_state": "present_in_window",
+        }
+    correlation_fields.update(
         incident_service_matches_trigger=True,
-        trigger_observation_matches_incident_service=True,
         observation_count=len(observations),
-        trigger_observation_present=trigger_observation is not None,
-        trigger_observation_in_window=trigger_observation is not None,
-        trigger_observation_state="present_in_window" if trigger_observation else "not_referenced",
         status=correlation_status,
         valid_for_investigation=correlation_status == "valid",
         details=[],
     )
+    correlation_fields.update(correlation_overrides or {})
+    correlation = EvidenceCorrelation(**correlation_fields)
 
     availability = EvidenceAvailability(
         metrics=EvidenceSource(available=True, reason=None, count=len(observations)),
         incident_events=EvidenceSource(available=True, reason=None, count=0),
-        alerts=EvidenceSource(available=True, reason=None, count=1),
+        alerts=EvidenceSource(
+            available=alerts_available,
+            reason=None if alerts_available else "trigger_alert_not_found",
+            count=1 if alerts_available else None,
+        ),
         logs=EvidenceSource(available=False, reason="not_collected_by_phase_0_25"),
         traces=EvidenceSource(available=False, reason="not_collected_by_phase_0_25"),
         service_topology=EvidenceSource(
@@ -765,5 +800,262 @@ def test_joint_insufficient_component_stays_insufficient():
     assert joint.status == "insufficient_evidence"
     assert joint.direction == "unknown"
     # also verify DataSufficiency importable/constructible with new field
-    ds = DataSufficiency(observations_before_anchor=2, observations_after_anchor=2, observations_straddling_anchor=0, trigger_observation_present=True, telemetry_truncated=False, timeline_truncated=False, window_before_seconds=300, window_after_seconds=300, minimum_observations_per_side=2, sufficient_for_comparison=True)
+    ds = DataSufficiency(observations_before_anchor=2, observations_after_anchor=2, observations_straddling_anchor=0, trigger_observation_present=True, telemetry_truncated=False, timeline_truncated=False, correlation_valid_for_investigation=True, window_before_seconds=300, window_after_seconds=300, minimum_observations_per_side=2, sufficient_for_comparison=True)
     assert ds.timeline_truncated is False
+    assert ds.correlation_valid_for_investigation is True
+
+
+# --- Finding G: correlation validity gate ------------------------------------
+#
+# A metric comparison is classified only when the Phase 0.25 correlation is
+# effectively valid, telemetry is untruncated, and the minimum before/after
+# observations exist. Correlation validity is checked against the explicit
+# contract fields, never inferred from timestamps or counts.
+
+
+def _finding(report, rule_id):
+    return next(f for f in report.findings if f.rule_id == rule_id)
+
+
+def _assert_metrics_withheld(report, *, gap_prefix, source_status):
+    assert report.data_sufficiency.correlation_valid_for_investigation is False
+    assert report.data_sufficiency.sufficient_for_comparison is False
+    assert report.summary.correlation_status == source_status
+    for rule in ("error-rate-pattern", "latency-pattern", "joint-metric-pattern"):
+        finding = _finding(report, rule)
+        assert finding.status == "insufficient_evidence", rule
+        assert finding.direction == "unknown", rule
+    assert report.summary.error_rate_pattern == "unknown"
+    assert report.summary.latency_pattern == "unknown"
+    assert report.summary.joint_pattern == "unknown"
+    assert any(g.startswith(gap_prefix) for g in report.evidence_gaps)
+    assert any(
+        "Metric comparisons are not classified" in limitation
+        for limitation in report.limitations
+    )
+
+
+def test_correlation_gate_accepts_valid_no_reference_case():
+    """Phase 0.25's documented not-applicable case remains usable."""
+    anchor, observations = _minimum_observations()
+    snapshot = _make_snapshot(observations=observations, anchor=anchor)
+    assert snapshot.trigger.observation_id is None
+    assert snapshot.correlation.trigger_observation_matches_incident_service == "unknown"
+    assert snapshot.correlation.trigger_observation_state == "not_referenced"
+    assert _correlation_is_usable_for_investigation(snapshot) is True
+
+    report = investigate(snapshot)
+    assert report.data_sufficiency.correlation_valid_for_investigation is True
+    assert report.data_sufficiency.sufficient_for_comparison is True
+    assert _finding(report, "error-rate-pattern").status == "observed"
+    assert _finding(report, "joint-metric-pattern").status == "observed"
+    assert not any("Correlation invalid" in gap for gap in report.evidence_gaps)
+    assert not any("Correlation unknown" in gap for gap in report.evidence_gaps)
+
+
+def test_correlation_gate_accepts_referenced_same_service_observation():
+    anchor, observations = _minimum_observations()
+    snapshot = _make_snapshot(
+        observations=observations,
+        anchor=anchor,
+        trigger_observation=observations[0],
+    )
+    assert snapshot.correlation.trigger_observation_matches_incident_service is True
+    assert _correlation_is_usable_for_investigation(snapshot) is True
+
+    report = investigate(snapshot)
+    assert report.data_sufficiency.correlation_valid_for_investigation is True
+    assert report.data_sufficiency.sufficient_for_comparison is True
+    assert _finding(report, "error-rate-pattern").status == "observed"
+    assert _finding(report, "latency-pattern").status == "observed"
+
+
+def test_correlation_gate_accepts_referenced_observation_outside_window():
+    """Temporal membership is not service correlation."""
+    anchor, observations = _minimum_observations()
+    snapshot = _make_snapshot(
+        observations=observations,
+        anchor=anchor,
+        trigger_observation=observations[0],
+        correlation_overrides={
+            "trigger_observation_in_window": False,
+            "trigger_observation_state": "present_outside_window",
+        },
+    )
+    assert _correlation_is_usable_for_investigation(snapshot) is True
+
+    report = investigate(snapshot)
+    assert report.data_sufficiency.correlation_valid_for_investigation is True
+    assert report.data_sufficiency.sufficient_for_comparison is True
+    assert _finding(report, "error-rate-pattern").status == "observed"
+    assert _finding(report, "joint-metric-pattern").status == "observed"
+
+
+def test_invalid_correlation_blocks_metric_conclusions():
+    anchor, observations = _minimum_observations()
+    report = investigate(
+        _make_snapshot(
+            observations=observations, anchor=anchor, correlation_status="invalid"
+        )
+    )
+    _assert_metrics_withheld(
+        report, gap_prefix="Correlation invalid", source_status="invalid"
+    )
+    assert any("Correlation is invalid" in lim for lim in report.limitations)
+
+
+def test_cross_service_trigger_observation_blocks_conclusions():
+    """A referenced observation for another service invalidates the linkage."""
+    anchor, observations = _minimum_observations()
+    cross_service = observations[0].model_copy(
+        update={"service_name": "inventory_service"}
+    )
+    snapshot = _make_snapshot(
+        observations=observations,
+        anchor=anchor,
+        trigger_observation=cross_service,
+        correlation_status="invalid",
+        correlation_overrides={"trigger_observation_matches_incident_service": False},
+    )
+    assert _correlation_is_usable_for_investigation(snapshot) is False
+    _assert_metrics_withheld(
+        investigate(snapshot), gap_prefix="Correlation invalid", source_status="invalid"
+    )
+
+
+def test_unknown_correlation_blocks_metric_conclusions():
+    anchor, observations = _minimum_observations()
+    report = investigate(
+        _make_snapshot(
+            observations=observations, anchor=anchor, correlation_status="unknown"
+        )
+    )
+    _assert_metrics_withheld(
+        report, gap_prefix="Correlation unknown", source_status="unknown"
+    )
+    assert any("Correlation is unknown" in lim for lim in report.limitations)
+
+
+@pytest.mark.parametrize(
+    "reference,overrides",
+    [
+        # status claims invalid but the validity flag claims true
+        (False, {"status": "invalid", "valid_for_investigation": True}),
+        # status claims valid but the canonical validity flag is false
+        (False, {"valid_for_investigation": False}),
+        # status claims valid but the incident/trigger service check fails
+        (False, {"incident_service_matches_trigger": False}),
+        (False, {"incident_service_matches_trigger": "unknown"}),
+        # referenced observation with a non-passing service match
+        (True, {"trigger_observation_matches_incident_service": "unknown"}),
+        (True, {"trigger_observation_matches_incident_service": False}),
+        (True, {"trigger_observation_present": False}),
+        (True, {"trigger_observation_state": "not_referenced"}),
+        (True, {"trigger_observation_in_window": False}),
+        # no reference, but the metadata presents one as present
+        (False, {"trigger_observation_state": "present_in_window"}),
+        (False, {"trigger_observation_present": True}),
+        (False, {"trigger_observation_in_window": True}),
+    ],
+)
+def test_correlation_gate_rejects_contradictory_metadata(reference, overrides):
+    anchor, observations = _minimum_observations()
+    trigger = observations[0] if reference else None
+    snapshot = _make_snapshot(
+        observations=observations,
+        anchor=anchor,
+        trigger_observation=trigger,
+        correlation_overrides=overrides,
+    )
+    assert _correlation_is_usable_for_investigation(snapshot) is False
+    report = investigate(snapshot)
+    assert report.data_sufficiency.correlation_valid_for_investigation is False
+    assert report.data_sufficiency.sufficient_for_comparison is False
+    for rule in ("error-rate-pattern", "latency-pattern", "joint-metric-pattern"):
+        finding = _finding(report, rule)
+        assert finding.status == "insufficient_evidence", rule
+        assert finding.direction == "unknown", rule
+    # The gap distinguishes the source verdict from contradictory metadata.
+    expected_gap = {
+        "invalid": "Correlation invalid",
+        "unknown": "Correlation unknown",
+    }.get(snapshot.correlation.status, "Correlation metadata is internally inconsistent")
+    assert any(gap.startswith(expected_gap) for gap in report.evidence_gaps)
+    assert any(
+        "Metric comparisons are not classified" in limitation
+        for limitation in report.limitations
+    )
+
+
+def test_correlation_gate_rejects_mismatched_reference_identifier():
+    anchor, observations = _minimum_observations()
+    snapshot = _make_snapshot(
+        observations=observations,
+        anchor=anchor,
+        trigger_observation=observations[0],
+        trigger_reference_id="obs-not-in-telemetry",
+    )
+    assert _correlation_is_usable_for_investigation(snapshot) is False
+    report = investigate(snapshot)
+    assert report.data_sufficiency.correlation_valid_for_investigation is False
+    for rule in ("error-rate-pattern", "latency-pattern", "joint-metric-pattern"):
+        assert _finding(report, rule).status == "insufficient_evidence"
+
+
+def test_correlation_gate_rejects_unavailable_trigger_alert():
+    """A constructed snapshot cannot claim valid linkage without its alert."""
+    anchor, observations = _minimum_observations()
+    snapshot = _make_snapshot(
+        observations=observations, anchor=anchor, alerts_available=False
+    )
+    assert snapshot.correlation.status == "valid"
+    assert _correlation_is_usable_for_investigation(snapshot) is False
+    report = investigate(snapshot)
+    assert report.data_sufficiency.correlation_valid_for_investigation is False
+    assert _finding(report, "joint-metric-pattern").status == "insufficient_evidence"
+
+
+def test_timeline_truncation_does_not_block_valid_correlation():
+    anchor, observations = _minimum_observations()
+    report = investigate(
+        _make_snapshot(
+            observations=observations, anchor=anchor, timeline_truncated=True
+        )
+    )
+    assert report.data_sufficiency.correlation_valid_for_investigation is True
+    assert report.data_sufficiency.sufficient_for_comparison is True
+    assert _finding(report, "error-rate-pattern").status == "observed"
+    assert "Incident timeline truncated by limit" in report.evidence_gaps
+
+
+def test_invalid_correlation_and_truncation_report_both_reasons():
+    anchor, observations = _minimum_observations()
+    report = investigate(
+        _make_snapshot(
+            observations=observations,
+            anchor=anchor,
+            truncated=True,
+            correlation_status="invalid",
+        )
+    )
+    error_rate = _finding(report, "error-rate-pattern")
+    text = (error_rate.description + " " + " ".join(error_rate.limitations)).lower()
+    assert "truncat" in text
+    assert "correlation" in text
+    assert error_rate.status == "insufficient_evidence"
+    assert error_rate.direction == "unknown"
+
+
+def test_correlation_gate_changes_report_hash_deterministically():
+    anchor, observations = _minimum_observations()
+    valid = _make_snapshot(observations=observations, anchor=anchor)
+    invalid = _make_snapshot(
+        observations=observations, anchor=anchor, correlation_status="invalid"
+    )
+    first = investigate(valid)
+    second = investigate(valid)
+    gated = investigate(invalid)
+    assert first.investigation_sha256 == second.investigation_sha256
+    assert first.investigation_sha256 != gated.investigation_sha256
+    assert first.data_sufficiency.sufficient_for_comparison is True
+    assert gated.data_sufficiency.sufficient_for_comparison is False
