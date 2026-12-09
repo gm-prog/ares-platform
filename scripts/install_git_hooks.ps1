@@ -11,6 +11,20 @@
 # Run from the repository root.
 $ErrorActionPreference = "Stop"
 
+# Compare two files byte-for-byte. Get-FileHash is not available in
+# every Windows PowerShell environment (observed on CI), so rely only
+# on .NET APIs that exist in Windows PowerShell 5.1 and PowerShell 7.
+function Test-SameFile {
+    param([string]$Left, [string]$Right)
+    $leftBytes = [System.IO.File]::ReadAllBytes($Left)
+    $rightBytes = [System.IO.File]::ReadAllBytes($Right)
+    if ($leftBytes.Length -ne $rightBytes.Length) { return $false }
+    for ($i = 0; $i -lt $leftBytes.Length; $i++) {
+        if ($leftBytes[$i] -ne $rightBytes[$i]) { return $false }
+    }
+    return $true
+}
+
 $root = (git rev-parse --show-toplevel 2>$null)
 if (-not $root) {
     Write-Error "error: not inside a Git repository."
@@ -56,9 +70,7 @@ $dst_pre_push = Join-Path $hooks_dir "pre-push"
 foreach ($pair in @(@($src_pre_commit, $dst_pre_commit), @($src_pre_push, $dst_pre_push))) {
     $src, $dst = $pair
     if (Test-Path $dst) {
-        $src_hash = (Get-FileHash $src).Hash
-        $dst_hash = (Get-FileHash $dst).Hash
-        if ($src_hash -ne $dst_hash) {
+        if (-not (Test-SameFile $src $dst)) {
             Write-Error "error: existing hook differs from the tracked ARES hook: $dst"
             Write-Error "Refusing to overwrite it. No hooks were installed."
             exit 1
@@ -68,8 +80,8 @@ foreach ($pair in @(@($src_pre_commit, $dst_pre_commit), @($src_pre_push, $dst_p
 
 # Idempotence: both destinations already present with identical content.
 if ((Test-Path $dst_pre_commit) -and (Test-Path $dst_pre_push)) {
-    $same = ((Get-FileHash $src_pre_commit).Hash -eq (Get-FileHash $dst_pre_commit).Hash) -and
-            ((Get-FileHash $src_pre_push).Hash -eq (Get-FileHash $dst_pre_push).Hash)
+    $same = (Test-SameFile $src_pre_commit $dst_pre_commit) -and
+            (Test-SameFile $src_pre_push $dst_pre_push)
     if ($same) {
         Write-Host "ARES governance hooks are already installed (idempotent)."
         Write-Host "  $dst_pre_commit"

@@ -5,6 +5,20 @@
 # Run from the repository root.
 $ErrorActionPreference = "Stop"
 
+# Compare two files byte-for-byte. Get-FileHash is not available in
+# every Windows PowerShell environment (observed on CI), so rely only
+# on .NET APIs that exist in Windows PowerShell 5.1 and PowerShell 7.
+function Test-SameFile {
+    param([string]$Left, [string]$Right)
+    $leftBytes = [System.IO.File]::ReadAllBytes($Left)
+    $rightBytes = [System.IO.File]::ReadAllBytes($Right)
+    if ($leftBytes.Length -ne $rightBytes.Length) { return $false }
+    for ($i = 0; $i -lt $leftBytes.Length; $i++) {
+        if ($leftBytes[$i] -ne $rightBytes[$i]) { return $false }
+    }
+    return $true
+}
+
 $root = (git rev-parse --show-toplevel 2>$null)
 if (-not $root) {
     Write-Error "error: not inside a Git repository."
@@ -35,7 +49,7 @@ $removed = $false
 
 # Uninstall pre-commit if it exists and matches the tracked source.
 if ((Test-Path $src_pre_commit) -and (Test-Path $dst_pre_commit)) {
-    if ((Get-FileHash $src_pre_commit).Hash -eq (Get-FileHash $dst_pre_commit).Hash) {
+    if (Test-SameFile $src_pre_commit $dst_pre_commit) {
         Remove-Item $dst_pre_commit -Force
         $removed = $true
         Write-Host "Removed ARES pre-commit hook: $dst_pre_commit"
@@ -50,7 +64,7 @@ if ((Test-Path $src_pre_commit) -and (Test-Path $dst_pre_commit)) {
 
 # Uninstall pre-push if it exists and matches the tracked source.
 if ((Test-Path $src_pre_push) -and (Test-Path $dst_pre_push)) {
-    if ((Get-FileHash $src_pre_push).Hash -eq (Get-FileHash $dst_pre_push).Hash) {
+    if (Test-SameFile $src_pre_push $dst_pre_push) {
         Remove-Item $dst_pre_push -Force
         $removed = $true
         Write-Host "Removed ARES pre-push hook: $dst_pre_push"
