@@ -219,11 +219,25 @@ def test_untrusted_or_unknown_gap_text_is_not_copied_into_plan():
     ]
 
 
-def test_tampered_investigation_report_is_rejected():
+def test_tampered_investigation_report_is_rejected_by_integrity_hash():
     report = _make_report()
-    tampered = report.model_copy(update={"evidence_gaps": ["fabricated gap"]})
+    fabricated_gaps = ["fabricated gap"]
+    tampered = report.model_copy(
+        update={
+            "evidence_gaps": fabricated_gaps,
+            "summary": report.summary.model_copy(
+                update={"evidence_gaps": fabricated_gaps}
+            ),
+        }
+    )
 
-    with pytest.raises(InvalidInvestigationReport):
+    # Both gap copies agree, so the planner must reject the stale SHA-256,
+    # not merely the report's internal summary/list mismatch.
+    assert tampered.summary.evidence_gaps == tampered.evidence_gaps
+    with pytest.raises(
+        InvalidInvestigationReport,
+        match="investigation_sha256 does not match",
+    ):
         plan_remediation(tampered)
 
 
