@@ -266,3 +266,23 @@ def test_malformed_evidence_digest_is_rejected_even_when_report_is_resealed():
 
     with pytest.raises(InvalidInvestigationReport):
         plan_remediation(malformed)
+
+
+
+def test_all_gates_and_unknown_gap_stay_within_collection_instruction_limit():
+    unknown = "New Phase 0.99 evidence category: unavailable"
+    report = _make_report(
+        gaps=[*_MISSING_SOURCE_GAPS, unknown],
+        sufficient=False,
+        correlation_valid=False,
+        telemetry_truncated=True,
+        timeline_truncated=True,
+    )
+    plan = plan_remediation(report)
+
+    assert plan.status == "blocked"
+    collect = next(step for step in plan.steps if step.kind == "collect_evidence")
+    assert len(collect.instructions) <= 8
+    assert len(collect.required_evidence) <= 12
+    assert len(plan.blocking_reasons) <= 16
+    assert "classified_investigation_evidence_gaps" in collect.required_evidence
