@@ -164,7 +164,6 @@ def _blocking_reasons(
 def _collection_requirements(
     report: InvestigationReport,
     missing_sources: list[str],
-    blockers: list[str],
 ) -> tuple[list[str], list[str]]:
     required: list[str] = []
     instructions: list[str] = []
@@ -175,12 +174,21 @@ def _collection_requirements(
             instructions.append(guidance)
 
     sufficiency = report.data_sufficiency
+    unresolved_findings = any(
+        finding.status == "insufficient_evidence" for finding in report.findings
+    )
     if not sufficiency.sufficient_for_comparison:
         required.append("complete_before_after_telemetry")
-        instructions.append(
+        instruction = (
             "Resolve the reported sample-count and evidence-completeness gates "
             "before relying on metric pattern findings."
         )
+        if unresolved_findings:
+            instruction += (
+                " Also address every unresolved finding's documented evidence "
+                "requirements before relying on that finding."
+            )
+        instructions.append(instruction)
     if not sufficiency.correlation_valid_for_investigation:
         required.append("verified_incident_alert_observation_linkage")
         instructions.append(
@@ -193,9 +201,7 @@ def _collection_requirements(
             "Obtain the complete event history from its authoritative source "
             "before making claims that depend on event ordering."
         )
-    if any(
-        finding.status == "insufficient_evidence" for finding in report.findings
-    ):
+    if unresolved_findings and sufficiency.sufficient_for_comparison:
         required.append("evidence_sufficient_for_unresolved_findings")
         instructions.append(
             "Keep unresolved findings classified as unknown until their "
@@ -220,7 +226,7 @@ def plan_remediation(report: InvestigationReport) -> RemediationPlan:
     missing_sources = _missing_sources(report)
     blockers = _blocking_reasons(report, missing_sources)
     required_evidence, collection_instructions = _collection_requirements(
-        report, missing_sources, blockers
+        report, missing_sources
     )
     status = "blocked" if blockers else "review_required"
 
