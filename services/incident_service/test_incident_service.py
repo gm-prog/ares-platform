@@ -50,7 +50,7 @@ from services.incident_service.store import (
 
 SERVICE_MODULE_DIR = Path(incident_main.__file__).parent
 SERVICE_SOURCE = sorted(
-    path for path in SERVICE_MODULE_DIR.glob("*.py") if path.name != Path(__file__).name
+    path for path in SERVICE_MODULE_DIR.glob("*.py") if not path.name.startswith("test_")
 )
 
 OBSERVED_AT = "2026-10-05T10:00:00+00:00"
@@ -3640,3 +3640,270 @@ def test_alert_rejects_naive_fired_at(client, store):
     assert store.get_alert("alert_reject_naive") is None
     assert _database_content_hash(store.db_path) == before_db
     assert metrics_snapshot(client) == before_metrics
+
+
+# --- Phase 0.26 investigation endpoint (Finding F) ----------------------------
+
+
+def _investigation_for(client, incident_id, **params):
+    response = client.get(f"/api/v1/incidents/{incident_id}/investigation", params=params)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_investigation_endpoint_success_contract_and_deterministic(client):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    first = _investigation_for(client, incident_id)
+    assert set(first) == {"investigation_format_version","incident_id","evidence_format_version","evidence_sha256","summary","findings","data_sufficiency","evidence_gaps","limitations","investigation_sha256"}
+    assert first["incident_id"] == incident_id
+    assert first["evidence_format_version"] == EVIDENCE_FORMAT_VERSION == 1
+    assert first["investigation_format_version"] == 1
+    assert first["evidence_sha256"] and first["investigation_sha256"]
+    assert {f["rule_id"] for f in first["findings"]} == {"error-rate-pattern","latency-pattern","joint-metric-pattern"}
+    assert "timeline_truncated" in first["data_sufficiency"]
+    assert "correlation_valid_for_investigation" in first["data_sufficiency"]
+    second = _investigation_for(client, incident_id)
+    assert first == second
+
+
+def test_investigation_unknown_incident_matches_evidence_404(client):
+    inv = client.get("/api/v1/incidents/inc_does-not-exist/investigation")
+    ev = client.get("/api/v1/incidents/inc_does-not-exist/evidence")
+    assert inv.status_code == ev.status_code == 404
+    assert inv.json() == ev.json() == {"detail": "unknown incident_id", "incident_id": "inc_does-not-exist"}
+
+
+def test_investigation_param_validation_matches_evidence(client):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    for params in ({"before_seconds": 901},{"after_seconds": 901},{"before_seconds": -1},{"limit": 0},{"limit": 101},{"before_seconds": "soon"}):
+        inv = client.get(f"/api/v1/incidents/{incident_id}/investigation", params=params)
+        ev = client.get(f"/api/v1/incidents/{incident_id}/evidence", params=params)
+        assert inv.status_code == ev.status_code == 400, params
+    explicit = _investigation_for(client, incident_id, before_seconds=600, after_seconds=120, limit=25)
+    assert explicit["data_sufficiency"]["window_before_seconds"] == 600
+    assert explicit["data_sufficiency"]["window_after_seconds"] == 120
+    default = _investigation_for(client, incident_id)
+    assert default["data_sufficiency"]["window_before_seconds"] == 300
+    assert default["data_sufficiency"]["window_after_seconds"] == 300
+
+
+def test_investigation_openapi_contract(client):
+    schema = client.get("/openapi.json").json()
+    op = schema["paths"]["/api/v1/incidents/{incident_id}/investigation"]["get"]
+    ref = op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+    assert ref.rsplit("/",1)[-1] == "InvestigationReport"
+    params = {p["name"]: p for p in op["parameters"]}
+    assert set(params) == {"incident_id","before_seconds","after_seconds","limit"}
+    assert params["before_seconds"]["schema"]["maximum"] == 900
+    assert params["limit"]["schema"]["maximum"] == 100
+    assert params["limit"]["schema"]["minimum"] == 1
+    ds = schema["components"]["schemas"]["DataSufficiency"]["properties"]
+    assert "timeline_truncated" in ds and "telemetry_truncated" in ds
+    assert "correlation_valid_for_investigation" in ds
+
+
+def test_investigation_read_performs_no_write_statements(client, store, monkeypatch):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    write_actions = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_DROP_INDEX, sqlite3.SQLITE_ALTER_TABLE, sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_CREATE_INDEX}
+    denied = []
+    def deny_writes(action, arg1, arg2, database, trigger):
+        if action in write_actions:
+            denied.append(f"{action}:{arg1}")
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+    original_connect = IncidentStore._connect
+    @contextmanager
+    def guarded_connect(self):
+        with original_connect(self) as connection:
+            connection.set_authorizer(deny_writes)
+            yield connection
+    monkeypatch.setattr(IncidentStore, "_connect", guarded_connect)
+    response = client.get(f"/api/v1/incidents/{incident_id}/investigation")
+    assert response.status_code == 200, response.text
+    assert denied == []
+
+
+def test_investigation_persistent_state_unchanged(client, store):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    before_hash = _database_content_hash(store.db_path)
+    before_inc = store.get_incident(incident_id)
+    before_events = store.count_incident_events(incident_id)
+    before_alert = store.get_alert("alert-0001")
+    for _ in range(3):
+        assert client.get(f"/api/v1/incidents/{incident_id}/investigation").status_code == 200
+    assert _database_content_hash(store.db_path) == before_hash
+    after_inc = store.get_incident(incident_id)
+    assert (after_inc["version"], after_inc["status"]) == (before_inc["version"], before_inc["status"])
+    assert store.count_incident_events(incident_id) == before_events
+    assert store.get_alert("alert-0001")["status"] == before_alert["status"]
+
+
+def test_investigation_uses_one_store_read(client, store, monkeypatch):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    calls = []
+    original = IncidentStore.get_incident_evidence
+    def counting(self, *args, **kwargs):
+        calls.append(1)
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(IncidentStore, "get_incident_evidence", counting)
+    assert client.get(f"/api/v1/incidents/{incident_id}/investigation").status_code == 200
+    assert len(calls) == 1
+
+
+def test_investigation_unsupported_version_fails_closed_http(client, monkeypatch):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    original = incident_main.build_evidence_snapshot
+    def bad_builder(bundle, **kwargs):
+        snap = original(bundle, **kwargs)
+        return snap.model_copy(update={"evidence_format_version": 2})
+    monkeypatch.setattr(incident_main, "build_evidence_snapshot", bad_builder)
+    response = client.get(f"/api/v1/incidents/{incident_id}/investigation")
+    assert response.status_code == 500, response.text
+    body = response.json()
+    assert body.get("error_type") == "UnsupportedEvidenceFormatVersion"
+    assert "investigation_sha256" not in body and "findings" not in body
+    assert "Traceback" not in response.text and "SELECT" not in response.text
+
+
+def test_investigation_module_has_no_io_imports():
+    tree = ast.parse((SERVICE_MODULE_DIR / "investigation.py").read_text(encoding="utf-8"))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported.isdisjoint({"subprocess","os","sys","socket","urllib","http","requests","httpx","torch","openai","anthropic"})
+
+
+# --- Phase 0.26 correlation validity gate (Finding G) ---------------------------
+#
+# The incident stays readable when the Phase 0.25 correlation is invalid or
+# unknown, but the investigation must not classify any before/after metric
+# pattern: every metric/joint finding is insufficient_evidence / unknown even
+# when enough telemetry exists on both sides.
+
+
+def _gate_observations():
+    """Two same-service observations before ingestion and two after."""
+    return [
+        recent_observation(
+            seconds_offset=-180,
+            observation_id="obs-gate-before-1",
+            error_rate_pct=2.0,
+            avg_latency_ms=100.0,
+        ),
+        recent_observation(
+            seconds_offset=-120,
+            observation_id="obs-gate-before-2",
+            error_rate_pct=3.0,
+            avg_latency_ms=110.0,
+        ),
+        recent_observation(
+            seconds_offset=60,
+            observation_id="obs-gate-after-1",
+            error_rate_pct=15.0,
+            avg_latency_ms=200.0,
+        ),
+        recent_observation(
+            seconds_offset=120,
+            observation_id="obs-gate-after-2",
+            error_rate_pct=20.0,
+            avg_latency_ms=220.0,
+        ),
+    ]
+
+
+def _assert_gate_withheld(report, source_status):
+    assert report["summary"]["correlation_status"] == source_status
+    assert report["data_sufficiency"]["correlation_valid_for_investigation"] is False
+    assert report["data_sufficiency"]["sufficient_for_comparison"] is False
+    assert {
+        report["data_sufficiency"]["observations_before_anchor"],
+        report["data_sufficiency"]["observations_after_anchor"],
+    } == {2}
+    for finding in report["findings"]:
+        assert finding["status"] == "insufficient_evidence"
+        assert finding["direction"] == "unknown"
+    assert any(
+        "Metric comparisons are not classified" in limitation
+        for limitation in report["limitations"]
+    )
+
+
+def test_investigation_invalid_correlation_withholds_metric_classification(client):
+    """Cross-service trigger reference: 200 report, no classified pattern."""
+    cross_service = recent_observation(
+        seconds_offset=-150,
+        service_name="inventory_service",
+        observation_id="obs-gate-cross",
+    )
+    incident_id, evidence = incident_with_evidence(
+        client, observations=[cross_service, *_gate_observations()]
+    )
+    assert evidence["correlation"]["status"] == "invalid"
+    assert evidence["correlation"]["valid_for_investigation"] is False
+
+    report = _investigation_for(client, incident_id)
+    _assert_gate_withheld(report, "invalid")
+    assert any(
+        gap.startswith("Correlation invalid") for gap in report["evidence_gaps"]
+    )
+    assert _investigation_for(client, incident_id) == report
+
+
+def test_investigation_unknown_correlation_withholds_metric_classification(client, store):
+    """Referenced observation deleted: samples suffice, correlation blocks."""
+    trigger = recent_observation(
+        seconds_offset=-240, observation_id="obs-gate-trigger"
+    )
+    incident_id, evidence = incident_with_evidence(
+        client, observations=[trigger, *_gate_observations()]
+    )
+    assert evidence["correlation"]["status"] == "valid"
+
+    with sqlite3.connect(store.db_path) as connection:
+        connection.execute(
+            "DELETE FROM telemetry_observations WHERE observation_id = ?",
+            ("obs-gate-trigger",),
+        )
+
+    report = _investigation_for(client, incident_id)
+    _assert_gate_withheld(report, "unknown")
+    assert any(
+        gap.startswith("Correlation unknown") for gap in report["evidence_gaps"]
+    )
+    assert _investigation_for(client, incident_id) == report
+
+
+def test_investigation_valid_no_reference_keeps_metric_classification(client):
+    """The documented not-applicable case is still valid for investigation."""
+    incident_id, evidence = incident_with_evidence(
+        client,
+        observations=_gate_observations(),
+        alert_overrides={"observation_id": None},
+    )
+    assert evidence["correlation"]["status"] == "valid"
+    assert evidence["correlation"]["valid_for_investigation"] is True
+    assert evidence["correlation"]["trigger_observation_state"] == (
+        TRIGGER_OBSERVATION_NOT_REFERENCED
+    )
+    assert evidence["correlation"][
+        "trigger_observation_matches_incident_service"
+    ] == "unknown"
+
+    report = _investigation_for(client, incident_id)
+    assert report["summary"]["correlation_status"] == "valid"
+    assert report["data_sufficiency"]["correlation_valid_for_investigation"] is True
+    assert report["data_sufficiency"]["sufficient_for_comparison"] is True
+    error_rate = next(
+        finding
+        for finding in report["findings"]
+        if finding["rule_id"] == "error-rate-pattern"
+    )
+    assert error_rate["status"] == "observed"
+    assert error_rate["direction"] == "increasing"
+    assert not any(
+        gap.startswith(("Correlation invalid", "Correlation unknown"))
+        for gap in report["evidence_gaps"]
+    )

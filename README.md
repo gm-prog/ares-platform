@@ -133,3 +133,17 @@ curl -s http://127.0.0.1:8003/api/v1/incidents/<incident_id>/evidence
 ```
 
 The window defaults to 300 seconds before and after the incident's `first_seen_at` and is always bounded (`before_seconds`/`after_seconds` ≤ 900, `limit` ≤ 100; invalid values are rejected rather than clamped). The response carries `evidence_format_version: 1` and an `evidence_sha256` integrity hash over a canonical serialization, so identical state and parameters always yield an identical snapshot. Phase 0.25 assembles evidence; it does not determine root cause. Logs, traces, topology, deployment history, and runbooks are reported as unavailable and are never fabricated. The endpoint reads only: it changes no incident, alert, observation, or detector state. See `docs/phase-0.25-incident-evidence-context.md`.
+
+## Phase 0.26 read-only investigation engine
+
+Fetch the read-only investigation report for an incident, which consumes the Phase 0.25 evidence snapshot and produces deterministic, evidence-bounded findings:
+
+```bash
+curl -s http://127.0.0.1:8003/api/v1/incidents/<incident_id>/investigation
+```
+
+The report describes observable patterns in error rates and latency around the alert anchor (`first_seen_at`), joint metric patterns, data sufficiency, evidence gaps, and explicit limitations. Each finding includes a stable machine-readable ID, deterministic status (`observed`, `not_observed`, `contradicted`, or `insufficient_evidence`), the rule that produced it, and references to supporting evidence. The response carries `investigation_format_version: 1` and an `investigation_sha256` integrity hash over the canonical report.
+
+The engine fails closed: telemetry truncation makes metric/joint findings `insufficient_evidence` (no direction claimed), timeline truncation is reported separately in `data_sufficiency.timeline_truncated` without suppressing telemetry-only comparisons, and metric patterns are classified only when the Phase 0.25 correlation is effectively valid (`data_sufficiency.correlation_valid_for_investigation`) — invalid, unknown, or internally inconsistent correlation withholds all classification even when observation counts suffice (the documented no-trigger-observation-reference case remains valid). Unsupported evidence format versions (anything but `1`) are rejected before interpretation (HTTP `500` generic shape), mixed joint patterns (one metric stable, one directional) report `unknown` and are never labelled stable, and every evidence reference identifies a real observation or event. `investigation_format_version` stays `1` for this still-unmerged additive change.
+
+Phase 0.26 reasons over evidence; it does not determine root cause or recommend remediation. Findings are candidate explanations only, not causal claims. The underlying evidence is only as truthful as stored inputs; `evidence_sha256` is an integrity identifier, not an authenticity signature. Logs, traces, topology, deployment history, and runbooks remain unavailable and are never fabricated. The endpoint reads only — it performs one coherent evidence-store read per request; after that boundary, the investigation engine is pure and makes no database, model/executor, subprocess, or network calls. It changes no incident, alert, observation, or detector state, as proven by the endpoint integration tests. See `docs/phase-0.26-read-only-investigation.md`.
