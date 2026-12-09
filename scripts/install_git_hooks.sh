@@ -1,17 +1,7 @@
 #!/bin/sh
-# Install ARES local governance hooks for THIS repository checkout only.
-# Copies hook scripts to Git's hooks directory, discovered via
-# `git rev-parse --git-path hooks`. Does NOT set core.hooksPath, so no
-# shared configuration is created or modified.
-#
-# Important (verified empirically, Git 2.49 for Windows and upstream Git
-# behaviour): WITHOUT core.hooksPath, Git executes hooks from the COMMON
-# hooks directory (<common-dir>/hooks). Linked worktrees share that
-# directory; a hooks directory under .git/worktrees/<name>/hooks is never
-# executed. Installation from any worktree of the same repository therefore
-# takes effect in all of them. There is no supported per-worktree hook
-# isolation without setting core.hooksPath, which this installer refuses
-# to do. Run from the repository root.
+# Install ARES local governance hooks into Git's common hooks directory.
+# This directory is shared by linked worktrees when core.hooksPath is unset.
+# The installer never writes, removes, or changes core.hooksPath.
 set -eu
 
 root=$(git rev-parse --show-toplevel 2>/dev/null) || {
@@ -25,29 +15,21 @@ if [ "$here" != "$root_resolved" ]; then
     exit 1
 fi
 
-# Check for effective core.hooksPath configuration BEFORE installation.
-# `git config --get` exits 1 when unset; `set -e` must not abort on that.
+# Refuse any effective override before creating or changing hook files.
 hooks_path=$(git config --get core.hooksPath 2>/dev/null) || hooks_path=""
 if [ -n "$hooks_path" ]; then
     echo "error: core.hooksPath is already configured at: $hooks_path" >&2
     echo "Git would use that directory instead of its default hooks directory." >&2
-    echo "Refusing to install ARES hooks. To proceed, remove the core.hooksPath setting." >&2
+    echo "Refusing to install ARES hooks. Remove the setting yourself, then retry." >&2
     exit 1
 fi
 
-# Determine Git's hooks directory (the common hooks directory shared by
-# linked worktrees). With core.hooksPath unset this is
-# `git rev-parse --git-common-dir`/hooks. Resolve to an absolute path
-# (the installer runs from the repository root).
 hooks_dir=$(git rev-parse --git-path hooks)
-# Treat absolute POSIX and Windows drive paths (e.g. C:/...) as already
-# absolute; otherwise resolve relative to the repository root.
 case "$hooks_dir" in
-    /*|[A-Za-z]:/*|[A-Za-z]:\*) ;;
+    /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
     *) hooks_dir="$(pwd -P)/$hooks_dir" ;;
 esac
 
-# Source hook files must exist before anything is touched.
 src_pre_commit="$root/.githooks/pre-commit"
 src_pre_push="$root/.githooks/pre-push"
 for src in "$src_pre_commit" "$src_pre_push"; do
@@ -60,25 +42,22 @@ done
 dst_pre_commit="$hooks_dir/pre-commit"
 dst_pre_push="$hooks_dir/pre-push"
 
-# Collision preflight for BOTH hooks before copying either: if a hook
-# already exists at a destination with different content, refuse and
-# install neither (atomic refusal; existing hooks are preserved).
-# Iterate over hook names directly: each src is computed from the repo
-# root, avoiding a colon-separated pair list whose ${pair%%:*} split
-# breaks on a drive-letter colon (e.g. C:/...) in Windows paths.
+# Preflight both destinations before staging anything. Never follow a
+# destination symlink or overwrite a differing/custom file.
 for hook_name in pre-commit pre-push; do
     src="$root/.githooks/$hook_name"
     dst="$hooks_dir/$hook_name"
-    if [ -e "$dst" ] && ! cmp -s "$src" "$dst"; then
-        echo "error: existing hook differs from the tracked ARES hook: $dst" >&2
-        echo "Refusing to overwrite it. No hooks were installed." >&2
-        echo "Back up or remove that file yourself, then re-run this installer." >&2
-        exit 1
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+        if [ ! -f "$dst" ] || [ -L "$dst" ] || ! cmp -s "$src" "$dst"; then
+            echo "error: existing hook differs from the tracked ARES hook: $dst" >&2
+            echo "Refusing to overwrite it. No hooks were installed." >&2
+            echo "Back up or remove that file yourself, then re-run this installer." >&2
+            exit 1
+        fi
     fi
 done
 
-# Idempotence: both destinations already present with identical content
-# and executable -> nothing to do.
+# Idempotence: already-correct, executable hooks need no work.
 already_installed=1
 for dst in "$dst_pre_commit" "$dst_pre_push"; do
     if [ ! -f "$dst" ] || [ ! -x "$dst" ]; then
@@ -89,18 +68,97 @@ if [ "$already_installed" = "1" ]; then
     echo "ARES governance hooks are already installed (idempotent)."
     echo "  $dst_pre_commit"
     echo "  $dst_pre_push"
-    echo "To reinstall or change: remove the existing hooks and run this installer again."
     exit 0
 fi
 
-# Ensure the directory exists, then copy hook scripts into it.
 mkdir -p "$hooks_dir"
-cp -p "$src_pre_commit" "$dst_pre_commit"
-cp -p "$src_pre_push" "$dst_pre_push"
-chmod +x "$dst_pre_commit" "$dst_pre_push"
 
-echo "Installed ARES governance hooks to Git's hooks directory:"
+tmp_pre_commit=""
+tmp_pre_push=""
+published_pre_commit=0
+published_pre_push=0
+fixed_pre_commit=0
+fixed_pre_push=0
+
+cleanup() {
+    status=$?
+    trap - EXIT HUP INT TERM
+
+    if [ "$status" -ne 0 ]; then
+        # Roll back only paths this invocation published (or permission bits
+        # it changed), and only while their bytes still match the ARES source.
+        if [ "$published_pre_commit" = "1" ] &&
+           [ -f "$dst_pre_commit" ] &&
+           cmp -s "$src_pre_commit" "$dst_pre_commit"; then
+            rm -f "$dst_pre_commit" || echo "warning: could not roll back $dst_pre_commit" >&2
+        elif [ "$fixed_pre_commit" = "1" ] &&
+             [ -f "$dst_pre_commit" ] &&
+             cmp -s "$src_pre_commit" "$dst_pre_commit"; then
+            chmod a-x "$dst_pre_commit" || echo "warning: could not restore permissions on $dst_pre_commit" >&2
+        fi
+
+        if [ "$published_pre_push" = "1" ] &&
+           [ -f "$dst_pre_push" ] &&
+           cmp -s "$src_pre_push" "$dst_pre_push"; then
+            rm -f "$dst_pre_push" || echo "warning: could not roll back $dst_pre_push" >&2
+        elif [ "$fixed_pre_push" = "1" ] &&
+             [ -f "$dst_pre_push" ] &&
+             cmp -s "$src_pre_push" "$dst_pre_push"; then
+            chmod a-x "$dst_pre_push" || echo "warning: could not restore permissions on $dst_pre_push" >&2
+        fi
+    fi
+
+    [ -z "$tmp_pre_commit" ] || rm -f "$tmp_pre_commit" || true
+    [ -z "$tmp_pre_push" ] || rm -f "$tmp_pre_push" || true
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+# Stage both files in the destination directory (same filesystem), validate
+# the staged bytes, and set executable permissions before publishing either.
+tmp_pre_commit=$(mktemp "$hooks_dir/.ares-pre-commit.XXXXXX")
+tmp_pre_push=$(mktemp "$hooks_dir/.ares-pre-push.XXXXXX")
+cp "$src_pre_commit" "$tmp_pre_commit"
+cp "$src_pre_push" "$tmp_pre_push"
+cmp -s "$src_pre_commit" "$tmp_pre_commit"
+cmp -s "$src_pre_push" "$tmp_pre_push"
+chmod +x "$tmp_pre_commit" "$tmp_pre_push"
+
+# Publish with link(2): creating a hard link is atomic and fails rather than
+# replacing a path that appeared after preflight. Staging files are in the
+# same directory, so cross-filesystem links are not involved.
+if [ -e "$dst_pre_commit" ]; then
+    if [ ! -x "$dst_pre_commit" ]; then
+        fixed_pre_commit=1
+        chmod +x "$dst_pre_commit"
+    fi
+else
+    ln "$tmp_pre_commit" "$dst_pre_commit"
+    published_pre_commit=1
+fi
+
+# Deterministic fault injection used only by the test suite to prove rollback.
+if [ "$(printenv ARES_INSTALL_TEST_FAIL_AFTER_FIRST_PUBLISH 2>/dev/null || true)" = "1" ] &&
+   [ "$published_pre_commit" = "1" ]; then
+    echo "error: injected test failure after first hook publication." >&2
+    exit 1
+fi
+
+if [ -e "$dst_pre_push" ]; then
+    if [ ! -x "$dst_pre_push" ]; then
+        fixed_pre_push=1
+        chmod +x "$dst_pre_push"
+    fi
+else
+    ln "$tmp_pre_push" "$dst_pre_push"
+    published_pre_push=1
+fi
+
+echo "Installed ARES governance hooks to Git's common hooks directory:"
 echo "  $dst_pre_commit"
 echo "  $dst_pre_push"
 echo "Note: this directory is shared by all linked worktrees of this repository."
+echo "A failed second publication triggers best-effort rollback; this is not a"
+echo "filesystem-wide atomic transaction. Staged temporary files are cleaned."
 echo "To uninstall: run scripts/uninstall_git_hooks.sh from the repository root."

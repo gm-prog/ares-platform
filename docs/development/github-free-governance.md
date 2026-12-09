@@ -86,10 +86,14 @@ POSIX shell (Git Bash on Windows, Linux, macOS):
 sh scripts/install_git_hooks.sh
 ```
 
-Both installers verify they run from the repository root and that the hook
-files exist, then copy the scripts into Git's hooks directory, discovered via
-`git rev-parse --git-path hooks`. Installation is idempotent — running it again
-changes nothing if the hooks are already in place and match the tracked versions.
+Both installers verify they run from the repository root, confirm the hook
+sources exist, and check both destination paths before publication. A differing
+existing hook (or a non-file/symlink destination) causes refusal before either
+hook is published. The installers stage and validate both files in Git's hooks
+directory, discovered via `git rev-parse --git-path hooks`, then publish each
+without replacing a path that appeared after preflight. Installation is
+idempotent — running it again changes nothing when the hooks already match the
+tracked versions (the POSIX installer also ensures they are executable).
 
 Linked worktrees — verified empirically (Git 2.49 for Windows; same upstream
 behaviour): without `core.hooksPath`, Git executes hooks from the **common**
@@ -104,14 +108,24 @@ uninstalling from any worktree removes them for all of them. That shared
 behaviour is the closest safe fallback without touching `core.hooksPath`:
 the hooks stop work on `main`, but they cannot be scoped to one worktree.
 
-Configuration: The installers do NOT set `core.hooksPath` at any scope and they
-refuse to install anything if an effective `core.hooksPath` is already set
-(local, global, or system), because Git would then read hooks from the other
-directory and the copied hooks would be silently inert. They also refuse
-atomically — installing neither hook — if an existing differing hook already
-occupies a destination, preserving the user's custom hook. To proceed in the
-refusal cases, remove the setting or the conflicting file yourself, then
-re-run the installer.
+Configuration: The installers do NOT set, unset, or modify `core.hooksPath`
+at any scope. They refuse to install anything if an effective setting exists at
+system, global, local, or worktree scope, because Git would then read hooks from
+the other directory and the copied hooks would be silently inert. The test
+suite exercises all four scopes with isolated configuration files.
+
+Publication and rollback: both installers stage and validate both hook files
+before publishing either. Publication is no-clobber: a destination that appears
+after preflight causes the install to fail rather than overwrite it. If a later
+publication fails after an earlier hook was published, the installer attempts
+to remove only the ARES-identical hook files published by that invocation, and
+cleans its staged temporary files. A deterministic test fault injected after
+the first publication proves this rollback path on POSIX shell and PowerShell.
+This is **best-effort rollback, not a filesystem-wide atomic two-file
+transaction**: a process crash, power loss, rollback I/O failure, or concurrent
+external modification can still leave partial state. The installer never
+removes a differing/custom hook. To proceed in a refusal case, remove the
+setting or conflicting file yourself, then re-run the installer.
 
 To verify hooks are installed:
 - Run `git rev-parse --git-path hooks` in the checkout; with no `core.hooksPath`
@@ -154,7 +168,7 @@ lookup.
 Behavior is covered by `scripts/test_git_hooks.py`, which runs real pushes and
 commits in temporary repositories (push to `main`, `HEAD:` push to `main`,\ndeletion of `main`, new/fast-forward/non-fast-forward feature pushes, commit on
 `main`, commit on a feature branch, detached HEAD, installer idempotence,
-local/global `core.hooksPath` refusal, atomic destination-collision refusal,
+system/global/local/worktree `core.hooksPath` refusal, preflight destination-collision refusal, staged-publication rollback after an injected mid-install failure,
 real linked-worktree behaviour with real commits from both worktrees, safe
 uninstall preserving modified hooks, and — on Windows — real execution of the
 PowerShell installer and uninstaller). Git configuration is fully isolated in

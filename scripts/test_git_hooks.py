@@ -49,7 +49,6 @@ def _isolated_env(base):
             "HOME": str(cfg_dir),
             "GIT_CONFIG_GLOBAL": str(cfg_dir / ".gitconfig"),
             "GIT_CONFIG_SYSTEM": str(cfg_dir / ".gitconfig-system"),
-            "GIT_CONFIG_NOSYSTEM": "1",
             "XDG_CONFIG_HOME": str(cfg_dir / ".config"),
         }
     )
@@ -120,8 +119,8 @@ def _hooks_dir(repo):
     return p
 
 
-def _install(repo, shell_exe):
-    return _run([shell_exe, "scripts/install_git_hooks.sh"], cwd=repo)
+def _install(repo, shell_exe, env=None):
+    return _run([shell_exe, "scripts/install_git_hooks.sh"], cwd=repo, env=env)
 
 
 def _uninstall(repo, shell_exe):
@@ -139,7 +138,19 @@ def _set_isolated_global_hooks_path(repo, value):
         capture_output=True,
         text=True,
         env=_isolated_env(Path(repo)),
-        check=False,
+        check=True,
+    )
+
+
+def _set_isolated_system_hooks_path(repo, value):
+    # GIT_CONFIG_SYSTEM points at a temporary file under the test HOME.
+    # This exercises system scope without reading or mutating host config.
+    subprocess.run(
+        ["git", "config", "--system", "core.hooksPath", value],
+        capture_output=True,
+        text=True,
+        env=_isolated_env(Path(repo)),
+        check=True,
     )
 
 
@@ -443,6 +454,55 @@ def test_installer_detects_global_hooks_path_override(tmp_path, shell):
     assert _config_get(repo, "--local") == ""
 
 
+def test_installer_detects_system_hooks_path_override(tmp_path, shell):
+    repo = _init_repo(tmp_path / "system-override-repo")
+    _copy_hooks(repo)
+    _copy_installer(repo)
+    default_hooks = _hooks_dir(repo)
+    _set_isolated_system_hooks_path(repo, ".githooks")
+
+    result = _install(repo, shell)
+    assert result.returncode != 0
+    assert not (default_hooks / "pre-commit").exists()
+    assert not (default_hooks / "pre-push").exists()
+    assert _config_get(repo, "--system") == ".githooks"
+    assert _config_get(repo, "--global") == ""
+    assert _config_get(repo, "--local") == ""
+
+
+def test_installer_detects_worktree_hooks_path_override(tmp_path, shell):
+    repo = _init_repo(tmp_path / "worktree-override-repo")
+    _copy_hooks(repo)
+    _copy_installer(repo)
+    _git(repo, "config", "extensions.worktreeConfig", "true")
+    _git(repo, "config", "--worktree", "core.hooksPath", ".githooks")
+    default_hooks = _hooks_dir(repo)
+
+    result = _install(repo, shell)
+    assert result.returncode != 0
+    assert not (default_hooks / "pre-commit").exists()
+    assert not (default_hooks / "pre-push").exists()
+    assert _config_get(repo, "--worktree") == ".githooks"
+    assert _config_get(repo, "--local") == ""
+
+
+def test_installer_rolls_back_partial_publication(tmp_path, shell):
+    repo = _init_repo(tmp_path / "rollback-repo")
+    _copy_hooks(repo)
+    _copy_installer(repo)
+    hooks_dir = _hooks_dir(repo)
+
+    result = _install(
+        repo,
+        shell,
+        env={"ARES_INSTALL_TEST_FAIL_AFTER_FIRST_PUBLISH": "1"},
+    )
+    assert result.returncode != 0
+    assert not (hooks_dir / "pre-commit").exists()
+    assert not (hooks_dir / "pre-push").exists()
+    assert not list(hooks_dir.glob(".ares-*"))
+
+
 def test_installer_detects_local_hooks_path_override(tmp_path, shell):
     repo = _init_repo(tmp_path / "local-override-repo")
     _copy_hooks(repo)
@@ -652,10 +712,11 @@ def powershell():
     return exe
 
 
-def _ps(powershell_exe, script, repo):
+def _ps(powershell_exe, script, repo, env=None):
     return _run(
         [powershell_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script],
         cwd=repo,
+        env=env,
     )
 
 
@@ -673,6 +734,53 @@ def test_powershell_installer_installs_and_is_idempotent(tmp_path, powershell):
 
     second = _ps(powershell, "scripts/install_git_hooks.ps1", repo)
     assert second.returncode == 0, second.stderr + second.stdout
+
+
+def test_powershell_installer_rolls_back_partial_publication(tmp_path, powershell):
+    repo = _init_repo(tmp_path / "ps-rollback-repo")
+    _copy_hooks(repo)
+    _copy_installer_ps(repo)
+    hooks_dir = _hooks_dir(repo)
+
+    result = _ps(
+        powershell,
+        "scripts/install_git_hooks.ps1",
+        repo,
+        env={"ARES_INSTALL_TEST_FAIL_AFTER_FIRST_PUBLISH": "1"},
+    )
+    assert result.returncode != 0
+    assert not (hooks_dir / "pre-commit").exists()
+    assert not (hooks_dir / "pre-push").exists()
+    assert not list(hooks_dir.glob(".ares-*"))
+
+
+def test_powershell_installer_detects_system_hooks_path_override(tmp_path, powershell):
+    repo = _init_repo(tmp_path / "ps-system-override")
+    _copy_hooks(repo)
+    _copy_installer_ps(repo)
+    default_hooks = _hooks_dir(repo)
+    _set_isolated_system_hooks_path(repo, ".githooks")
+
+    result = _ps(powershell, "scripts/install_git_hooks.ps1", repo)
+    assert result.returncode != 0
+    assert not (default_hooks / "pre-commit").exists()
+    assert not (default_hooks / "pre-push").exists()
+    assert _config_get(repo, "--system") == ".githooks"
+
+
+def test_powershell_installer_detects_worktree_hooks_path_override(tmp_path, powershell):
+    repo = _init_repo(tmp_path / "ps-worktree-override")
+    _copy_hooks(repo)
+    _copy_installer_ps(repo)
+    _git(repo, "config", "extensions.worktreeConfig", "true")
+    _git(repo, "config", "--worktree", "core.hooksPath", ".githooks")
+    default_hooks = _hooks_dir(repo)
+
+    result = _ps(powershell, "scripts/install_git_hooks.ps1", repo)
+    assert result.returncode != 0
+    assert not (default_hooks / "pre-commit").exists()
+    assert not (default_hooks / "pre-push").exists()
+    assert _config_get(repo, "--worktree") == ".githooks"
 
 
 def test_powershell_installer_detects_local_hooks_path_override(tmp_path, powershell):
