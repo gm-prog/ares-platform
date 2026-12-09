@@ -12,10 +12,10 @@ must verify every item before merging.
 - [ ] The change is on a dedicated feature branch (not a direct commit to `main`).
 - [ ] Scope and non-goals are stated above.
 - [ ] Relevant tests and Ruff pass locally (`ruff check services/ scripts/`, targeted pytest).
-- [ ] Both required checks — `lint-and-test` and `build-containers` — completed
-      successfully on the **exact PR head SHA** (open the check run and confirm its
-      head SHA equals the current PR head; a green run from an older commit does
-      not count).
+- [ ] All three CI jobs — `lint-and-test`, `build-containers`, and
+      `hook-governance-windows` — completed successfully on the **exact PR head
+      SHA** (open the check run and confirm its head SHA equals the current PR
+      head; a green run from an older commit does not count).
 - [ ] The reviewer has inspected the complete diff and any generated artifacts.
 - [ ] No secrets, credentials, local database files, or unrelated files are included.
 - [ ] Documentation and handoff notes are updated when needed.
