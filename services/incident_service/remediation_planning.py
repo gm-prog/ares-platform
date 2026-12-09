@@ -40,6 +40,23 @@ class InvalidInvestigationReport(ValueError):
 # These are the only evidence modalities that Phase 0.25 declares unavailable.
 # Match their system-authored gap prefixes; never copy arbitrary gap text into
 # the plan because alert and incident content is untrusted data.
+_KNOWN_GAP_PREFIXES: tuple[str, ...] = (
+    "Insufficient observations before anchor:",
+    "Insufficient observations after anchor:",
+    "Trigger observation not present in evidence",
+    "Telemetry window truncated by limit",
+    "Incident timeline truncated by limit",
+    "Correlation invalid for investigation:",
+    "Correlation unknown for investigation:",
+    "Correlation metadata is internally inconsistent",
+    "Logs unavailable:",
+    "Traces unavailable:",
+    "Service topology unavailable:",
+    "Deployment history unavailable:",
+    "Runbooks unavailable:",
+)
+
+
 _SOURCE_CATALOG: tuple[tuple[str, str, str], ...] = (
     (
         "logs",
@@ -98,6 +115,17 @@ def _missing_sources(report: InvestigationReport) -> list[str]:
     ]
 
 
+def _has_unrecognized_gaps(report: InvestigationReport) -> bool:
+    """Fail closed when a newer or unexpected gap vocabulary appears."""
+    return any(
+        not any(
+            gap.casefold().startswith(prefix.casefold())
+            for prefix in _KNOWN_GAP_PREFIXES
+        )
+        for gap in report.evidence_gaps
+    )
+
+
 def _validate_investigation(report: InvestigationReport) -> None:
     if report.investigation_format_version != INVESTIGATION_FORMAT_VERSION:
         raise UnsupportedInvestigationFormatVersion(
@@ -113,6 +141,13 @@ def _validate_investigation(report: InvestigationReport) -> None:
     if not report.investigation_sha256 or not report.evidence_sha256:
         raise InvalidInvestigationReport(
             "the investigation and evidence integrity identifiers are required"
+        )
+    if len(report.evidence_sha256) != 64 or any(
+        character not in "0123456789abcdef"
+        for character in report.evidence_sha256
+    ):
+        raise InvalidInvestigationReport(
+            "evidence_sha256 must be a lowercase SHA-256 digest"
         )
     if report.summary.evidence_gaps != report.evidence_gaps:
         raise InvalidInvestigationReport(
@@ -133,6 +168,12 @@ def _blocking_reasons(
 ) -> list[str]:
     sufficiency: DataSufficiency = report.data_sufficiency
     reasons: list[str] = []
+
+    if _has_unrecognized_gaps(report):
+        _append_unique(
+            reasons,
+            "investigation contains unrecognized evidence gaps requiring manual classification",
+        )
 
     if not sufficiency.sufficient_for_comparison:
         _append_unique(
@@ -174,6 +215,13 @@ def _collection_requirements(
             instructions.append(guidance)
 
     sufficiency = report.data_sufficiency
+    if _has_unrecognized_gaps(report):
+        required.append("classified_investigation_evidence_gaps")
+        instructions.append(
+            "Manually classify every unrecognized evidence-gap category using "
+            "its authoritative source before relying on the investigation."
+        )
+
     unresolved_findings = any(
         finding.status == "insufficient_evidence" for finding in report.findings
     )
