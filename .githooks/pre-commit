@@ -1,0 +1,16 @@
+#!/bin/sh
+# ARES governance hook (local guardrail only, not server enforcement).
+# Rejects creating a commit while on the main branch. Detached HEAD is allowed
+# (review/inspection checkouts) because no branch is being advanced.
+
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+
+if [ "$branch" = "main" ]; then
+    echo "error: commits on 'main' are blocked by the local governance hook." >&2
+    echo "Create or switch to a feature branch first, e.g.:" >&2
+    echo "  git switch -c chore/<your-change>" >&2
+    echo "Then commit there, push the feature branch, and open a pull request into main." >&2
+    exit 1
+fi
+
+exit 0
