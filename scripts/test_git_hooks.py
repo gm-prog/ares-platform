@@ -474,9 +474,9 @@ def test_installer_detects_worktree_hooks_path_override(tmp_path, shell):
     repo = _init_repo(tmp_path / "worktree-override-repo")
     _copy_hooks(repo)
     _copy_installer(repo)
+    default_hooks = _hooks_dir(repo)
     _git(repo, "config", "extensions.worktreeConfig", "true")
     _git(repo, "config", "--worktree", "core.hooksPath", ".githooks")
-    default_hooks = _hooks_dir(repo)
 
     result = _install(repo, shell)
     assert result.returncode != 0
@@ -772,9 +772,9 @@ def test_powershell_installer_detects_worktree_hooks_path_override(tmp_path, pow
     repo = _init_repo(tmp_path / "ps-worktree-override")
     _copy_hooks(repo)
     _copy_installer_ps(repo)
+    default_hooks = _hooks_dir(repo)
     _git(repo, "config", "extensions.worktreeConfig", "true")
     _git(repo, "config", "--worktree", "core.hooksPath", ".githooks")
-    default_hooks = _hooks_dir(repo)
 
     result = _ps(powershell, "scripts/install_git_hooks.ps1", repo)
     assert result.returncode != 0
