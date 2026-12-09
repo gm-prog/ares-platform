@@ -503,6 +503,24 @@ def test_installer_rolls_back_partial_publication(tmp_path, shell):
     assert not list(hooks_dir.glob(".ares-*"))
 
 
+def test_installer_refuses_destination_created_after_preflight(tmp_path, shell):
+    repo = _init_repo(tmp_path / "late-collision-repo")
+    _copy_hooks(repo)
+    _copy_installer(repo)
+    hooks_dir = _hooks_dir(repo)
+
+    result = _install(
+        repo,
+        shell,
+        env={"ARES_INSTALL_TEST_CREATE_CUSTOM_AFTER_FIRST_PUBLISH": "1"},
+    )
+    custom = hooks_dir / "pre-push"
+    assert result.returncode != 0
+    assert not (hooks_dir / "pre-commit").exists()
+    assert custom.read_text(encoding="utf-8") == "# custom hook created after preflight\n"
+    assert not list(hooks_dir.glob(".ares-*"))
+
+
 def test_installer_detects_local_hooks_path_override(tmp_path, shell):
     repo = _init_repo(tmp_path / "local-override-repo")
     _copy_hooks(repo)
@@ -751,6 +769,27 @@ def test_powershell_installer_rolls_back_partial_publication(tmp_path, powershel
     assert result.returncode != 0
     assert not (hooks_dir / "pre-commit").exists()
     assert not (hooks_dir / "pre-push").exists()
+    assert not list(hooks_dir.glob(".ares-*"))
+
+
+def test_powershell_installer_refuses_destination_created_after_preflight(
+    tmp_path, powershell
+):
+    repo = _init_repo(tmp_path / "ps-late-collision")
+    _copy_hooks(repo)
+    _copy_installer_ps(repo)
+    hooks_dir = _hooks_dir(repo)
+
+    result = _ps(
+        powershell,
+        "scripts/install_git_hooks.ps1",
+        repo,
+        env={"ARES_INSTALL_TEST_CREATE_CUSTOM_AFTER_FIRST_PUBLISH": "1"},
+    )
+    custom = hooks_dir / "pre-push"
+    assert result.returncode != 0
+    assert not (hooks_dir / "pre-commit").exists()
+    assert custom.read_text(encoding="utf-8") == "# custom hook created after preflight"
     assert not list(hooks_dir.glob(".ares-*"))
 
 
