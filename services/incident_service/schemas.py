@@ -691,3 +691,51 @@ class InvestigationReport(StrictModel):
     evidence_gaps: list[str]
     limitations: list[str]
     investigation_sha256: str | None = None
+
+
+# --- Phase 0.27 bounded remediation planning schemas ---------------------------
+
+#: Version of the deterministic, non-executable remediation planning contract.
+REMEDIATION_PLAN_FORMAT_VERSION = 1
+
+RemediationPlanStatus = Literal["blocked", "review_required"]
+RemediationStepKind = Literal[
+    "preserve_evidence",
+    "collect_evidence",
+    "human_review",
+    "hold",
+]
+
+
+class RemediationPlanStep(StrictModel):
+    """One bounded, manual planning step; no step is executable."""
+
+    step_id: str
+    kind: RemediationStepKind
+    title: str
+    rationale: str
+    instructions: list[str] = Field(min_length=1, max_length=8)
+    required_evidence: list[str] = Field(default_factory=list, max_length=12)
+    supporting_finding_ids: list[str] = Field(default_factory=list, max_length=3)
+    human_approval_required: Literal[True] = True
+    execution_allowed: Literal[False] = False
+
+
+class RemediationPlan(StrictModel):
+    """Phase 0.27 plan bound to one exact evidence and investigation report."""
+
+    remediation_plan_format_version: Literal[1]
+    incident_id: str
+    evidence_format_version: Literal[1]
+    evidence_sha256: str
+    investigation_format_version: Literal[1]
+    investigation_sha256: str
+    status: RemediationPlanStatus
+    summary: str
+    blocking_reasons: list[str] = Field(default_factory=list, max_length=16)
+    missing_evidence_sources: list[str] = Field(default_factory=list, max_length=5)
+    remediation_authorized: Literal[False] = False
+    execution_allowed: Literal[False] = False
+    steps: list[RemediationPlanStep] = Field(min_length=3, max_length=4)
+    limitations: list[str] = Field(min_length=1, max_length=8)
+    remediation_plan_sha256: str

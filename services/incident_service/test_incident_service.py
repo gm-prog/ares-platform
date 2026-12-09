@@ -3907,3 +3907,236 @@ def test_investigation_valid_no_reference_keeps_metric_classification(client):
         gap.startswith(("Correlation invalid", "Correlation unknown"))
         for gap in report["evidence_gaps"]
     )
+
+
+
+# --- Phase 0.27 bounded remediation planning endpoint -------------------------
+
+
+def test_remediation_plan_endpoint_is_deterministic_and_non_executable(client):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    path = f"/api/v1/incidents/{incident_id}/remediation-plan"
+    first_response = client.get(path)
+    second_response = client.get(path)
+
+    assert first_response.status_code == second_response.status_code == 200
+    first = first_response.json()
+    assert first == second_response.json()
+    assert set(first) == {
+        "remediation_plan_format_version",
+        "incident_id",
+        "evidence_format_version",
+        "evidence_sha256",
+        "investigation_format_version",
+        "investigation_sha256",
+        "status",
+        "summary",
+        "blocking_reasons",
+        "missing_evidence_sources",
+        "remediation_authorized",
+        "execution_allowed",
+        "steps",
+        "limitations",
+        "remediation_plan_sha256",
+    }
+    assert first["remediation_plan_format_version"] == 1
+    assert first["incident_id"] == incident_id
+    assert first["evidence_sha256"] and first["investigation_sha256"]
+    assert first["remediation_plan_sha256"]
+    assert first["status"] == "blocked"
+    assert first["missing_evidence_sources"] == [
+        "logs",
+        "traces",
+        "service_topology",
+        "deployment_history",
+        "runbooks",
+    ]
+    assert first["remediation_authorized"] is False
+    assert first["execution_allowed"] is False
+    assert len(first["steps"]) <= 4
+    assert all(step["human_approval_required"] is True for step in first["steps"])
+    assert all(step["execution_allowed"] is False for step in first["steps"])
+    assert {step["kind"] for step in first["steps"]} == {
+        "preserve_evidence",
+        "collect_evidence",
+        "human_review",
+        "hold",
+    }
+
+
+def test_remediation_plan_unknown_incident_matches_other_read_endpoints(client):
+    path = "/api/v1/incidents/inc_does-not-exist/remediation-plan"
+    response = client.get(path)
+    evidence = client.get("/api/v1/incidents/inc_does-not-exist/evidence")
+    investigation = client.get("/api/v1/incidents/inc_does-not-exist/investigation")
+
+    assert response.status_code == evidence.status_code == investigation.status_code == 404
+    assert response.json() == evidence.json() == investigation.json()
+
+
+def test_remediation_plan_parameter_validation_matches_investigation(client):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    path = f"/api/v1/incidents/{incident_id}/remediation-plan"
+    for params in (
+        {"before_seconds": 901},
+        {"after_seconds": 901},
+        {"before_seconds": -1},
+        {"limit": 0},
+        {"limit": 101},
+        {"before_seconds": "soon"},
+    ):
+        planned = client.get(path, params=params)
+        investigated = client.get(
+            f"/api/v1/incidents/{incident_id}/investigation", params=params
+        )
+        assert planned.status_code == investigated.status_code == 400, params
+        assert planned.json() == investigated.json()
+
+
+def test_remediation_plan_openapi_contract(client):
+    schema = client.get("/openapi.json").json()
+    operation = schema["paths"][
+        "/api/v1/incidents/{incident_id}/remediation-plan"
+    ]["get"]
+    response_ref = operation["responses"]["200"]["content"]["application/json"][
+        "schema"
+    ]["$ref"]
+    assert response_ref.rsplit("/", 1)[-1] == "RemediationPlan"
+    parameters = {p["name"]: p for p in operation["parameters"]}
+    assert set(parameters) == {
+        "incident_id",
+        "before_seconds",
+        "after_seconds",
+        "limit",
+    }
+    steps = schema["components"]["schemas"]["RemediationPlanStep"]["properties"]
+    assert steps["execution_allowed"]["const"] is False
+    assert steps["human_approval_required"]["const"] is True
+    plan = schema["components"]["schemas"]["RemediationPlan"]["properties"]
+    assert plan["execution_allowed"]["const"] is False
+    assert plan["remediation_authorized"]["const"] is False
+
+
+def test_remediation_plan_read_performs_no_write_statements(
+    client, monkeypatch
+):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    write_actions = {
+        sqlite3.SQLITE_INSERT,
+        sqlite3.SQLITE_UPDATE,
+        sqlite3.SQLITE_DELETE,
+        sqlite3.SQLITE_DROP_TABLE,
+        sqlite3.SQLITE_DROP_INDEX,
+        sqlite3.SQLITE_ALTER_TABLE,
+        sqlite3.SQLITE_CREATE_TABLE,
+        sqlite3.SQLITE_CREATE_INDEX,
+    }
+    denied = []
+    original_connect = IncidentStore._connect
+
+    @contextmanager
+    def guarded_connect(self):
+        with original_connect(self) as connection:
+            def deny_writes(action, arg1, arg2, database, trigger):
+                if action in write_actions:
+                    denied.append(f"{action}:{arg1}")
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            connection.set_authorizer(deny_writes)
+            yield connection
+
+    monkeypatch.setattr(IncidentStore, "_connect", guarded_connect)
+    response = client.get(
+        f"/api/v1/incidents/{incident_id}/remediation-plan"
+    )
+    assert response.status_code == 200, response.text
+    assert denied == []
+
+
+def test_remediation_plan_uses_one_store_read(client, monkeypatch):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    calls = []
+    original = IncidentStore.get_incident_evidence
+
+    def counting(self, *args, **kwargs):
+        calls.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(IncidentStore, "get_incident_evidence", counting)
+    response = client.get(
+        f"/api/v1/incidents/{incident_id}/remediation-plan"
+    )
+    assert response.status_code == 200, response.text
+    assert len(calls) == 1
+
+
+def test_remediation_plan_persistent_state_is_unchanged(client, store):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    before_hash = _database_content_hash(store.db_path)
+    before_incident = store.get_incident(incident_id)
+    before_events = store.count_incident_events(incident_id)
+    before_alert = store.get_alert("alert-0001")
+
+    for _ in range(3):
+        response = client.get(
+            f"/api/v1/incidents/{incident_id}/remediation-plan"
+        )
+        assert response.status_code == 200, response.text
+
+    assert _database_content_hash(store.db_path) == before_hash
+    after_incident = store.get_incident(incident_id)
+    assert (after_incident["version"], after_incident["status"]) == (
+        before_incident["version"],
+        before_incident["status"],
+    )
+    assert store.count_incident_events(incident_id) == before_events
+    assert store.get_alert("alert-0001")["status"] == before_alert["status"]
+
+
+def test_remediation_plan_unsupported_evidence_version_fails_closed(client, monkeypatch):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    original = incident_main.build_evidence_snapshot
+
+    def bad_builder(bundle, **kwargs):
+        snapshot = original(bundle, **kwargs)
+        return snapshot.model_copy(update={"evidence_format_version": 2})
+
+    monkeypatch.setattr(incident_main, "build_evidence_snapshot", bad_builder)
+    response = client.get(
+        f"/api/v1/incidents/{incident_id}/remediation-plan"
+    )
+    assert response.status_code == 500, response.text
+    body = response.json()
+    assert body.get("error_type") == "UnsupportedEvidenceFormatVersion"
+    assert "remediation_plan_sha256" not in body
+    assert "Traceback" not in response.text and "SELECT" not in response.text
+
+
+def test_remediation_planner_module_has_no_io_imports():
+    tree = ast.parse(
+        (SERVICE_MODULE_DIR / "remediation_planning.py").read_text(
+            encoding="utf-8"
+        )
+    )
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported.isdisjoint(
+        {
+            "subprocess",
+            "os",
+            "sys",
+            "socket",
+            "urllib",
+            "http",
+            "requests",
+            "httpx",
+            "torch",
+            "openai",
+            "anthropic",
+        }
+    )
