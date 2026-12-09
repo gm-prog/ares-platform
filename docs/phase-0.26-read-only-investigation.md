@@ -62,6 +62,7 @@ It deliberately does not answer "why did this happen" or "what should we do abou
     "observations_straddling_anchor": 0,
     "trigger_observation_present": true,
     "telemetry_truncated": false,
+    "timeline_truncated": false,
     "window_before_seconds": 300,
     "window_after_seconds": 300,
     "minimum_observations_per_side": 2,
@@ -73,7 +74,9 @@ It deliberately does not answer "why did this happen" or "what should we do abou
 }
 ```
 
-`investigation_format_version` is `1` (`INVESTIGATION_FORMAT_VERSION`). A consumer that does not recognise the version must refuse the document rather than interpret it optimistically.
+`investigation_format_version` remains `1` (`INVESTIGATION_FORMAT_VERSION`); adding `timeline_truncated` to the still-unmerged report does not bump it. A consumer that does not recognise the version must refuse the document rather than interpret it optimistically.
+
+**Supported evidence version**: `investigate()` requires `evidence_format_version == 1` (`EVIDENCE_FORMAT_VERSION`) exactly, checked before any classification or rule. Any other value (e.g. `2` or `0`) raises `UnsupportedEvidenceFormatVersion` (a `ValueError`) — the version is never coerced, defaulted, or reinterpreted. At the HTTP boundary this internal-contract failure maps to a generic `500 {"detail": "investigation unavailable", "error_type": "UnsupportedEvidenceFormatVersion"}` with no traceback/SQL/internals and no success-shaped report; it deliberately does not use the validation (`400`) or not-found (`404`) shapes.
 
 ## 3. Finding statuses
 
@@ -104,7 +107,7 @@ Compares median `error_rate_pct` before and after the anchor. Reports direction 
 
 **Rule**: `median(after) - median(before) > 0.5%` → increasing; `< -0.5%` → decreasing; else stable.
 
-**Minimum evidence**: `MIN_OBSERVATIONS_PER_SIDE = 2` observations on each side of the anchor.
+**Minimum evidence**: `MIN_OBSERVATIONS_PER_SIDE = 2` observations on each side of the anchor. **Truncation fails closed**: if `telemetry.truncated` is true, both metric findings and the joint finding are `insufficient_evidence` with `direction = "unknown"` (never increasing/decreasing/stable, and never reinterpreted as `not_observed`/`contradicted`), `sufficient_for_comparison` is false, and a gap/limitation states truncation prevents a complete before/after comparison. Medians/counts over the returned subset are retained only as clearly-marked partial descriptive measurements. The Phase 0.25 snapshot has no per-side omission metadata, so omitted rows cannot be proven irrelevant.
 
 ### Latency pattern
 
@@ -118,7 +121,9 @@ Compares median `avg_latency_ms` before and after the anchor. Reports direction 
 
 Reports whether both error rate and latency move in the same direction. Does not treat this as causal evidence.
 
-**Rule**: Both increasing → `increasing`; both decreasing → `decreasing`; opposite directions → `unknown`.
+**Rule**: Both increasing → `increasing`; both decreasing → `decreasing`; both stable → `stable`; opposite directional → `unknown`; **mixed** (one stable, one directional) → `unknown` with title/description explicitly saying "mixed pattern" and naming each component direction — a mixed pair is never labelled stable; an `unknown` component → `unknown` ("cannot be stated"). If either component is `insufficient_evidence`, the joint finding stays `insufficient_evidence`. The direction enum is **not** extended with `mixed`.
+
+**Evidence references**: every finding's references identify real evidence via `observation_id` or `event_sequence` (schema-enforced; a timestamp alone is not an identity). Joint references are the deduplicated actual component references — deterministic, context never promoted to support, and no placeholder/empty reference is ever emitted; insufficient joint findings carry no fabricated reference.
 
 **Minimum evidence**: Both component findings must have `status != "insufficient_evidence"`.
 
@@ -131,9 +136,10 @@ Reports whether both error rate and latency move in the same direction. Does not
 - `observations_straddling_anchor`: count of observations whose windows overlap the anchor
 - `trigger_observation_present`: whether the trigger alert's referenced observation exists
 - `telemetry_truncated`: whether the telemetry window was truncated by the limit
+- `timeline_truncated`: whether the incident-event timeline was truncated (populated exactly from `snapshot.timeline.truncated`; separate from telemetry truncation — it means the returned timeline is incomplete and no claim requiring a complete event history can be made, but it does **not** by itself prove telemetry incomplete and does not suppress independent telemetry-only comparisons)
 - `window_before_seconds`, `window_after_seconds`: the requested window bounds
 - `minimum_observations_per_side`: the named constant (2)
-- `sufficient_for_comparison`: `observations_before_anchor >= minimum_observations_per_side AND observations_after_anchor >= minimum_observations_per_side`
+- `sufficient_for_comparison`: minimum counts on both sides **and** `telemetry_truncated` is false
 
 When `sufficient_for_comparison` is false, all pattern findings have `status = "insufficient_evidence"`.
 
@@ -143,7 +149,8 @@ When `sufficient_for_comparison` is false, all pattern findings have `status = "
 
 - Insufficient observations before or after the anchor
 - Missing trigger observation
-- Truncated telemetry
+- Truncated telemetry (`Telemetry window truncated by limit`)
+- Truncated timeline (`Incident timeline truncated by limit`, a separate gap)
 - Unavailable modalities (logs, traces, service topology, deployment history, runbooks)
 
 Each gap is a descriptive string, not a causal claim.
@@ -182,7 +189,8 @@ The hash is an **integrity identifier, not an authenticity signature**. It prove
 The investigation endpoint is a reader:
 
 - The evidence snapshot is read through the existing coherent read boundary in `IncidentStore.get_incident_evidence()`
-- The investigation engine is pure: no HTTP, database, or I/O logic
+- The investigation engine is pure: no HTTP, database, model/executor, subprocess, shell, network, or other I/O logic or imports
+- Proven by HTTP integration tests (Finding F): success contract + repeated-read determinism, evidence-identical `404`, parameter validation identical to the evidence endpoint (`400`), OpenAPI route/parameter/`InvestigationReport`/`timeline_truncated` contract, a write-denying SQLite authorizer permitting the valid request with zero denied writes, unchanged persistent DB content/values across repeated reads, exactly one `get_incident_evidence()` store read per request, and no model/executor/external call
 - No incident status, version, event, alert, or observation is created, updated, or deleted
 - The response is deterministic, so repeated reads cannot perturb state
 
@@ -196,7 +204,7 @@ curl -s http://127.0.0.1:8003/api/v1/incidents/<incident_id>/investigation
 curl -s "http://127.0.0.1:8003/api/v1/incidents/<incident_id>/investigation?before_seconds=600&after_seconds=120&limit=25"
 ```
 
-Unknown incidents return `404` in the existing error shape. Out-of-range parameters return `400`. The endpoint is documented in the OpenAPI schema at `/openapi.json`.
+Unknown incidents return `404` in the existing evidence error shape (`{"detail": "unknown incident_id", "incident_id": ...}`). Out-of-range parameters (`before_seconds`/`after_seconds` 0–900, `limit` 1–100) return `400`, identical to the evidence endpoint. An unsupported internal evidence version returns the generic `500` described in §2. The endpoint is documented in the OpenAPI schema at `/openapi.json`.
 
 ## 12. Security
 
@@ -229,17 +237,15 @@ The investigation engine consumes the Phase 0.25 evidence snapshot and reasons o
 
 ## 15. Testing
 
-The implementation includes 24 focused tests covering:
+The implementation includes focused pure-engine tests in `test_investigation.py` plus HTTP integration tests in `test_incident_service.py` covering:
 
-- Deterministic output and hash stability
-- Error-rate/latency patterns (increase, decrease, stable, insufficient)
-- Joint metric patterns
-- Correlation status preservation
-- Evidence sufficiency and gaps
-- Unavailable modalities
-- Untrusted input safety
-- Straddling observation handling
-- Minimum observation constants
-- Truncated telemetry reporting
+- Deterministic output and hash stability (including sensitivity to telemetry/timeline truncation)
+- Error-rate/latency patterns (increase, decrease, stable, insufficient) and telemetry-truncation fail-closed behaviour
+- Full joint truth table including mixed (stable+directional) never labelled stable
+- Unsupported evidence versions (`2`, `0`) rejected before interpretation; version `1` accepted
+- Every evidence reference has a stable identifier; joint references are real, deduplicated, deterministic; no placeholders
+- Timeline truncation reported separately without conflating telemetry truncation
+- Endpoint: success contract/repeat determinism, `404`, parameter validation, OpenAPI, write-denying authorizer, persistent-state invariance, single store read, unsupported-version `500`, no-I/O module imports
+- Correlation status preservation, evidence gaps/sufficiency, unavailable modalities, untrusted input safety, straddling handling, minimum-observation constants
 
 All tests use fixed clocks/timestamps and temporary stores. No real fault-injection experiment is run.

@@ -581,12 +581,27 @@ MetricDirection = Literal["increasing", "decreasing", "stable", "unknown"]
 
 
 class EvidenceReference(StrictModel):
-    """A pointer to specific evidence supporting or contradicting a finding."""
+    """A pointer to specific evidence supporting or contradicting a finding.
+
+    Every reference must identify real evidence via a stable identifier:
+    an ``observation_id`` (telemetry) or an ``event_sequence`` (incident
+    timeline). A ``timestamp`` may supplement an identifier but is never the
+    only identity; an empty reference pointing at nothing is invalid.
+    """
 
     observation_id: str | None = None
     event_sequence: int | None = None
     timestamp: str | None = None
     role: Literal["supporting", "contradictory", "context"]
+
+    @model_validator(mode="after")
+    def _require_stable_identifier(self) -> EvidenceReference:
+        if self.observation_id is None and self.event_sequence is None:
+            raise ValueError(
+                "evidence reference must identify an observation_id or an "
+                "event_sequence; a timestamp alone does not identify evidence"
+            )
+        return self
 
 
 class FindingMeasurement(StrictModel):
@@ -629,6 +644,7 @@ class DataSufficiency(StrictModel):
     observations_straddling_anchor: int
     trigger_observation_present: bool
     telemetry_truncated: bool
+    timeline_truncated: bool
     window_before_seconds: int
     window_after_seconds: int
     minimum_observations_per_side: int

@@ -3640,3 +3640,135 @@ def test_alert_rejects_naive_fired_at(client, store):
     assert store.get_alert("alert_reject_naive") is None
     assert _database_content_hash(store.db_path) == before_db
     assert metrics_snapshot(client) == before_metrics
+
+
+# --- Phase 0.26 investigation endpoint (Finding F) ----------------------------
+
+
+def _investigation_for(client, incident_id, **params):
+    response = client.get(f"/api/v1/incidents/{incident_id}/investigation", params=params)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_investigation_endpoint_success_contract_and_deterministic(client):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    first = _investigation_for(client, incident_id)
+    assert set(first) == {"investigation_format_version","incident_id","evidence_format_version","evidence_sha256","summary","findings","data_sufficiency","evidence_gaps","limitations","investigation_sha256"}
+    assert first["incident_id"] == incident_id
+    assert first["evidence_format_version"] == EVIDENCE_FORMAT_VERSION == 1
+    assert first["investigation_format_version"] == 1
+    assert first["evidence_sha256"] and first["investigation_sha256"]
+    assert {f["rule_id"] for f in first["findings"]} == {"error-rate-pattern","latency-pattern","joint-metric-pattern"}
+    assert "timeline_truncated" in first["data_sufficiency"]
+    second = _investigation_for(client, incident_id)
+    assert first == second
+
+
+def test_investigation_unknown_incident_matches_evidence_404(client):
+    inv = client.get("/api/v1/incidents/inc_does-not-exist/investigation")
+    ev = client.get("/api/v1/incidents/inc_does-not-exist/evidence")
+    assert inv.status_code == ev.status_code == 404
+    assert inv.json() == ev.json() == {"detail": "unknown incident_id", "incident_id": "inc_does-not-exist"}
+
+
+def test_investigation_param_validation_matches_evidence(client):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    for params in ({"before_seconds": 901},{"after_seconds": 901},{"before_seconds": -1},{"limit": 0},{"limit": 101},{"before_seconds": "soon"}):
+        inv = client.get(f"/api/v1/incidents/{incident_id}/investigation", params=params)
+        ev = client.get(f"/api/v1/incidents/{incident_id}/evidence", params=params)
+        assert inv.status_code == ev.status_code == 400, params
+    explicit = _investigation_for(client, incident_id, before_seconds=600, after_seconds=120, limit=25)
+    assert explicit["data_sufficiency"]["window_before_seconds"] == 600
+    assert explicit["data_sufficiency"]["window_after_seconds"] == 120
+    default = _investigation_for(client, incident_id)
+    assert default["data_sufficiency"]["window_before_seconds"] == 300
+    assert default["data_sufficiency"]["window_after_seconds"] == 300
+
+
+def test_investigation_openapi_contract(client):
+    schema = client.get("/openapi.json").json()
+    op = schema["paths"]["/api/v1/incidents/{incident_id}/investigation"]["get"]
+    ref = op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+    assert ref.rsplit("/",1)[-1] == "InvestigationReport"
+    params = {p["name"]: p for p in op["parameters"]}
+    assert set(params) == {"incident_id","before_seconds","after_seconds","limit"}
+    assert params["before_seconds"]["schema"]["maximum"] == 900
+    assert params["limit"]["schema"]["maximum"] == 100
+    assert params["limit"]["schema"]["minimum"] == 1
+    ds = schema["components"]["schemas"]["DataSufficiency"]["properties"]
+    assert "timeline_truncated" in ds and "telemetry_truncated" in ds
+
+
+def test_investigation_read_performs_no_write_statements(client, store, monkeypatch):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    write_actions = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_DROP_INDEX, sqlite3.SQLITE_ALTER_TABLE, sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_CREATE_INDEX}
+    denied = []
+    def deny_writes(action, arg1, arg2, database, trigger):
+        if action in write_actions:
+            denied.append(f"{action}:{arg1}")
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+    original_connect = IncidentStore._connect
+    @contextmanager
+    def guarded_connect(self):
+        with original_connect(self) as connection:
+            connection.set_authorizer(deny_writes)
+            yield connection
+    monkeypatch.setattr(IncidentStore, "_connect", guarded_connect)
+    response = client.get(f"/api/v1/incidents/{incident_id}/investigation")
+    assert response.status_code == 200, response.text
+    assert denied == []
+
+
+def test_investigation_persistent_state_unchanged(client, store):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    before_hash = _database_content_hash(store.db_path)
+    before_inc = store.get_incident(incident_id)
+    before_events = store.count_incident_events(incident_id)
+    before_alert = store.get_alert("alert-0001")
+    for _ in range(3):
+        assert client.get(f"/api/v1/incidents/{incident_id}/investigation").status_code == 200
+    assert _database_content_hash(store.db_path) == before_hash
+    after_inc = store.get_incident(incident_id)
+    assert (after_inc["version"], after_inc["status"]) == (before_inc["version"], before_inc["status"])
+    assert store.count_incident_events(incident_id) == before_events
+    assert store.get_alert("alert-0001")["status"] == before_alert["status"]
+
+
+def test_investigation_uses_one_store_read(client, store, monkeypatch):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    calls = []
+    original = IncidentStore.get_incident_evidence
+    def counting(self, *args, **kwargs):
+        calls.append(1)
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(IncidentStore, "get_incident_evidence", counting)
+    assert client.get(f"/api/v1/incidents/{incident_id}/investigation").status_code == 200
+    assert len(calls) == 1
+
+
+def test_investigation_unsupported_version_fails_closed_http(client, monkeypatch):
+    incident_id, _ = incident_with_evidence(client, observations=[recent_observation()])
+    original = incident_main.build_evidence_snapshot
+    def bad_builder(bundle, **kwargs):
+        snap = original(bundle, **kwargs)
+        return snap.model_copy(update={"evidence_format_version": 2})
+    monkeypatch.setattr(incident_main, "build_evidence_snapshot", bad_builder)
+    response = client.get(f"/api/v1/incidents/{incident_id}/investigation")
+    assert response.status_code == 500, response.text
+    body = response.json()
+    assert body.get("error_type") == "UnsupportedEvidenceFormatVersion"
+    assert "investigation_sha256" not in body and "findings" not in body
+    assert "Traceback" not in response.text and "SELECT" not in response.text
+
+
+def test_investigation_module_has_no_io_imports():
+    tree = ast.parse((SERVICE_MODULE_DIR / "investigation.py").read_text(encoding="utf-8"))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported.isdisjoint({"subprocess","os","sys","socket","urllib","http","requests","httpx","torch","openai","anthropic"})

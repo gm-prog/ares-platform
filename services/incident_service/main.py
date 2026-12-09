@@ -1088,7 +1088,7 @@ def get_incident_investigation(
     Out-of-range window or limit values are rejected (400) rather than silently
     clamped. Unknown incidents return 404.
     """
-    from .investigation import investigate
+    from .investigation import UnsupportedEvidenceFormatVersion, investigate
 
     bundle = store.get_incident_evidence(
         incident_id,
@@ -1111,8 +1111,26 @@ def get_incident_investigation(
         observation_limit=limit,
     )
 
-    # Run the investigation engine on the exact snapshot
-    return investigate(snapshot)
+    # Run the investigation engine on the exact snapshot. An unsupported
+    # internal evidence format is an internal-contract failure, not a
+    # successful investigation: fail closed with a generic 500 (same shape
+    # family as StoreError handling) and never leak internals.
+    try:
+        return investigate(snapshot)
+    except UnsupportedEvidenceFormatVersion as exc:
+        log_event(
+            logging.ERROR,
+            "investigation_unsupported_evidence_version",
+            incident_id=incident_id,
+            detail=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "detail": "investigation unavailable",
+                "error_type": type(exc).__name__,
+            },
+        ) from exc
 
 
 __all__ = ["app", "build_store", "counters", "log_event", "SERVICE_NAME"]

@@ -16,16 +16,23 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+from pydantic import ValidationError
+
 from services.incident_service.investigation import (
     INVESTIGATION_FORMAT_VERSION,
     MIN_OBSERVATIONS_PER_SIDE,
+    UnsupportedEvidenceFormatVersion,
+    _analyze_joint_pattern,
     investigate,
 )
 from services.incident_service.schemas import (
+    DataSufficiency,
     EvidenceAvailability,
     EvidenceCorrelation,
     EvidenceIncident,
     EvidenceLimitations,
+    EvidenceReference,
     EvidenceSource,
     EvidenceTelemetry,
     EvidenceTelemetryObservation,
@@ -33,6 +40,7 @@ from services.incident_service.schemas import (
     EvidenceTelemetryWindow,
     EvidenceTimeline,
     EvidenceTrigger,
+    Finding,
     IncidentEvidenceSnapshot,
 )
 
@@ -66,6 +74,8 @@ def _make_snapshot(
     correlation_status: str = "valid",
     trigger_observation: EvidenceTelemetryObservation | None = None,
     truncated: bool = False,
+    timeline_truncated: bool = False,
+    evidence_format_version: int = 1,
 ) -> IncidentEvidenceSnapshot:
     """Helper to create a test evidence snapshot."""
     if anchor is None:
@@ -97,8 +107,8 @@ def _make_snapshot(
 
     timeline = EvidenceTimeline(
         events=[],
-        event_count=0,
-        truncated=False,
+        event_count=3 if timeline_truncated else 0,
+        truncated=timeline_truncated,
     )
 
     telemetry = EvidenceTelemetry(
@@ -168,10 +178,12 @@ def _make_snapshot(
             "Logs, traces, topology, deployment history, and runbooks not collected",
         ],
         not_collected=["logs", "traces", "service_topology", "deployment_history", "runbooks"],
+        telemetry_truncated=truncated,
+        timeline_truncated=timeline_truncated,
     )
 
     body = {
-        "evidence_format_version": 1,
+        "evidence_format_version": evidence_format_version,
         "incident": incident.model_dump(),
         "trigger": trigger.model_dump(),
         "timeline": timeline.model_dump(),
@@ -578,3 +590,180 @@ def test_investigation_truncated_telemetry_reported():
 
     assert report.data_sufficiency.telemetry_truncated
     assert "Telemetry window truncated by limit" in report.evidence_gaps
+
+
+# --- Finding A: telemetry truncation fails closed -----------------------------
+
+
+def _minimum_observations(*, increasing: bool = True, stable: bool = False):
+    anchor = datetime(2026, 10, 21, 12, 0, 0, tzinfo=timezone.utc)
+    if stable:
+        before_err, after_err = [5.0, 5.5], [5.2, 5.1]
+        before_lat, after_lat = [100.0, 105.0], [102.0, 103.0]
+    elif increasing:
+        before_err, after_err = [2.0, 3.0], [15.0, 20.0]
+        before_lat, after_lat = [100.0, 110.0], [200.0, 220.0]
+    else:
+        before_err, after_err = [20.0, 15.0], [2.0, 3.0]
+        before_lat, after_lat = [200.0, 210.0], [100.0, 110.0]
+    return anchor, [
+        _make_observation("obs-1", anchor - timedelta(minutes=5), error_rate_pct=before_err[0], avg_latency_ms=before_lat[0]),
+        _make_observation("obs-2", anchor - timedelta(minutes=4), error_rate_pct=before_err[1], avg_latency_ms=before_lat[1]),
+        _make_observation("obs-3", anchor + timedelta(minutes=3), error_rate_pct=after_err[0], avg_latency_ms=after_lat[0]),
+        _make_observation("obs-4", anchor + timedelta(minutes=4), error_rate_pct=after_err[1], avg_latency_ms=after_lat[1]),
+    ]
+
+
+@pytest.mark.parametrize("kwargs", [{"increasing": True}, {"stable": True}])
+def test_truncated_telemetry_blocks_conclusions(kwargs):
+    """Finding A: truncated + minimum counts => insufficient, unknown, no pattern."""
+    anchor, observations = _minimum_observations(**kwargs)
+    report = investigate(_make_snapshot(observations=observations, truncated=True, anchor=anchor))
+    assert report.data_sufficiency.telemetry_truncated is True
+    assert report.data_sufficiency.sufficient_for_comparison is False
+    assert "Telemetry truncation prevents a complete before/after comparison" in " ".join(report.limitations) or any("truncat" in lim.lower() for lim in report.limitations)
+    for rule in ("error-rate-pattern", "latency-pattern", "joint-metric-pattern"):
+        f = next(x for x in report.findings if x.rule_id == rule)
+        assert f.status == "insufficient_evidence", rule
+        assert f.direction == "unknown", rule
+        assert f.status not in ("not_observed", "contradicted")
+    assert report.summary.error_rate_pattern == "unknown"
+    assert report.summary.latency_pattern == "unknown"
+    assert report.summary.joint_pattern == "unknown"
+    assert any("truncat" in lim.lower() for f in report.findings for lim in f.limitations)
+
+
+def test_truncated_hash_deterministic_and_sensitive():
+    anchor, observations = _minimum_observations()
+    snap_t = _make_snapshot(observations=observations, truncated=True, anchor=anchor)
+    assert investigate(snap_t).investigation_sha256 == investigate(snap_t).investigation_sha256
+    snap_f = _make_snapshot(observations=observations, truncated=False, anchor=anchor)
+    assert investigate(snap_t).investigation_sha256 != investigate(snap_f).investigation_sha256
+    # Non-truncated control with minimum observations is evaluable.
+    control = investigate(snap_f)
+    assert control.data_sufficiency.sufficient_for_comparison is True
+    assert next(f for f in control.findings if f.rule_id == "error-rate-pattern").status == "observed"
+
+
+# --- Finding B: timeline truncation surfaced separately ----------------------
+
+
+def test_timeline_truncation_reported_separately():
+    _, observations = _minimum_observations()
+    report = investigate(_make_snapshot(observations=observations, truncated=False, timeline_truncated=True))
+    assert report.data_sufficiency.timeline_truncated is True
+    assert report.data_sufficiency.telemetry_truncated is False
+    assert "Incident timeline truncated by limit" in report.evidence_gaps
+    # Telemetry-only comparison still evaluable.
+    assert next(f for f in report.findings if f.rule_id == "error-rate-pattern").status == "observed"
+
+
+def test_timeline_not_truncated_no_gap_and_hash_sensitive():
+    _, observations = _minimum_observations()
+    a = investigate(_make_snapshot(observations=observations, timeline_truncated=False))
+    b = investigate(_make_snapshot(observations=observations, timeline_truncated=True))
+    assert a.data_sufficiency.timeline_truncated is False
+    assert "Incident timeline truncated by limit" not in a.evidence_gaps
+    assert a.investigation_sha256 != b.investigation_sha256
+    assert a.investigation_sha256 == investigate(_make_snapshot(observations=observations, timeline_truncated=False)).investigation_sha256
+
+
+# --- Finding C: unsupported evidence version fails closed --------------------
+
+
+@pytest.mark.parametrize("version", [2, 0])
+def test_unsupported_evidence_version_rejected(version):
+    snap = _make_snapshot(evidence_format_version=version)
+    with pytest.raises(UnsupportedEvidenceFormatVersion) as exc:
+        investigate(snap)
+    assert str(version) in str(exc.value)
+    assert isinstance(exc.value, ValueError)
+
+
+def test_supported_evidence_version_accepted():
+    assert investigate(_make_snapshot(evidence_format_version=1)).evidence_format_version == 1
+
+
+# --- Finding D: every reference identifies real evidence ---------------------
+
+
+def test_every_reference_has_stable_identifier():
+    _, observations = _minimum_observations()
+    for truncated, tl in [(False, False), (True, False), (False, True)]:
+        report = investigate(_make_snapshot(observations=observations, truncated=truncated, timeline_truncated=tl))
+        for f in report.findings:
+            for ref in list(f.supporting_evidence) + list(f.contradictory_evidence):
+                assert ref.observation_id is not None or ref.event_sequence is not None
+
+
+def test_joint_references_real_deduped_deterministic():
+    _, observations = _minimum_observations()
+    report = investigate(_make_snapshot(observations=observations))
+    joint = next(f for f in report.findings if f.rule_id == "joint-metric-pattern")
+    ids = [r.observation_id for r in joint.supporting_evidence]
+    assert ids  # non-empty, real
+    assert set(ids) == {"obs-1", "obs-2", "obs-3", "obs-4"}
+    assert len(ids) == len(set(ids))  # deduped
+    report2 = investigate(_make_snapshot(observations=observations))
+    joint2 = next(f for f in report2.findings if f.rule_id == "joint-metric-pattern")
+    assert [(r.observation_id, r.role) for r in joint.supporting_evidence] == [(r.observation_id, r.role) for r in joint2.supporting_evidence]
+
+
+def test_insufficient_joint_has_no_placeholder():
+    report = investigate(_make_snapshot(observations=[]))
+    joint = next(f for f in report.findings if f.rule_id == "joint-metric-pattern")
+    assert joint.status == "insufficient_evidence"
+    for ref in joint.supporting_evidence:
+        assert ref.observation_id is not None or ref.event_sequence is not None
+
+
+def test_evidence_reference_schema_requires_identifier():
+    with pytest.raises(ValidationError):
+        EvidenceReference(role="supporting", timestamp=None)
+    assert EvidenceReference(observation_id="obs-1", role="supporting").observation_id == "obs-1"
+    assert EvidenceReference(event_sequence=3, role="context").event_sequence == 3
+
+
+# --- Finding E: joint truth table -------------------------------------------
+
+
+def _component(rule, direction, status="observed"):
+    fid = f"{rule}-v1"
+    return Finding(finding_id=fid, rule_id=rule, rule_version=1, status=status,
+                   title="t", description="d", direction=direction,
+                   supporting_evidence=[EvidenceReference(observation_id="obs-1", role="supporting")])
+
+
+@pytest.mark.parametrize("err,lat,expected,mixed", [
+    ("increasing", "increasing", "increasing", False),
+    ("decreasing", "decreasing", "decreasing", False),
+    ("stable", "stable", "stable", False),
+    ("increasing", "decreasing", "unknown", False),
+    ("decreasing", "increasing", "unknown", False),
+    ("stable", "increasing", "unknown", True),
+    ("stable", "decreasing", "unknown", True),
+    ("increasing", "stable", "unknown", True),
+    ("decreasing", "stable", "unknown", True),
+    ("unknown", "increasing", "unknown", False),
+    ("increasing", "unknown", "unknown", False),
+])
+def test_joint_truth_table(err, lat, expected, mixed):
+    joint = _analyze_joint_pattern(_component("error-rate-pattern", err), _component("latency-pattern", lat))
+    assert joint.direction == expected
+    assert joint.status == "observed"
+    text = (joint.title + " " + joint.description).lower()
+    if mixed:
+        assert "mixed" in text
+        assert err in text and lat in text
+        assert joint.direction != "stable"
+    else:
+        assert "mixed" not in joint.title.lower()
+
+
+def test_joint_insufficient_component_stays_insufficient():
+    joint = _analyze_joint_pattern(_component("error-rate-pattern", "unknown", "insufficient_evidence"), _component("latency-pattern", "increasing"))
+    assert joint.status == "insufficient_evidence"
+    assert joint.direction == "unknown"
+    # also verify DataSufficiency importable/constructible with new field
+    ds = DataSufficiency(observations_before_anchor=2, observations_after_anchor=2, observations_straddling_anchor=0, trigger_observation_present=True, telemetry_truncated=False, timeline_truncated=False, window_before_seconds=300, window_after_seconds=300, minimum_observations_per_side=2, sufficient_for_comparison=True)
+    assert ds.timeline_truncated is False

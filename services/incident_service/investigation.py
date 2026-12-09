@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .schemas import (
+    EVIDENCE_FORMAT_VERSION,
     DataSufficiency,
     EvidenceReference,
     Finding,
@@ -28,6 +29,16 @@ from .schemas import (
     INVESTIGATION_FORMAT_VERSION,
     MIN_OBSERVATIONS_PER_SIDE,
 )
+
+
+class UnsupportedEvidenceFormatVersion(ValueError):
+    """The evidence snapshot's format version is not supported by this engine.
+
+    Raised by :func:`investigate` before any interpretation when
+    ``evidence_format_version`` is not exactly ``EVIDENCE_FORMAT_VERSION``.
+    The engine never coerces, defaults, or reinterprets an unsupported
+    evidence contract; it fails closed.
+    """
 
 
 def _canonical_json(obj: dict[str, Any]) -> str:
@@ -93,6 +104,8 @@ def _analyze_error_rate_pattern(
     after: list[dict[str, Any]],
     straddling: list[dict[str, Any]],
     anchor: datetime,
+    *,
+    telemetry_truncated: bool = False,
 ) -> Finding:
     """Analyze error-rate pattern around the anchor.
 
@@ -172,6 +185,43 @@ def _analyze_error_rate_pattern(
             ],
         )
 
+    # Telemetry truncation fails closed: the returned subset may be an
+    # incomplete prefix of the eligible population, and the Phase 0.25
+    # snapshot carries no per-side omission metadata to prove omitted rows
+    # irrelevant. Partial medians are retained descriptively only.
+    if telemetry_truncated:
+        return Finding(
+            finding_id=finding_id,
+            rule_id=rule_id,
+            rule_version=rule_version,
+            status="insufficient_evidence",
+            title="Error rate pattern cannot be evaluated",
+            description=(
+                "Telemetry was truncated by the requested limit, so the "
+                "returned observations may not represent the complete "
+                "before/after comparison set. No error-rate direction is "
+                "reported. Partial medians below are descriptive measurements "
+                f"over the returned subset only (before median {before_median}, "
+                f"after median {after_median}). first_seen_at is when the alert "
+                "was ingested, not necessarily when the underlying condition began."
+            ),
+            direction="unknown",
+            measurements=FindingMeasurement(
+                before_value=before_median,
+                after_value=after_median,
+                before_count=len(before),
+                after_count=len(after),
+                unit="percent",
+            ),
+            supporting_evidence=supporting,
+            contradictory_evidence=contradictory,
+            limitations=[
+                "Telemetry truncation prevents a complete before/after comparison; omitted observations cannot be proven irrelevant",
+                "Measurements are partial descriptive values over the returned subset only",
+                "first_seen_at is alert ingestion time, not condition start time",
+            ],
+        )
+
     # Compute direction
     if before_median is None or after_median is None:
         direction = "unknown"
@@ -243,6 +293,8 @@ def _analyze_latency_pattern(
     after: list[dict[str, Any]],
     straddling: list[dict[str, Any]],
     anchor: datetime,
+    *,
+    telemetry_truncated: bool = False,
 ) -> Finding:
     """Analyze latency pattern around the anchor.
 
@@ -317,6 +369,41 @@ def _analyze_latency_pattern(
             contradictory_evidence=contradictory,
             limitations=[
                 f"Need at least {MIN_OBSERVATIONS_PER_SIDE} observations per side",
+                "first_seen_at is alert ingestion time, not condition start time",
+            ],
+        )
+
+    # Telemetry truncation fails closed (see error-rate rule): no latency
+    # direction is reported from a possibly incomplete comparison set.
+    if telemetry_truncated:
+        return Finding(
+            finding_id=finding_id,
+            rule_id=rule_id,
+            rule_version=rule_version,
+            status="insufficient_evidence",
+            title="Latency pattern cannot be evaluated",
+            description=(
+                "Telemetry was truncated by the requested limit, so the "
+                "returned observations may not represent the complete "
+                "before/after comparison set. No latency direction is "
+                "reported. Partial medians below are descriptive measurements "
+                f"over the returned subset only (before median {before_median}, "
+                f"after median {after_median}). first_seen_at is when the alert "
+                "was ingested, not necessarily when the underlying condition began."
+            ),
+            direction="unknown",
+            measurements=FindingMeasurement(
+                before_value=before_median,
+                after_value=after_median,
+                before_count=len(before),
+                after_count=len(after),
+                unit="ms",
+            ),
+            supporting_evidence=supporting,
+            contradictory_evidence=contradictory,
+            limitations=[
+                "Telemetry truncation prevents a complete before/after comparison; omitted observations cannot be proven irrelevant",
+                "Measurements are partial descriptive values over the returned subset only",
                 "first_seen_at is alert ingestion time, not condition start time",
             ],
         )
@@ -404,15 +491,14 @@ def _analyze_joint_pattern(
     error_direction = error_rate_finding.direction
     latency_direction = latency_finding.direction
 
-    supporting = []
     contradictory = []
 
-    # Reference the component findings
-    supporting.append(
-        EvidenceReference(
-            role="supporting",
-            timestamp=None,  # Will be filled from evidence
-        )
+    # Joint references are the actual evidence references of the component
+    # findings, deduplicated deterministically. Supporting roles are kept;
+    # context-only references stay context and never support a direction.
+    supporting = _dedupe_references(
+        list(error_rate_finding.supporting_evidence)
+        + list(latency_finding.supporting_evidence)
     )
 
     # Check if either finding has insufficient evidence
@@ -453,10 +539,19 @@ def _analyze_joint_pattern(
             "Both error rate and latency show decreasing patterns after the alert. "
             "This is a descriptive observation, not a causal claim."
         )
+    elif error_direction == "stable" and latency_direction == "stable":
+        direction = "stable"
+        status = "observed"
+        title = "Both error rate and latency stable"
+        description = (
+            "Both error rate and latency are stable around the alert. "
+            "This is a descriptive observation, not a causal claim."
+        )
     elif error_direction in ("increasing", "decreasing") and latency_direction in (
         "increasing",
         "decreasing",
     ):
+        # Both directional but not equal here means opposite directions.
         direction = "unknown"
         status = "observed"
         title = "Error rate and latency moved in opposite directions"
@@ -464,12 +559,24 @@ def _analyze_joint_pattern(
             f"Error rate {error_direction} while latency {latency_direction} after the alert. "
             "This is a descriptive observation, not a causal claim."
         )
-    else:
-        direction = "stable"
+    elif error_direction == "unknown" or latency_direction == "unknown":
+        direction = "unknown"
         status = "observed"
-        title = "Metrics stable or mixed"
+        title = "Joint metric pattern cannot be stated"
         description = (
             f"Error rate: {error_direction}, Latency: {latency_direction}. "
+            "A component direction is unknown, so no joint direction is stated. "
+            "This is a descriptive observation, not a causal claim."
+        )
+    else:
+        # Remaining pairs are mixed: one stable, one directional.
+        direction = "unknown"
+        status = "observed"
+        title = "Mixed metric pattern"
+        description = (
+            f"Mixed pattern: error rate {error_direction} while latency "
+            f"{latency_direction} after the alert; one metric is stable and "
+            "the other is directional, so no single joint direction is stated. "
             "This is a descriptive observation, not a causal claim."
         )
 
@@ -490,6 +597,29 @@ def _analyze_joint_pattern(
     )
 
 
+def _dedupe_references(refs: list[EvidenceReference]) -> list[EvidenceReference]:
+    """Deduplicate evidence references deterministically, preserving order.
+
+    Identity is the stable identifier pair plus role. A ``supporting``
+    reference for an observation wins over a ``context`` reference for the
+    same observation, so context-only evidence is never silently promoted
+    to support, and support is never demoted to context.
+    """
+    seen: list[EvidenceReference] = []
+    positions: dict[tuple[str | None, int | None], int] = {}
+    for ref in refs:
+        if ref.observation_id is None and ref.event_sequence is None:
+            continue  # never emit an empty, unresolvable reference
+        key = (ref.observation_id, ref.event_sequence)
+        existing = positions.get(key)
+        if existing is None:
+            positions[key] = len(seen)
+            seen.append(ref)
+        elif seen[existing].role == "context" and ref.role == "supporting":
+            seen[existing] = ref
+    return seen
+
+
 def _analyze_evidence_sufficiency(
     snapshot: IncidentEvidenceSnapshot,
     before: list[dict[str, Any]],
@@ -504,16 +634,19 @@ def _analyze_evidence_sufficiency(
     observations_after = len(after)
     observations_straddling = len(straddling)
 
+    # Truncation flags (kept separate: timeline incompleteness does not by
+    # itself prove telemetry incompleteness).
+    truncated = snapshot.telemetry.truncated
+    timeline_truncated = snapshot.timeline.truncated
+
     sufficient = (
         observations_before >= MIN_OBSERVATIONS_PER_SIDE
         and observations_after >= MIN_OBSERVATIONS_PER_SIDE
+        and not truncated
     )
 
     # Check trigger observation
     trigger_present = snapshot.telemetry.trigger_observation is not None
-
-    # Check truncation
-    truncated = snapshot.telemetry.truncated
 
     # Identify gaps
     if observations_before < MIN_OBSERVATIONS_PER_SIDE:
@@ -530,6 +663,8 @@ def _analyze_evidence_sufficiency(
         gaps.append("Trigger observation not present in evidence")
     if truncated:
         gaps.append("Telemetry window truncated by limit")
+    if timeline_truncated:
+        gaps.append("Incident timeline truncated by limit")
 
     # Check unavailable modalities
     availability = snapshot.availability
@@ -550,6 +685,7 @@ def _analyze_evidence_sufficiency(
         observations_straddling_anchor=observations_straddling,
         trigger_observation_present=trigger_present,
         telemetry_truncated=truncated,
+        timeline_truncated=timeline_truncated,
         window_before_seconds=snapshot.telemetry.window.before_seconds,
         window_after_seconds=snapshot.telemetry.window.after_seconds,
         minimum_observations_per_side=MIN_OBSERVATIONS_PER_SIDE,
@@ -573,7 +709,19 @@ def investigate(snapshot: IncidentEvidenceSnapshot) -> InvestigationReport:
     The engine never promotes correlation to causation, recommends remediation,
     or fabricates unavailable evidence. All findings are evidence-bounded and
     traceable to named evidence in the snapshot.
+
+    Raises:
+        UnsupportedEvidenceFormatVersion: before any interpretation, when
+            ``snapshot.evidence_format_version`` is not exactly the supported
+            ``EVIDENCE_FORMAT_VERSION`` (1). The version is never coerced,
+            defaulted, or reinterpreted.
     """
+    if snapshot.evidence_format_version != EVIDENCE_FORMAT_VERSION:
+        raise UnsupportedEvidenceFormatVersion(
+            f"unsupported evidence_format_version: {snapshot.evidence_format_version} "
+            f"(supported: {EVIDENCE_FORMAT_VERSION})"
+        )
+
     # Extract anchor and observations
     anchor = snapshot.incident.first_seen_at
     observations = [obs.model_dump() for obs in snapshot.telemetry.observations]
@@ -581,9 +729,16 @@ def investigate(snapshot: IncidentEvidenceSnapshot) -> InvestigationReport:
     # Classify observations
     before, after, straddling = _classify_observations(observations, anchor)
 
-    # Analyze patterns
-    error_rate_finding = _analyze_error_rate_pattern(before, after, straddling, anchor)
-    latency_finding = _analyze_latency_pattern(before, after, straddling, anchor)
+    # Analyze patterns. Telemetry truncation is threaded through so the
+    # metric rules fail closed instead of classifying a possibly incomplete
+    # subset; timeline truncation does not suppress telemetry-only rules.
+    telemetry_truncated = snapshot.telemetry.truncated
+    error_rate_finding = _analyze_error_rate_pattern(
+        before, after, straddling, anchor, telemetry_truncated=telemetry_truncated
+    )
+    latency_finding = _analyze_latency_pattern(
+        before, after, straddling, anchor, telemetry_truncated=telemetry_truncated
+    )
     joint_finding = _analyze_joint_pattern(error_rate_finding, latency_finding)
 
     # Analyze evidence sufficiency
@@ -612,6 +767,15 @@ def investigate(snapshot: IncidentEvidenceSnapshot) -> InvestigationReport:
         "Correlation validates linkage consistency, not truthfulness of measurements",
         "evidence_sha256 is an integrity identifier, not an authenticity signature",
     ]
+
+    if snapshot.telemetry.truncated:
+        limitations.append(
+            "Telemetry truncation prevents a complete before/after comparison; omitted observations cannot be proven irrelevant"
+        )
+    if snapshot.timeline.truncated:
+        limitations.append(
+            "Incident timeline is truncated; claims requiring a complete event history cannot be made"
+        )
 
     # Add correlation-specific limitations
     if snapshot.correlation.status == "invalid":
@@ -652,4 +816,9 @@ def investigate(snapshot: IncidentEvidenceSnapshot) -> InvestigationReport:
     return report
 
 
-__all__ = ["investigate", "INVESTIGATION_FORMAT_VERSION", "MIN_OBSERVATIONS_PER_SIDE"]
+__all__ = [
+    "investigate",
+    "UnsupportedEvidenceFormatVersion",
+    "INVESTIGATION_FORMAT_VERSION",
+    "MIN_OBSERVATIONS_PER_SIDE",
+]
