@@ -74,6 +74,7 @@ from services.incident_service.schemas import (
     IncidentTransitionIn,
     IncidentTransitionOut,
     InvestigationReport,
+    RemediationPlan,
     TelemetryObservationAccepted,
     TelemetryObservationIn,
     TelemetryObservationList,
@@ -1128,6 +1129,78 @@ def get_incident_investigation(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={
                 "detail": "investigation unavailable",
+                "error_type": type(exc).__name__,
+            },
+        ) from exc
+
+
+
+
+@app.get(
+    "/api/v1/incidents/{incident_id}/remediation-plan",
+    response_model=RemediationPlan,
+    tags=["incidents"],
+)
+def get_incident_remediation_plan(
+    incident_id: str,
+    before_seconds: int = Query(default=DEFAULT_EVIDENCE_BEFORE_SECONDS, ge=0, le=MAX_EVIDENCE_WINDOW_SECONDS),
+    after_seconds: int = Query(default=DEFAULT_EVIDENCE_AFTER_SECONDS, ge=0, le=MAX_EVIDENCE_WINDOW_SECONDS),
+    limit: int = Query(default=DEFAULT_EVIDENCE_LIMIT, ge=1, le=MAX_EVIDENCE_LIMIT),
+    store: IncidentStore = Depends(get_store),
+) -> RemediationPlan:
+    """Read-only, bounded remediation plan; no action is selected or executed.
+
+    The route performs exactly one coherent evidence-store read, runs the
+    existing Phase 0.26 investigation over that snapshot, and converts the
+    validated report into manual evidence-gathering and human-review steps.
+    The planner never authorizes service, incident, deployment, or data changes.
+    """
+    from .investigation import UnsupportedEvidenceFormatVersion, investigate
+    from .remediation_planning import (
+        InvalidInvestigationReport,
+        UnsupportedEvidenceFormatVersionForPlanning,
+        UnsupportedInvestigationFormatVersion,
+        plan_remediation,
+    )
+
+    bundle = store.get_incident_evidence(
+        incident_id,
+        before_seconds=before_seconds,
+        after_seconds=after_seconds,
+        observation_limit=limit,
+    )
+    if bundle is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"detail": "unknown incident_id", "incident_id": incident_id},
+        )
+    counters.increment("ares_incident_remediation_plan_reads_total")
+
+    snapshot = build_evidence_snapshot(
+        bundle,
+        before_seconds=before_seconds,
+        after_seconds=after_seconds,
+        observation_limit=limit,
+    )
+    try:
+        investigation = investigate(snapshot)
+        return plan_remediation(investigation)
+    except (
+        UnsupportedEvidenceFormatVersion,
+        UnsupportedEvidenceFormatVersionForPlanning,
+        UnsupportedInvestigationFormatVersion,
+        InvalidInvestigationReport,
+    ) as exc:
+        log_event(
+            logging.ERROR,
+            "remediation_plan_internal_contract_failed",
+            incident_id=incident_id,
+            detail=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "detail": "remediation planning unavailable",
                 "error_type": type(exc).__name__,
             },
         ) from exc
