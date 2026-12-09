@@ -2,3 +2,4 @@
 # never see CRLF line endings.
 .githooks/* text eol=lf
 scripts/install_git_hooks.sh text eol=lf
+scripts/uninstall_git_hooks.sh text eol=lf
