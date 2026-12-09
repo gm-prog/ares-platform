@@ -724,11 +724,11 @@ class RemediationPlanStep(StrictModel):
 class RemediationPlan(StrictModel):
     """Phase 0.27 plan bound to one exact evidence and investigation report."""
 
-    remediation_plan_format_version: int
+    remediation_plan_format_version: Literal[1]
     incident_id: str
-    evidence_format_version: int
+    evidence_format_version: Literal[1]
     evidence_sha256: str
-    investigation_format_version: int
+    investigation_format_version: Literal[1]
     investigation_sha256: str
     status: RemediationPlanStatus
     summary: str
@@ -738,4 +738,4 @@ class RemediationPlan(StrictModel):
     execution_allowed: Literal[False] = False
     steps: list[RemediationPlanStep] = Field(min_length=3, max_length=4)
     limitations: list[str] = Field(min_length=1, max_length=8)
-    remediation_plan_sha256: str | None = None
+    remediation_plan_sha256: str
