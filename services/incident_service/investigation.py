@@ -163,14 +163,29 @@ def _correlation_is_usable_for_investigation(
         return False
     if referenced_observation.service_name != snapshot.incident.service_name:
         return False
-    if correlation.trigger_observation_state not in (
-        TRIGGER_OBSERVATION_IN_WINDOW,
-        TRIGGER_OBSERVATION_OUTSIDE_WINDOW,
-    ):
+    # Temporal membership is part of the correlation contract, not merely a
+    # pair of metadata fields that can agree with each other while both are
+    # wrong. Recompute it from the referenced record and the exact inclusive
+    # bounds used to assemble this evidence snapshot.
+    telemetry_window = snapshot.telemetry.window
+    try:
+        expected_in_window = (
+            telemetry_window.window_start
+            <= referenced_observation.observed_at
+            <= telemetry_window.window_end
+        )
+    except TypeError:
+        # Mixed naive/aware timestamps cannot establish a trustworthy boundary.
         return False
-    return correlation.trigger_observation_in_window is (
-        correlation.trigger_observation_state == TRIGGER_OBSERVATION_IN_WINDOW
+
+    expected_state = (
+        TRIGGER_OBSERVATION_IN_WINDOW
+        if expected_in_window
+        else TRIGGER_OBSERVATION_OUTSIDE_WINDOW
     )
+    if correlation.trigger_observation_in_window is not expected_in_window:
+        return False
+    return correlation.trigger_observation_state == expected_state
 
 
 def _correlation_blocker(snapshot: IncidentEvidenceSnapshot) -> str | None:

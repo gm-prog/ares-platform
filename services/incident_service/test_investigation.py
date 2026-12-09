@@ -871,12 +871,15 @@ def test_correlation_gate_accepts_referenced_same_service_observation():
 
 
 def test_correlation_gate_accepts_referenced_observation_outside_window():
-    """Temporal membership is not service correlation."""
+    """A genuinely out-of-window reference is valid when its metadata agrees."""
     anchor, observations = _minimum_observations()
+    trigger_outside_window = _make_observation(
+        "obs-trigger-outside-window", anchor - timedelta(minutes=6)
+    )
     snapshot = _make_snapshot(
         observations=observations,
         anchor=anchor,
-        trigger_observation=observations[0],
+        trigger_observation=trigger_outside_window,
         correlation_overrides={
             "trigger_observation_in_window": False,
             "trigger_observation_state": "present_outside_window",
@@ -889,6 +892,49 @@ def test_correlation_gate_accepts_referenced_observation_outside_window():
     assert report.data_sufficiency.sufficient_for_comparison is True
     assert _finding(report, "error-rate-pattern").status == "observed"
     assert _finding(report, "joint-metric-pattern").status == "observed"
+
+
+def test_correlation_gate_rejects_in_window_boundary_marked_outside():
+    """The inclusive window_start boundary must be classified as inside."""
+    anchor, observations = _minimum_observations()
+    snapshot = _make_snapshot(
+        observations=observations,
+        anchor=anchor,
+        trigger_observation=observations[0],  # exactly window_start
+        correlation_overrides={
+            "trigger_observation_in_window": False,
+            "trigger_observation_state": "present_outside_window",
+        },
+    )
+
+    assert _correlation_is_usable_for_investigation(snapshot) is False
+    report = investigate(snapshot)
+    assert report.data_sufficiency.correlation_valid_for_investigation is False
+    assert report.data_sufficiency.sufficient_for_comparison is False
+    assert _finding(report, "error-rate-pattern").status == "insufficient_evidence"
+
+
+def test_correlation_gate_rejects_outside_observation_marked_inside():
+    """A matching pair of 'inside' metadata fields cannot override the timestamp."""
+    anchor, observations = _minimum_observations()
+    trigger_outside_window = _make_observation(
+        "obs-trigger-outside-window", anchor - timedelta(minutes=6)
+    )
+    snapshot = _make_snapshot(
+        observations=observations,
+        anchor=anchor,
+        trigger_observation=trigger_outside_window,
+        correlation_overrides={
+            "trigger_observation_in_window": True,
+            "trigger_observation_state": "present_in_window",
+        },
+    )
+
+    assert _correlation_is_usable_for_investigation(snapshot) is False
+    report = investigate(snapshot)
+    assert report.data_sufficiency.correlation_valid_for_investigation is False
+    assert report.data_sufficiency.sufficient_for_comparison is False
+    assert _finding(report, "error-rate-pattern").status == "insufficient_evidence"
 
 
 def test_invalid_correlation_blocks_metric_conclusions():
