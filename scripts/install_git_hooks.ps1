@@ -54,7 +54,11 @@ $dstPreCommit = Join-Path $hooksDir "pre-commit"
 $dstPrePush = Join-Path $hooksDir "pre-push"
 
 # Preflight both destinations. Reject directories, reparse points, symlinks,
-# and differing files rather than following or replacing a user's hook.
+# and differing files rather than following or replacing a user's hook. Record
+# existing ARES hooks so a path created after preflight is never mistaken for
+# an already-installed hook at publication time.
+$existingPreCommit = $false
+$existingPrePush = $false
 foreach ($pair in @(@($srcPreCommit, $dstPreCommit), @($srcPrePush, $dstPrePush))) {
     $source = $pair[0]
     $destination = $pair[1]
@@ -69,6 +73,11 @@ foreach ($pair in @(@($srcPreCommit, $dstPreCommit), @($srcPrePush, $dstPrePush)
             Write-Error "error: existing hook differs from the tracked ARES hook: $destination"
             Write-Error "Refusing to overwrite it. No hooks were installed."
             exit 1
+        }
+        if ($destination -eq $dstPreCommit) {
+            $existingPreCommit = $true
+        } else {
+            $existingPrePush = $true
         }
     }
 }
@@ -98,8 +107,15 @@ try {
     }
 
     # File.Move without overwrite is an atomic same-volume publication and
-    # fails if a destination appeared after preflight.
-    if (-not [System.IO.File]::Exists($dstPreCommit)) {
+    # fails if a destination appeared after preflight. Pre-existing hooks are
+    # revalidated so a replaced file is never treated as ARES-owned.
+    if ($existingPreCommit) {
+        if (-not [System.IO.File]::Exists($dstPreCommit) -or
+            (([System.IO.File]::GetAttributes($dstPreCommit) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or
+            -not (Test-SameFile $srcPreCommit $dstPreCommit)) {
+            throw "pre-commit destination changed after preflight: $dstPreCommit"
+        }
+    } else {
         [System.IO.File]::Move($tempPreCommit, $dstPreCommit)
         [void]$published.Add([pscustomobject]@{ Source = $srcPreCommit; Destination = $dstPreCommit })
     }
@@ -108,8 +124,17 @@ try {
     if ($env:ARES_INSTALL_TEST_FAIL_AFTER_FIRST_PUBLISH -eq "1" -and $published.Count -eq 1) {
         throw "injected test failure after first hook publication"
     }
+    if ($env:ARES_INSTALL_TEST_CREATE_CUSTOM_AFTER_FIRST_PUBLISH -eq "1" -and $published.Count -eq 1) {
+        [System.IO.File]::WriteAllText($dstPrePush, "# custom hook created after preflight")
+    }
 
-    if (-not [System.IO.File]::Exists($dstPrePush)) {
+    if ($existingPrePush) {
+        if (-not [System.IO.File]::Exists($dstPrePush) -or
+            (([System.IO.File]::GetAttributes($dstPrePush) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or
+            -not (Test-SameFile $srcPrePush $dstPrePush)) {
+            throw "pre-push destination changed after preflight: $dstPrePush"
+        }
+    } else {
         [System.IO.File]::Move($tempPrePush, $dstPrePush)
         [void]$published.Add([pscustomobject]@{ Source = $srcPrePush; Destination = $dstPrePush })
     }
