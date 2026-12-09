@@ -40,7 +40,9 @@ dst_pre_push="$hooks_dir/pre-push"
 removed=0
 
 # Uninstall pre-commit if it exists and matches the tracked source.
-if [ -f "$dst_pre_commit" ]; then
+if [ -L "$dst_pre_commit" ]; then
+    echo "Preserved symlink hook: $dst_pre_commit"
+elif [ -f "$dst_pre_commit" ]; then
     if cmp -s "$src_pre_commit" "$dst_pre_commit"; then
         rm -f "$dst_pre_commit"
         removed=1
@@ -53,7 +55,9 @@ else
 fi
 
 # Uninstall pre-push if it exists and matches the tracked source.
-if [ -f "$dst_pre_push" ]; then
+if [ -L "$dst_pre_push" ]; then
+    echo "Preserved symlink hook: $dst_pre_push"
+elif [ -f "$dst_pre_push" ]; then
     if cmp -s "$src_pre_push" "$dst_pre_push"; then
         rm -f "$dst_pre_push"
         removed=1
