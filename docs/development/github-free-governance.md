@@ -39,7 +39,7 @@ meaningfully more CI minutes).
 |---|---|---|
 | GitHub rulesets / protected branches | Server-enforced | **Unavailable** on private GitHub Free |
 | GitHub Actions checks (`lint-and-test`, `build-containers`) | Server-run, advisory | They report; they cannot block a merge that ignores them |
-| `.githooks/pre-commit`, `.githooks/pre-push` | Local, per-clone | Bypassable, absent on machines that never install them |
+| `.githooks/pre-commit`, `.githooks/pre-push` | Local, shared by all linked worktrees | Bypassable, absent on machines that never install them; installed into Git's common hooks directory (`git rev-parse --git-path hooks`), which every linked worktree of the repository shares |
 | PR template + this document | Process | Depend on the human following them |
 
 The local hooks and process rules below exist to make the intended workflow
@@ -71,9 +71,8 @@ governance change; those are separate, explicitly scoped efforts.
 
 ## Installing the local hooks
 
-Hooks are never activated automatically (not by tests, builds, or setup
-scripts). Activate them deliberately, once per repository, from the repository
-root of the checkout you intend to use going forward:
+Hooks are never activated automatically (not by tests, builds, or setup scripts).
+Activate them deliberately, once per repository checkout you intend to use:
 
 Windows (PowerShell, from the repo root):
 
@@ -88,31 +87,55 @@ sh scripts/install_git_hooks.sh
 ```
 
 Both installers verify they run from the repository root and that the hook
-files exist, then set `core.hooksPath` to `.githooks` in **local** scope only
-(never `--global`) and print the resulting configuration. Installation is
-idempotent — running it again changes nothing.
+files exist, then copy the scripts into Git's hooks directory, discovered via
+`git rev-parse --git-path hooks`. Installation is idempotent — running it again
+changes nothing if the hooks are already in place and match the tracked versions.
 
-Configuration scope: `core.hooksPath` is stored in the repository's common
-Git config, so it is shared across linked worktrees of the same repository.
-The relative path `.githooks` resolves from each worktree's root (the hook
-working directory), so changing worktrees does not lose the guardrails, and
-each worktree runs its own tracked `.githooks/` files.
+Linked worktrees — verified empirically (Git 2.49 for Windows; same upstream
+behaviour): without `core.hooksPath`, Git executes hooks from the **common**
+hooks directory (`<main-worktree>/.git/hooks` in a default layout). A hook
+placed only under `.git/worktrees/<name>/hooks` is **never executed**, and a
+marker-hook experiment proved the common-directory hook blocks real commits from
+both the main and the linked worktree. Per-worktree hook isolation is therefore
+impossible without `core.hooksPath`, which this project's installers
+**deliberately refuse to set, unset, or rely on at any config scope**. Installing
+from any worktree of the repository installs the hooks for all of them, and
+uninstalling from any worktree removes them for all of them. That shared
+behaviour is the closest safe fallback without touching `core.hooksPath`:
+the hooks stop work on `main`, but they cannot be scoped to one worktree.
 
-To verify: `git config --local --get core.hooksPath` should print `.githooks`,
-and `git config --local --show-origin --get core.hooksPath` should point at
-that checkout's `.git/config` (or the common dir for linked worktrees).
+Configuration: The installers do NOT set `core.hooksPath` at any scope and they
+refuse to install anything if an effective `core.hooksPath` is already set
+(local, global, or system), because Git would then read hooks from the other
+directory and the copied hooks would be silently inert. They also refuse
+atomically — installing neither hook — if an existing differing hook already
+occupies a destination, preserving the user's custom hook. To proceed in the
+refusal cases, remove the setting or the conflicting file yourself, then
+re-run the installer.
 
-To safely disable/remove while diagnosing a problem:
+To verify hooks are installed:
+- Run `git rev-parse --git-path hooks` in the checkout; with no `core.hooksPath`
+  set it returns the repository's common hooks directory (the main worktree's
+  `.git/hooks`, or an absolute Windows path when run from a linked worktree).
+- The installed hook files will be at that path as `pre-commit` and `pre-push`.
+- No `core.hooksPath` setting is added to any config.
 
-```bash
-git config --local --unset core.hooksPath
+To safely disable/remove while diagnosing a problem, use the uninstallers
+(safe and idempotent; they remove only unchanged ARES-owned copies and
+preserve any modified custom hook):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\\uninstall_git_hooks.ps1
 ```
 
-Removing the setting restores Git's default hook lookup. Treat removal as a
-diagnostic step: re-install (command above) when done; do not normalize running
-with hooks disabled. There is deliberately **no environment-variable bypass**
-in the hooks; the only documented override is unsetting the local config,
-which changes nothing on GitHub's server.
+```bash
+sh scripts/uninstall_git_hooks.sh
+```
+
+There is deliberately **no environment-variable bypass** in the hooks; the only
+documented override is running an uninstaller (or removing the installed hook
+files from the common hooks directory), which restores Git's default hook
+lookup.
 
 ## Hook semantics
 
@@ -128,7 +151,14 @@ which changes nothing on GitHub's server.
 - Line endings: `.gitattributes` pins LF for `.githooks/*` and the POSIX
   installer so Git for Windows' `sh` never sees CRLF.
 
-Behavior is covered by `scripts/test_git_hooks.py`, which runs real pushes in
-temporary repositories (push to `main`, `HEAD:` push to `main`, deletion of
-`main`, new/fast-forward/non-fast-forward feature pushes, commit on `main`,
-commit on a feature branch, detached HEAD, installer idempotence/local scope).
+Behavior is covered by `scripts/test_git_hooks.py`, which runs real pushes and
+commits in temporary repositories (push to `main`, `HEAD:` push to `main`,\ndeletion of `main`, new/fast-forward/non-fast-forward feature pushes, commit on
+`main`, commit on a feature branch, detached HEAD, installer idempotence,
+local/global `core.hooksPath` refusal, atomic destination-collision refusal,
+real linked-worktree behaviour with real commits from both worktrees, safe
+uninstall preserving modified hooks, and — on Windows — real execution of the
+PowerShell installer and uninstaller). Git configuration is fully isolated in
+every test (temporary `HOME` and `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`), so a
+developer-global `core.hooksPath` can never leak into — or be mutated by — the
+suite. A dedicated Windows CI job runs the PowerShell installer/uninstaller
+tests so they actually execute rather than merely being discovered.

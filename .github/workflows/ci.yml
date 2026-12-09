@@ -62,3 +62,25 @@ jobs:
 
       - name: Build incident manager container
         run: docker build -t ares/incident-manager:latest -f services/incident_service/Dockerfile .
+
+  # Runs the hook installer/uninstaller suites under real Windows
+  # PowerShell (and Git for Windows sh). Skipping these on Linux would
+  # leave scripts/install_git_hooks.ps1 and uninstall_git_hooks.ps1
+  # exercised only when a Windows developer happens to run them.
+  hook-governance-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pip pytest
+
+      - name: Run git hook governance tests (Windows PowerShell)
+        run: python -m pytest scripts/test_git_hooks.py -v

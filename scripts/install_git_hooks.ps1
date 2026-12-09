@@ -1,9 +1,14 @@
 # Install ARES local governance hooks for THIS repository checkout only.
-# Sets core.hooksPath in local (.git/config) scope -- never global.
-# Local config is stored in the common Git directory, so it is shared by
-# linked worktrees of this repository; the relative path ".githooks" is
-# resolved from each worktree root (the hook working directory), so every
-# worktree uses its own .githooks/ files. Run from the repository root.
+# Copies hook scripts to Git's hooks directory, discovered via
+# `git rev-parse --git-path hooks`. Does NOT set core.hooksPath, so no
+# shared configuration is created or modified.
+#
+# Important (verified empirically, Git 2.49 for Windows): WITHOUT
+# core.hooksPath, Git executes hooks from the COMMON hooks directory
+# (<common-dir>/hooks). Linked worktrees share that directory; a hooks
+# directory under .git/worktrees/<name>/hooks is never executed.
+# Installation from any worktree therefore takes effect in all of them.
+# Run from the repository root.
 $ErrorActionPreference = "Stop"
 
 $root = (git rev-parse --show-toplevel 2>$null)
@@ -16,24 +21,69 @@ if ((Resolve-Path $PWD.Path).Path -ne (Resolve-Path $root).Path) {
     exit 1
 }
 
-foreach ($hook in @(".githooks/pre-commit", ".githooks/pre-push")) {
-    if (-not (Test-Path $hook)) {
-        Write-Error "error: required hook file is missing: $hook"
+# Check for effective core.hooksPath configuration BEFORE installation.
+$hooks_path = git config --get core.hooksPath 2>$null
+if ($hooks_path) {
+    Write-Error "core.hooksPath is already configured at: $hooks_path"
+    Write-Error "Git would use that directory instead of its default hooks directory."
+    Write-Error "Refusing to install ARES hooks. To proceed, remove the core.hooksPath setting."
+    exit 1
+}
+
+# Determine Git's hooks directory (common hooks directory, shared by
+# linked worktrees); resolve to an absolute path.
+$hooks_dir = git rev-parse --git-path hooks
+if (-not (Test-Path $hooks_dir)) {
+    mkdir $hooks_dir | Out-Null
+}
+$hooks_dir = (Resolve-Path $hooks_dir).Path
+
+# Source hook files must exist before anything is touched.
+$src_pre_commit = Join-Path $root ".githooks/pre-commit"
+$src_pre_push = Join-Path $root ".githooks/pre-push"
+foreach ($src in @($src_pre_commit, $src_pre_push)) {
+    if (-not (Test-Path $src)) {
+        Write-Error "error: required hook file is missing: $src"
         exit 1
     }
 }
 
-# Git for Windows does not need the Unix executable bit, but set it when a
-# POSIX shell is available (e.g. Git Bash) so the same checkout works there.
-$bash = Get-Command bash -ErrorAction SilentlyContinue
-if ($bash) {
-    & $bash.Source -lc "chmod +x .githooks/pre-commit .githooks/pre-push" 2>$null | Out-Null
+$dst_pre_commit = Join-Path $hooks_dir "pre-commit"
+$dst_pre_push = Join-Path $hooks_dir "pre-push"
+
+# Collision preflight for BOTH hooks before copying either: refuse
+# atomically (install neither) if an existing hook differs.
+foreach ($pair in @(@($src_pre_commit, $dst_pre_commit), @($src_pre_push, $dst_pre_push))) {
+    $src, $dst = $pair
+    if (Test-Path $dst) {
+        $src_hash = (Get-FileHash $src).Hash
+        $dst_hash = (Get-FileHash $dst).Hash
+        if ($src_hash -ne $dst_hash) {
+            Write-Error "error: existing hook differs from the tracked ARES hook: $dst"
+            Write-Error "Refusing to overwrite it. No hooks were installed."
+            exit 1
+        }
+    }
 }
 
-git config --local core.hooksPath .githooks
-if ($LASTEXITCODE -ne 0) { Write-Error "error: git config failed."; exit 1 }
+# Idempotence: both destinations already present with identical content.
+if ((Test-Path $dst_pre_commit) -and (Test-Path $dst_pre_push)) {
+    $same = ((Get-FileHash $src_pre_commit).Hash -eq (Get-FileHash $dst_pre_commit).Hash) -and
+            ((Get-FileHash $src_pre_push).Hash -eq (Get-FileHash $dst_pre_push).Hash)
+    if ($same) {
+        Write-Host "ARES governance hooks are already installed (idempotent)."
+        Write-Host "  $dst_pre_commit"
+        Write-Host "  $dst_pre_push"
+        exit 0
+    }
+}
 
-Write-Host "Installed local governance hooks (local scope only):"
-Write-Host "  core.hooksPath = $(git config --local --get core.hooksPath)"
-Write-Host "Scope: $(git config --local --show-origin --get core.hooksPath)"
-Write-Host "To remove: git config --local --unset core.hooksPath"
+# Copy hook scripts to Git's hooks directory.
+cp $src_pre_commit $dst_pre_commit
+cp $src_pre_push $dst_pre_push
+
+Write-Host "Installed ARES governance hooks to Git's hooks directory:"
+Write-Host "  $dst_pre_commit"
+Write-Host "  $dst_pre_push"
+Write-Host "Note: this directory is shared by all linked worktrees of this repository."
+Write-Host "To uninstall: run scripts\uninstall_git_hooks.ps1 from the repository root."
