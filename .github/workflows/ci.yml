@@ -10,6 +10,17 @@ on:
       - main
       - develop
 
+# Least-privilege default for all jobs; no job needs write access.
+permissions:
+  contents: read
+
+# Cancel superseded runs for the same ref only. The event name is part of the
+# group so a pull_request run can never cancel the push run that is the
+# authoritative check for the same commit on main/develop (or vice versa).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest

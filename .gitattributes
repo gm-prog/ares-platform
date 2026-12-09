@@ -1,0 +1,4 @@
+# Shell hooks/scripts must use LF so Git for Windows' sh and POSIX shells
+# never see CRLF line endings.
+.githooks/* text eol=lf
+scripts/install_git_hooks.sh text eol=lf
