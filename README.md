@@ -29,6 +29,8 @@ The anomaly detector listens on port `8001`; the payment target listens on port 
 
 This is a recovered prototype baseline, not a production-ready resilience platform. The anomaly autoencoder has no trained weights, so anomaly accuracy has not been established. Its rolling threshold baseline is in-memory process-local state and resets when the service restarts. Fault injection is application-level simulation, and the React shell is not integrated with the APIs. See the service tests and individual `requirements.txt` files when developing locally.
 
+Repository governance on private GitHub Free (what is and is not server-enforced, the feature-branch → PR → exact-head CI workflow, and the optional local Git hooks) is documented in [`docs/development/github-free-governance.md`](docs/development/github-free-governance.md).
+
 ## Payment telemetry collection and replay
 
 The Phase 0.17 workload report includes MEDIUM−LOW, HIGH−MEDIUM, and HIGH−LOW comparisons using one normal mean per eligible source/run before across-run summarization. To separately audit whether existing Phase 0.15 controlled faults coincided with a change in achieved workload, pass those inputs explicitly with `--fault-telemetry data/telemetry/phase-0.15/**/*.jsonl`; profile aggregates weight each eligible source/run once and are descriptive, not causal estimates.
