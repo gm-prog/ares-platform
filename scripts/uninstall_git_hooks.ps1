@@ -49,7 +49,10 @@ $removed = $false
 
 # Uninstall pre-commit if it exists and matches the tracked source.
 if ((Test-Path $src_pre_commit) -and (Test-Path $dst_pre_commit)) {
-    if (Test-SameFile $src_pre_commit $dst_pre_commit) {
+    $preCommitAttributes = [System.IO.File]::GetAttributes($dst_pre_commit)
+    if (($preCommitAttributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        Write-Host "Preserved symlink/reparse-point pre-commit hook: $dst_pre_commit"
+    } elseif (Test-SameFile $src_pre_commit $dst_pre_commit) {
         Remove-Item $dst_pre_commit -Force
         $removed = $true
         Write-Host "Removed ARES pre-commit hook: $dst_pre_commit"
@@ -64,7 +67,10 @@ if ((Test-Path $src_pre_commit) -and (Test-Path $dst_pre_commit)) {
 
 # Uninstall pre-push if it exists and matches the tracked source.
 if ((Test-Path $src_pre_push) -and (Test-Path $dst_pre_push)) {
-    if (Test-SameFile $src_pre_push $dst_pre_push) {
+    $prePushAttributes = [System.IO.File]::GetAttributes($dst_pre_push)
+    if (($prePushAttributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        Write-Host "Preserved symlink/reparse-point pre-push hook: $dst_pre_push"
+    } elseif (Test-SameFile $src_pre_push $dst_pre_push) {
         Remove-Item $dst_pre_push -Force
         $removed = $true
         Write-Host "Removed ARES pre-push hook: $dst_pre_push"
