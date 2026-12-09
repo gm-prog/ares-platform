@@ -1,7 +1,9 @@
 """Exhaustive transition tests for the three Phase 0.28.1 state models.
 
-The expected behaviour is re-derived in this file from the documented rules
-rather than from the implementation's tables, so the two must agree.
+Every expected transition set and state name here is written out literally from
+the documented Phase 0.28.1 state machine. The implementation's transition
+tables are never imported or used as the oracle: a wrong implementation table
+must fail these tests, so the two must agree independently.
 """
 
 from __future__ import annotations
@@ -10,14 +12,8 @@ from itertools import product
 
 import pytest
 
+from services.incident_service import execution_state as state
 from services.incident_service.execution_state import (
-    EXECUTION_OUTCOMES,
-    EXECUTION_PHASES,
-    PROPOSAL_STATUSES,
-    PROPOSAL_TRANSITIONS,
-    RECONCILIATION_PHASES,
-    RECONCILIATION_RESOLUTIONS,
-    RECONCILIATION_TRANSITIONS,
     InvalidStateTransition,
     validate_attempt_creation_allowed,
     validate_cancellation_allowed,
@@ -30,12 +26,69 @@ from services.incident_service.execution_state import (
     validate_terminal_outcome_immutable,
 )
 
+# ---------------------------------------------------------------------------
+# Independent oracles, transcribed from the documented state machine
+# ---------------------------------------------------------------------------
+
+KNOWN_PROPOSAL_STATUSES: tuple[str, ...] = (
+    "PROPOSED",
+    "AWAITING_APPROVAL",
+    "APPROVED",
+    "BLOCKED",
+    "CANCELLED",
+)
+
+EXPECTED_PROPOSAL_TRANSITIONS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("PROPOSED", "AWAITING_APPROVAL"),
+        ("PROPOSED", "BLOCKED"),
+        ("PROPOSED", "CANCELLED"),
+        ("AWAITING_APPROVAL", "APPROVED"),
+        ("AWAITING_APPROVAL", "BLOCKED"),
+        ("AWAITING_APPROVAL", "CANCELLED"),
+    }
+)
+
+KNOWN_EXECUTION_PHASES: tuple[str, ...] = (
+    "PREFLIGHT",
+    "EXECUTING",
+    "VERIFYING",
+    "TERMINAL",
+)
+KNOWN_EXECUTION_OUTCOMES: tuple[str, ...] = (
+    "SUCCEEDED",
+    "FAILED",
+    "PARTIAL",
+    "BLOCKED",
+    "CANCELLED",
+    "UNKNOWN",
+)
+
+KNOWN_RECONCILIATION_PHASES: tuple[str, ...] = (
+    "PENDING",
+    "IN_PROGRESS",
+    "COMPLETED",
+)
+EXPECTED_RECONCILIATION_TRANSITIONS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("PENDING", "IN_PROGRESS"),
+        ("PENDING", "COMPLETED"),
+        ("IN_PROGRESS", "COMPLETED"),
+    }
+)
+KNOWN_RECONCILIATION_RESOLUTIONS: tuple[str, ...] = (
+    "APPLIED",
+    "NOT_APPLIED",
+    "PARTIAL",
+    "INCONCLUSIVE",
+)
+
 BLOCKING_OUTCOMES = {"BLOCKED", "CANCELLED"}
 VERIFIED_OUTCOMES = {"SUCCEEDED", "FAILED", "PARTIAL"}
 
 
 def expected_proposal_step(before: str, after: str) -> bool:
-    return (before, after) in PROPOSAL_TRANSITIONS
+    return (before, after) in EXPECTED_PROPOSAL_TRANSITIONS
 
 
 def expected_execution_step(
@@ -75,11 +128,28 @@ def expected_execution_step(
 
 
 def expected_reconciliation_step(before: str, after: str) -> bool:
-    return (before, after) in RECONCILIATION_TRANSITIONS
+    return (before, after) in EXPECTED_RECONCILIATION_TRANSITIONS
+
+
+# ---------------------------------------------------------------------------
+# Public state names may be checked, but never as the transition oracle
+# ---------------------------------------------------------------------------
+
+
+def test_public_state_name_constants_match_the_documented_vocabulary() -> None:
+    assert tuple(state.PROPOSAL_STATUSES) == KNOWN_PROPOSAL_STATUSES
+    assert tuple(state.EXECUTION_PHASES) == KNOWN_EXECUTION_PHASES
+    assert tuple(state.EXECUTION_OUTCOMES) == KNOWN_EXECUTION_OUTCOMES
+    assert tuple(state.RECONCILIATION_PHASES) == KNOWN_RECONCILIATION_PHASES
+    assert (
+        tuple(state.RECONCILIATION_RESOLUTIONS)
+        == KNOWN_RECONCILIATION_RESOLUTIONS
+    )
 
 
 @pytest.mark.parametrize(
-    ("before", "after"), list(product(PROPOSAL_STATUSES, PROPOSAL_STATUSES))
+    ("before", "after"),
+    list(product(KNOWN_PROPOSAL_STATUSES, KNOWN_PROPOSAL_STATUSES)),
 )
 def test_proposal_transition_matrix_is_exhaustive(before: str, after: str) -> None:
     if expected_proposal_step(before, after):
@@ -93,7 +163,7 @@ def test_proposal_transition_matrix_is_exhaustive(before: str, after: str) -> No
 
 def test_proposal_terminal_statuses_never_move_again() -> None:
     for terminal in ("APPROVED", "BLOCKED", "CANCELLED"):
-        for after in PROPOSAL_STATUSES:
+        for after in KNOWN_PROPOSAL_STATUSES:
             with pytest.raises(InvalidStateTransition):
                 validate_proposal_transition(
                     status_before=terminal, status_after=after
@@ -104,9 +174,9 @@ def test_proposal_terminal_statuses_never_move_again() -> None:
     ("before", "after", "outcome", "attempt", "reference"),
     list(
         product(
-            EXECUTION_PHASES,
-            EXECUTION_PHASES,
-            [None, *EXECUTION_OUTCOMES],
+            KNOWN_EXECUTION_PHASES,
+            KNOWN_EXECUTION_PHASES,
+            [None, *KNOWN_EXECUTION_OUTCOMES],
             [False, True],
             [False, True],
         )
@@ -195,18 +265,15 @@ def test_blocked_and_cancelled_are_pre_attempt_only() -> None:
 
 def test_every_committed_attempt_goes_through_verification_or_unknown() -> None:
     # From EXECUTING only VERIFYING is reachable, or a terminal UNKNOWN.
-    for after in EXECUTION_PHASES:
-        for outcome in [None, *EXECUTION_OUTCOMES]:
-            allowed = expected_execution_step(
-                "EXECUTING", after, outcome, True, True
-            )
-            if allowed:
-                assert (after, outcome) in {
-                    ("VERIFYING", None),
-                    ("TERMINAL", "UNKNOWN"),
-                }
+    allowed_pairs = {
+        (after, outcome)
+        for after in KNOWN_EXECUTION_PHASES
+        for outcome in [None, *KNOWN_EXECUTION_OUTCOMES]
+        if expected_execution_step("EXECUTING", after, outcome, True, True)
+    }
+    assert allowed_pairs == {("VERIFYING", None), ("TERMINAL", "UNKNOWN")}
     # VERIFYING can classify only from independent observations.
-    for outcome in EXECUTION_OUTCOMES:
+    for outcome in KNOWN_EXECUTION_OUTCOMES:
         allowed = expected_execution_step(
             "VERIFYING", "TERMINAL", outcome, True, True
         )
@@ -244,7 +311,7 @@ def test_unknown_requires_an_attempt_marker() -> None:
 
 
 def test_terminal_phase_and_outcome_are_immutable() -> None:
-    for after in EXECUTION_PHASES:
+    for after in KNOWN_EXECUTION_PHASES:
         for outcome in (None, "UNKNOWN", "SUCCEEDED"):
             with pytest.raises(InvalidStateTransition):
                 validate_execution_transition(
@@ -268,7 +335,9 @@ def test_terminal_phase_and_outcome_are_immutable() -> None:
 
 @pytest.mark.parametrize(
     ("before", "after"),
-    list(product(RECONCILIATION_PHASES, RECONCILIATION_PHASES)),
+    list(
+        product(KNOWN_RECONCILIATION_PHASES, KNOWN_RECONCILIATION_PHASES)
+    ),
 )
 def test_reconciliation_transition_matrix_is_exhaustive(
     before: str, after: str
@@ -284,7 +353,9 @@ def test_reconciliation_transition_matrix_is_exhaustive(
             )
 
 
-@pytest.mark.parametrize("resolution", [*RECONCILIATION_RESOLUTIONS, "SUCCEEDED", ""])
+@pytest.mark.parametrize(
+    "resolution", [*KNOWN_RECONCILIATION_RESOLUTIONS, "SUCCEEDED", ""]
+)
 @pytest.mark.parametrize(
     ("original", "phase"),
     [
@@ -303,7 +374,7 @@ def test_reconciliation_resolution_matrix(
     allowed = (
         original == "UNKNOWN"
         and phase == "COMPLETED"
-        and resolution in RECONCILIATION_RESOLUTIONS
+        and resolution in KNOWN_RECONCILIATION_RESOLUTIONS
     )
     if allowed:
         validate_reconciliation_resolution(
@@ -374,3 +445,21 @@ def test_unknown_state_names_are_rejected() -> None:
         validate_reconciliation_transition(
             phase_before="PENDING", phase_after="EXECUTING"
         )
+
+
+def test_state_machine_tests_never_import_the_implementation_oracle() -> None:
+    # Guards against a future edit that reintroduces a self-referential oracle.
+    import ast
+
+    forbidden = {
+        "PROPOSAL_TRANSITIONS",
+        "RECONCILIATION_TRANSITIONS",
+        "proposal_transition_table",
+        "reconciliation_transition_table",
+    }
+    source = open(__file__, encoding="utf-8").read()
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            imported = {alias.name for alias in node.names}
+            assert not (imported & forbidden), imported & forbidden

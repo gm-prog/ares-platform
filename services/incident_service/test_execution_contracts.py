@@ -29,6 +29,7 @@ from services.incident_service.execution_contracts import (
     ExecutionRecord,
     ExecutionVerification,
     ExpectedPostcondition,
+    INT_BOUND,
     OperationApproval,
     OperationIntent,
     OperationParameters,
@@ -53,6 +54,7 @@ from services.incident_service.execution_contracts import (
     seal_audit_event,
     seal_execution_verification,
     seal_operation_proposal,
+    validate_verification_binds_intent,
     verification_reference_conflicts,
     verification_reference_from,
 )
@@ -266,7 +268,7 @@ def verification(**overrides: Any) -> ExecutionVerification:
         "postcondition_results": (
             PostconditionResult(
                 postcondition_id="post-marker",
-                satisfied=True,
+                status="SATISFIED",
                 observed_value="ok",
             ),
         ),
@@ -348,7 +350,7 @@ def audit_event(**overrides: Any) -> AuditEvent:
         "state_before": "VERIFYING",
         "state_after": "TERMINAL",
         "reason_code": None,
-        "details": {"postcondition_count": 1, "simulated": True},
+        "details": (("postcondition_count", 1), ("simulated", True)),
     }
     payload.update(overrides)
     return seal_audit_event(**payload)
@@ -445,7 +447,7 @@ _CONTRACT_FACTORIES: dict[str, Callable[..., BaseModel]] = {
     ),
     "ObservedTargetState": observed_state,
     "PostconditionResult": lambda **kw: PostconditionResult(
-        **{"postcondition_id": "post", "satisfied": True, **kw}
+        **{"postcondition_id": "post", "status": "SATISFIED", **kw}
     ),
     "VerificationReference": verification_reference,
     "ExecutionVerification": verification,
@@ -721,10 +723,12 @@ def test_approval_must_bind_the_exact_proposal_and_operation_fields() -> None:
     exact = proposal()
     validate_approval_binds_proposal(approval=approval(), proposal=exact)
 
-    with pytest.raises(InvalidStateTransition):
-        validate_approval_binds_proposal(
-            approval=approval(policy_version="0.28.2"), proposal=exact
-        )
+    # Policy version mismatch is now caught by the OperationApproval model
+    # validator (Correction C1); the model rejects it before validation reaches
+    # validate_approval_binds_proposal.
+    with pytest.raises(ValueError, match="approval requires authorization.policy_version"):
+        approval(policy_version="0.28.2")
+
     with pytest.raises(InvalidStateTransition):
         validate_approval_binds_proposal(
             approval=approval(target=target(target_version=9)), proposal=exact
@@ -852,10 +856,14 @@ def test_verification_classification_matrix() -> None:
         "checked_postcondition_ids": ("post-marker", "post-version"),
         "postcondition_results": (
             PostconditionResult(
-                postcondition_id="post-marker", satisfied=True, observed_value="ok"
+                postcondition_id="post-marker",
+                status="SATISFIED",
+                observed_value="ok",
             ),
             PostconditionResult(
-                postcondition_id="post-version", satisfied=False, observed_value=1
+                postcondition_id="post-version",
+                status="NOT_SATISFIED",
+                observed_value=1,
             ),
         ),
     }
@@ -873,7 +881,9 @@ def test_verification_classification_matrix() -> None:
         failed_postcondition_ids=("post-marker",),
         postcondition_results=(
             PostconditionResult(
-                postcondition_id="post-marker", satisfied=False, observed_value="old"
+                postcondition_id="post-marker",
+                status="NOT_SATISFIED",
+                observed_value="old",
             ),
         ),
     )
@@ -885,7 +895,7 @@ def test_verification_classification_matrix() -> None:
         failed_postcondition_ids=(),
         postcondition_results=(
             PostconditionResult(
-                postcondition_id="post-marker", satisfied=False, observed_value=None
+                postcondition_id="post-marker", status="INCONCLUSIVE"
             ),
         ),
         inconclusive_reasons=("target could not be read",),
@@ -900,7 +910,7 @@ def test_verification_classification_matrix() -> None:
             postcondition_results=(
                 PostconditionResult(
                     postcondition_id="post-marker",
-                    satisfied=False,
+                    status="NOT_SATISFIED",
                     observed_value="old",
                 ),
             ),
@@ -913,7 +923,7 @@ def test_verification_classification_matrix() -> None:
             failed_postcondition_ids=("post-marker",),
             postcondition_results=(
                 PostconditionResult(
-                    postcondition_id="post-marker", satisfied=False
+                    postcondition_id="post-marker", status="NOT_SATISFIED"
                 ),
             ),
         )
@@ -933,7 +943,7 @@ def test_verification_classification_matrix() -> None:
             failed_postcondition_ids=(),
             postcondition_results=(
                 PostconditionResult(
-                    postcondition_id="post-marker", satisfied=False
+                    postcondition_id="post-marker", status="INCONCLUSIVE"
                 ),
             ),
         )
@@ -1211,3 +1221,1048 @@ def test_records_are_frozen() -> None:
         approval().policy_version = "0.28.2"
     with pytest.raises(ValidationError):
         attempt_marker().attempt_status = "SUCCEEDED"
+
+
+# ---------------------------------------------------------------------------
+# Correction A: simulation-only environment boundaries
+# ---------------------------------------------------------------------------
+
+
+def test_intent_rejects_non_simulation_targets() -> None:
+    assert intent().target.environment == "simulation"
+    for environment in ("staging", "production"):
+        with pytest.raises(ValidationError):
+            intent(target=target(environment=environment))
+
+
+def test_approval_rejects_non_simulation_targets() -> None:
+    assert approval().target.environment == "simulation"
+    for environment in ("staging", "production"):
+        with pytest.raises(ValidationError):
+            approval(target=target(environment=environment))
+
+
+def _registry_entry_payload() -> dict[str, Any]:
+    return {
+        "operation_id": "simulated.set_marker",
+        "operation_version": 1,
+        "parameters_schema_version": 1,
+        "required_parameters": ("marker_value",),
+        "target_type": "simulated_target",
+        "allowed_environments": ("simulation",),
+        "preconditions": (
+            OperationPrecondition(
+                precondition_id="pre-target-version",
+                field="target_version",
+                expected=1,
+            ),
+        ),
+        "expected_postconditions": (
+            ExpectedPostcondition(
+                postcondition_id="post-marker",
+                field="current_marker",
+                expected="ok",
+            ),
+        ),
+        "verifier_strategy_id": "verifier.simulated.marker",
+        "verifier_strategy_version": 1,
+        "policy_version": "0.28.1",
+        "dispatch_timeout_ms": 5_000,
+        "verification_timeout_ms": 10_000,
+        "material_incident_fields": (
+            "incident_id",
+            "incident_version",
+            "incident_status",
+            "service_name",
+            "environment",
+            "target_id",
+            "target_version",
+            "target_current_marker",
+        ),
+        "required_capabilities": (
+            "operation_dispatcher",
+            "target_reader",
+            "verifier",
+            "audit_appender",
+        ),
+    }
+
+
+def test_registry_rejects_non_simulation_and_duplicate_environments() -> None:
+    from services.incident_service import operation_registry as registry
+
+    exact = registry.OperationRegistryEntry(**_registry_entry_payload())
+    assert exact.allowed_environments == ("simulation",)
+    for environments in (
+        ("staging",),
+        ("production",),
+        ("simulation", "staging"),
+        ("simulation", "production"),
+        ("simulation", "simulation"),
+    ):
+        with pytest.raises(ValidationError):
+            registry.OperationRegistryEntry(
+                **{
+                    **_registry_entry_payload(),
+                    "allowed_environments": environments,
+                }
+            )
+
+
+def test_broad_environment_type_still_supports_read_only_observation() -> None:
+    # The restriction is placed on execution contracts, not on the Environment
+    # vocabulary used by read-only observation and reference records.
+    observed = ObservedTargetState(
+        target_id="sim-target-1",
+        environment="production",
+        target_version=7,
+        observed_at=T0,
+    )
+    assert observed.environment == "production"
+    assert target(environment="production").environment == "production"
+
+
+# ---------------------------------------------------------------------------
+# Correction C: complete approval authorization binding
+# ---------------------------------------------------------------------------
+
+
+def _approval_with_actor(**overrides: Any) -> OperationApproval:
+    actor_context = overrides.pop("actor_context", actor())
+    decided_at = overrides.pop("decided_at", T0)
+    return approval(
+        approver=actor_context,
+        authorization=approval_decision(
+            actor=actor_context, decided_at=decided_at
+        ),
+        **overrides,
+    )
+
+
+def test_approval_requires_exact_policy_version() -> None:
+    assert _approval_with_actor().policy_version == "0.28.1"
+    with pytest.raises(ValidationError, match="policy_version"):
+        _approval_with_actor(policy_version="0.28.2")
+
+
+def test_approval_requires_complete_actor_context_equality() -> None:
+    # Same actor_id, but every other identity-bearing field is compared too.
+    variants = (
+        actor(actor_type="service_principal"),
+        actor(identity_provider="other.provider"),
+        actor(roles=("admin",)),
+        actor(authenticated_at=T0 - timedelta(minutes=1)),
+        actor(authenticated_at=T0, expires_at=T1 + timedelta(minutes=1)),
+    )
+    for variant in variants:
+        assert variant.actor_id == "operator-1"
+        with pytest.raises(ValidationError):
+            approval(authorization=approval_decision(actor=variant))
+
+
+def test_approval_enforces_authenticate_decide_approve_ordering() -> None:
+    late_actor = actor(authenticated_at=T1)
+    with pytest.raises(ValidationError, match="authenticated no later"):
+        _approval_with_actor(actor_context=late_actor)
+    with pytest.raises(ValidationError, match="later than approved_at"):
+        _approval_with_actor(decided_at=T1, approved_at=T0)
+
+
+def test_approval_cannot_outlive_the_approver_actor_context() -> None:
+    expiring = actor(authenticated_at=T0, expires_at=T0 + timedelta(minutes=10))
+    with pytest.raises(ValidationError, match="predate actor expiry"):
+        _approval_with_actor(
+            actor_context=expiring,
+            decided_at=T0 + timedelta(minutes=10),
+            approved_at=T0 + timedelta(minutes=10),
+            expires_at=T0 + timedelta(minutes=11),
+        )
+    with pytest.raises(ValidationError, match="outlive"):
+        _approval_with_actor(
+            actor_context=expiring,
+            expires_at=T0 + timedelta(minutes=20),
+        )
+
+
+def test_approval_with_exact_actor_context_and_window_is_accepted() -> None:
+    sealed = _approval_with_actor()
+    assert sealed.approver == sealed.authorization.actor
+    assert sealed.authorization.decided_at == sealed.approved_at
+    assert sealed.expires_at > sealed.approved_at
+
+
+# ---------------------------------------------------------------------------
+# Correction B: bind verification to the approved intent and observation
+# ---------------------------------------------------------------------------
+
+
+def intent_with_two_postconditions(**overrides: Any) -> OperationIntent:
+    payload: dict[str, Any] = {
+        "expected_postconditions": (
+            ExpectedPostcondition(
+                postcondition_id="post-marker",
+                field="current_marker",
+                expected="ok",
+            ),
+            ExpectedPostcondition(
+                postcondition_id="post-version",
+                field="target_version",
+                expected=2,
+            ),
+        ),
+    }
+    payload.update(overrides)
+    return intent(**payload)
+
+
+def bound_verification(
+    approved: OperationIntent | None = None, **overrides: Any
+) -> ExecutionVerification:
+    approved = intent_with_two_postconditions() if approved is None else approved
+    payload: dict[str, Any] = {
+        "operation_id": approved.operation_id,
+        "operation_version": approved.operation_version,
+        "target": approved.target,
+        "verifier_strategy_id": approved.verifier_strategy_id,
+        "verifier_strategy_version": approved.verifier_strategy_version,
+        "required_postcondition_ids": ("post-marker", "post-version"),
+        "checked_postcondition_ids": ("post-marker", "post-version"),
+        "passed_postcondition_ids": ("post-marker", "post-version"),
+        "failed_postcondition_ids": (),
+        "postcondition_results": (
+            PostconditionResult(
+                postcondition_id="post-marker",
+                status="SATISFIED",
+                observed_value="ok",
+            ),
+            PostconditionResult(
+                postcondition_id="post-version",
+                status="SATISFIED",
+                observed_value=2,
+            ),
+        ),
+        "classification": "SUCCEEDED",
+    }
+    payload.update(overrides)
+    return verification(**payload)
+
+
+def bind(
+    record: ExecutionVerification,
+    approved: OperationIntent | None = None,
+    *,
+    execution_id: str = "execution-1",
+    attempt_id: str = "attempt-1",
+    reference: VerificationReference | None = None,
+) -> None:
+    validate_verification_binds_intent(
+        verification=record,
+        intent=intent_with_two_postconditions() if approved is None else approved,
+        execution_id=execution_id,
+        attempt_id=attempt_id,
+        reference=reference,
+    )
+
+
+def test_verification_binds_to_the_exact_intent_and_observation() -> None:
+    approved = intent_with_two_postconditions()
+    record = bound_verification(approved)
+    # The approved pre-state target_version is 1 while the observed one is 2.
+    assert approved.target.target_version == 1
+    assert record.after_observation.target_version == 2
+    bind(record, approved)
+    bind(record, approved, reference=verification_reference_from(record))
+
+
+def test_binding_rejects_another_execution_or_attempt() -> None:
+    approved = intent_with_two_postconditions()
+    record = bound_verification(approved)
+    with pytest.raises(ValueError, match="another execution"):
+        bind(record, approved, execution_id="execution-2")
+    with pytest.raises(ValueError, match="another attempt"):
+        bind(record, approved, attempt_id="attempt-2")
+
+
+def test_binding_rejects_operation_and_version_drift() -> None:
+    approved = intent_with_two_postconditions()
+    with pytest.raises(ValueError, match="operation_id"):
+        bind(bound_verification(approved, operation_id="simulated.other"), approved)
+    with pytest.raises(ValueError, match="operation_version"):
+        bind(bound_verification(approved, operation_version=2), approved)
+
+
+def test_binding_rejects_target_identity_and_environment_drift() -> None:
+    approved = intent_with_two_postconditions()
+    other_id = target(target_id="sim-target-2")
+    record = bound_verification(
+        approved,
+        target=other_id,
+        before_observation=None,
+        after_observation=observed_state(target_id="sim-target-2"),
+    )
+    with pytest.raises(ValueError, match="target_id"):
+        bind(record, approved)
+
+    staging = target(environment="staging")
+    record = bound_verification(
+        approved,
+        target=staging,
+        before_observation=None,
+        after_observation=observed_state(environment="staging"),
+    )
+    with pytest.raises(ValueError, match="environment"):
+        bind(record, approved)
+
+    record = bound_verification(
+        approved, target=target(target_type="other_target")
+    )
+    with pytest.raises(ValueError, match="target_type"):
+        bind(record, approved)
+
+
+def test_binding_rejects_verifier_strategy_drift() -> None:
+    approved = intent_with_two_postconditions()
+    with pytest.raises(ValueError, match="strategy ID"):
+        bind(
+            bound_verification(approved, verifier_strategy_id="verifier.other"),
+            approved,
+        )
+    with pytest.raises(ValueError, match="strategy version"):
+        bind(
+            bound_verification(approved, verifier_strategy_version=2), approved
+        )
+
+
+def test_binding_rejects_missing_extra_and_duplicate_postcondition_ids() -> None:
+    approved = intent_with_two_postconditions()
+    missing = bound_verification(
+        approved,
+        required_postcondition_ids=("post-marker",),
+        checked_postcondition_ids=("post-marker",),
+        passed_postcondition_ids=("post-marker",),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker",
+                status="SATISFIED",
+                observed_value="ok",
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="approved set"):
+        bind(missing, approved)
+
+    extra = bound_verification(
+        approved,
+        required_postcondition_ids=(
+            "post-marker",
+            "post-version",
+            "post-extra",
+        ),
+        checked_postcondition_ids=("post-marker", "post-version"),
+        classification="UNKNOWN",
+        inconclusive_reasons=("post-extra was not observed",),
+    )
+    with pytest.raises(ValueError, match="approved set"):
+        bind(extra, approved)
+
+    with pytest.raises(ValidationError, match="must be unique"):
+        verification(required_postcondition_ids=("post-marker", "post-marker"))
+
+
+def test_intent_rejects_duplicate_postcondition_ids_as_ambiguous() -> None:
+    duplicate = ExpectedPostcondition(
+        postcondition_id="post-marker", field="current_marker", expected="ok"
+    )
+    with pytest.raises(ValidationError, match="unique"):
+        intent(expected_postconditions=(duplicate, duplicate))
+
+
+def test_binding_rejects_ambiguous_duplicate_postcondition_field() -> None:
+    ambiguous = intent(
+        expected_postconditions=(
+            ExpectedPostcondition(
+                postcondition_id="post-marker-a",
+                field="current_marker",
+                expected="ok",
+            ),
+            ExpectedPostcondition(
+                postcondition_id="post-marker-b",
+                field="current_marker",
+                expected="ok",
+            ),
+        ),
+    )
+    record = bound_verification(
+        ambiguous,
+        required_postcondition_ids=("post-marker-a", "post-marker-b"),
+        checked_postcondition_ids=("post-marker-a", "post-marker-b"),
+        passed_postcondition_ids=("post-marker-a", "post-marker-b"),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker-a",
+                status="SATISFIED",
+                observed_value="ok",
+            ),
+            PostconditionResult(
+                postcondition_id="post-marker-b",
+                status="SATISFIED",
+                observed_value="ok",
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="ambiguous duplicate"):
+        bind(record, ambiguous)
+
+
+def test_binding_rejects_wrong_field_and_expected_mapping() -> None:
+    approved = intent_with_two_postconditions()
+    remapped = intent(
+        expected_postconditions=(
+            ExpectedPostcondition(
+                postcondition_id="post-marker",
+                field="target_version",
+                expected=2,
+            ),
+            ExpectedPostcondition(
+                postcondition_id="post-version",
+                field="current_marker",
+                expected="ok",
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="observed_value contradicts"):
+        bind(bound_verification(remapped), remapped)
+
+    other_expected = intent(
+        expected_postconditions=(
+            ExpectedPostcondition(
+                postcondition_id="post-marker",
+                field="current_marker",
+                expected="different",
+            ),
+            ExpectedPostcondition(
+                postcondition_id="post-version",
+                field="target_version",
+                expected=2,
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="equals comparison"):
+        bind(bound_verification(other_expected), other_expected)
+    assert approved.expected_postconditions != other_expected.expected_postconditions
+
+
+def test_binding_rejects_observed_value_contradicting_observation() -> None:
+    approved = intent_with_two_postconditions()
+    # Status is correct for the actual version (3 != 2) but the claimed value is
+    # the approved one, not what was observed.
+    record = bound_verification(
+        approved,
+        after_observation=observed_state(target_version=3),
+        passed_postcondition_ids=("post-marker",),
+        failed_postcondition_ids=("post-version",),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker",
+                status="SATISFIED",
+                observed_value="ok",
+            ),
+            PostconditionResult(
+                postcondition_id="post-version",
+                status="NOT_SATISFIED",
+                observed_value=2,
+            ),
+        ),
+        classification="PARTIAL",
+    )
+    with pytest.raises(ValueError, match="observed_value contradicts"):
+        bind(record, approved)
+
+    # Same for the marker: a claimed value the observation does not contain.
+    record = bound_verification(
+        approved,
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker",
+                status="SATISFIED",
+                observed_value="other",
+            ),
+            PostconditionResult(
+                postcondition_id="post-version",
+                status="SATISFIED",
+                observed_value=2,
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="observed_value contradicts"):
+        bind(record, approved)
+
+
+def test_binding_rejects_false_classifications() -> None:
+    approved = intent_with_two_postconditions()
+
+    # False SUCCEEDED: every result claims success, but the target holds another
+    # marker. A recomputed hash over that claim is still rejected.
+    false_succeeded = bound_verification(
+        approved, after_observation=observed_state(current_marker="spoofed")
+    )
+    with pytest.raises(ValueError, match="equals comparison"):
+        bind(false_succeeded, approved)
+
+    # False FAILED: the observation actually matches the approved expectation.
+    false_failed = bound_verification(
+        approved,
+        passed_postcondition_ids=(),
+        failed_postcondition_ids=("post-marker", "post-version"),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker",
+                status="NOT_SATISFIED",
+                observed_value="ok",
+            ),
+            PostconditionResult(
+                postcondition_id="post-version",
+                status="NOT_SATISFIED",
+                observed_value=2,
+            ),
+        ),
+        classification="FAILED",
+    )
+    with pytest.raises(ValueError, match="equals comparison"):
+        bind(false_failed, approved)
+
+    # False PARTIAL: both postconditions hold, so nothing failed.
+    false_partial = bound_verification(
+        approved,
+        passed_postcondition_ids=("post-marker",),
+        failed_postcondition_ids=("post-version",),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker",
+                status="SATISFIED",
+                observed_value="ok",
+            ),
+            PostconditionResult(
+                postcondition_id="post-version",
+                status="NOT_SATISFIED",
+                observed_value=2,
+            ),
+        ),
+        classification="PARTIAL",
+    )
+    with pytest.raises(ValueError, match="equals comparison"):
+        bind(false_partial, approved)
+
+
+def test_binding_accepts_a_real_mixed_partial() -> None:
+    approved = intent_with_two_postconditions()
+    record = bound_verification(
+        approved,
+        after_observation=observed_state(target_version=3),
+        passed_postcondition_ids=("post-marker",),
+        failed_postcondition_ids=("post-version",),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker",
+                status="SATISFIED",
+                observed_value="ok",
+            ),
+            PostconditionResult(
+                postcondition_id="post-version",
+                status="NOT_SATISFIED",
+                observed_value=3,
+            ),
+        ),
+        classification="PARTIAL",
+    )
+    bind(record, approved)
+
+
+def test_inconclusive_reads_are_unknown_not_false_failures() -> None:
+    approved = intent_with_two_postconditions()
+    target_unreadable = bound_verification(
+        approved,
+        after_observation=observed_state(
+            target_version=None, target_version_readable=False
+        ),
+        passed_postcondition_ids=("post-marker",),
+        failed_postcondition_ids=(),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker",
+                status="SATISFIED",
+                observed_value="ok",
+            ),
+            PostconditionResult(
+                postcondition_id="post-version", status="INCONCLUSIVE"
+            ),
+        ),
+        classification="UNKNOWN",
+        inconclusive_reasons=("target version could not be read",),
+    )
+    bind(target_unreadable, approved)
+
+    marker_unreadable = bound_verification(
+        approved,
+        after_observation=observed_state(
+            current_marker=None, current_marker_readable=False
+        ),
+        passed_postcondition_ids=("post-version",),
+        failed_postcondition_ids=(),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker", status="INCONCLUSIVE"
+            ),
+            PostconditionResult(
+                postcondition_id="post-version",
+                status="SATISFIED",
+                observed_value=2,
+            ),
+        ),
+        classification="UNKNOWN",
+        inconclusive_reasons=("target marker could not be read",),
+    )
+    bind(marker_unreadable, approved)
+
+
+def test_an_unreadable_field_cannot_be_reported_as_a_known_failure() -> None:
+    approved = intent_with_two_postconditions()
+    record = bound_verification(
+        approved,
+        after_observation=observed_state(
+            target_version=None, target_version_readable=False
+        ),
+        passed_postcondition_ids=("post-marker",),
+        failed_postcondition_ids=("post-version",),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker",
+                status="SATISFIED",
+                observed_value="ok",
+            ),
+            PostconditionResult(
+                postcondition_id="post-version",
+                status="NOT_SATISFIED",
+            ),
+        ),
+        classification="PARTIAL",
+    )
+    with pytest.raises(ValueError, match="INCONCLUSIVE"):
+        bind(record, approved)
+
+
+def test_known_absent_marker_is_a_real_result_not_inconclusive() -> None:
+    approved = intent_with_two_postconditions()
+    record = bound_verification(
+        approved,
+        after_observation=observed_state(current_marker=None),
+        passed_postcondition_ids=("post-version",),
+        failed_postcondition_ids=("post-marker",),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker",
+                status="NOT_SATISFIED",
+                observed_value=None,
+            ),
+            PostconditionResult(
+                postcondition_id="post-version",
+                status="SATISFIED",
+                observed_value=2,
+            ),
+        ),
+        classification="PARTIAL",
+    )
+    bind(record, approved)
+
+    # The same readable-but-absent marker cannot be called inconclusive.
+    mislabeled = bound_verification(
+        approved,
+        after_observation=observed_state(current_marker=None),
+        passed_postcondition_ids=("post-version",),
+        failed_postcondition_ids=(),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker", status="INCONCLUSIVE"
+            ),
+            PostconditionResult(
+                postcondition_id="post-version",
+                status="SATISFIED",
+                observed_value=2,
+            ),
+        ),
+        classification="UNKNOWN",
+        inconclusive_reasons=("marker absent",),
+    )
+    with pytest.raises(ValueError, match="equals comparison"):
+        bind(mislabeled, approved)
+
+
+def test_binding_enforces_the_reference_derived_from_the_verification() -> None:
+    approved = intent_with_two_postconditions()
+    record = bound_verification(approved)
+    bind(record, approved, reference=verification_reference_from(record))
+    with pytest.raises(ValueError, match="reference"):
+        bind(
+            record,
+            approved,
+            reference=verification_reference(
+                record, verification_sha256="0" * 64
+            ),
+        )
+    with pytest.raises(ValueError, match="reference"):
+        bind(
+            record,
+            approved,
+            reference=verification_reference(record, classification="PARTIAL"),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Correction D: UNKNOWN must not carry contradictory verification evidence
+# ---------------------------------------------------------------------------
+
+
+def unknown_verification() -> ExecutionVerification:
+    return verification(
+        classification="UNKNOWN",
+        passed_postcondition_ids=(),
+        failed_postcondition_ids=(),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker", status="INCONCLUSIVE"
+            ),
+        ),
+        inconclusive_reasons=("target could not be read",),
+    )
+
+
+def terminal_execution(**overrides: Any) -> ExecutionRecord:
+    payload: dict[str, Any] = {
+        "phase": "TERMINAL",
+        "execution_version": 4,
+        "updated_at": T1,
+    }
+    payload.update(overrides)
+    return execution_record(**payload)
+
+
+UNKNOWN_OUTCOME_FACTORIES = (
+    ("outcome_record", outcome_record),
+    ("execution_record", terminal_execution),
+)
+
+
+@pytest.mark.parametrize("name,factory", UNKNOWN_OUTCOME_FACTORIES)
+@pytest.mark.parametrize(
+    "outcome,reference_factory",
+    [
+        ("SUCCEEDED", verification_reference),
+        ("FAILED", verification_reference),
+        ("PARTIAL", verification_reference),
+    ],
+)
+def test_unknown_outcome_rejects_a_verified_reference(
+    name: str,
+    factory: Callable[..., Any],
+    outcome: str,
+    reference_factory: Callable[..., Any],
+) -> None:
+    reference = reference_factory(classification=outcome)
+    assert reference.classification == outcome
+    with pytest.raises(ValidationError, match="classified"):
+        factory(
+            outcome="UNKNOWN",
+            attempt_id="attempt-1",
+            verification_reference=reference,
+        )
+
+
+@pytest.mark.parametrize("name,factory", UNKNOWN_OUTCOME_FACTORIES)
+def test_unknown_outcome_accepts_only_matching_unknown_evidence(
+    name: str, factory: Callable[..., Any]
+) -> None:
+    no_reference = factory(
+        outcome="UNKNOWN", attempt_id="attempt-1", verification_reference=None
+    )
+    assert no_reference.outcome == "UNKNOWN"
+
+    matching = factory(
+        outcome="UNKNOWN",
+        attempt_id="attempt-1",
+        verification_reference=verification_reference_from(
+            unknown_verification()
+        ),
+    )
+    assert matching.verification_reference is not None
+    assert matching.verification_reference.classification == "UNKNOWN"
+
+
+def test_unknown_outcome_rejects_reference_for_another_execution() -> None:
+    reference = verification_reference(
+        unknown_verification(), execution_id="execution-2"
+    )
+    with pytest.raises(ValidationError, match="another execution"):
+        outcome_record(
+            outcome="UNKNOWN",
+            attempt_id="attempt-1",
+            verification_reference=reference,
+        )
+
+
+def test_unknown_outcome_rejects_reference_for_another_attempt() -> None:
+    reference = verification_reference(
+        unknown_verification(), attempt_id="attempt-2"
+    )
+    with pytest.raises(ValidationError, match="another attempt"):
+        terminal_execution(
+            outcome="UNKNOWN",
+            attempt_id="attempt-1",
+            verification_reference=reference,
+        )
+
+
+@pytest.mark.parametrize("name,factory", UNKNOWN_OUTCOME_FACTORIES)
+def test_unknown_outcome_still_requires_a_committed_attempt(
+    name: str, factory: Callable[..., Any]
+) -> None:
+    with pytest.raises(ValidationError, match="attempt marker"):
+        factory(outcome="UNKNOWN", attempt_id=None, verification_reference=None)
+
+
+@pytest.mark.parametrize("name,factory", UNKNOWN_OUTCOME_FACTORIES)
+def test_unknown_outcome_cannot_be_rewritten(
+    name: str, factory: Callable[..., Any]
+) -> None:
+    record = factory(
+        outcome="UNKNOWN", attempt_id="attempt-1", verification_reference=None
+    )
+    with pytest.raises(ValidationError):
+        record.outcome = "SUCCEEDED"
+    tampered = _model_kwargs(record)
+    tampered["outcome"] = "SUCCEEDED"
+    with pytest.raises(ValidationError):
+        type(record)(**tampered)
+
+
+# ---------------------------------------------------------------------------
+# Correction E: deeply immutable audit details
+# ---------------------------------------------------------------------------
+
+
+def test_audit_details_are_a_sorted_immutable_tuple() -> None:
+    event = audit_event(details={"b_second": 2, "a_first": 1})
+    assert event.details == (("a_first", 1), ("b_second", 2))
+    assert isinstance(event.details, tuple)
+    with pytest.raises(TypeError):
+        event.details[0] = ("a_first", 2)
+    with pytest.raises(ValidationError):
+        event.event_sha256 = "0" * 64
+
+
+def test_audit_details_accept_tuple_input_and_sort_deterministically() -> None:
+    event = audit_event(details=(("b_second", 2), ("a_first", 1)))
+    assert event.details == (("a_first", 1), ("b_second", 2))
+
+
+def test_audit_details_reject_duplicate_and_malformed_entries() -> None:
+    for details in (
+        (("a_first", 1), ("a_first", 2)),
+        (("a_first",),),
+        (("a_first", 1, 2),),
+        (("a_first", 1), "b_second"),
+        (("a_first", 1), (2, 2)),
+    ):
+        # The sealing path normalizes details before Pydantic runs, so a
+        # malformed sequence is a plain fail-closed ValueError.
+        with pytest.raises(ValueError):
+            audit_event(details=details)
+
+
+def test_audit_detail_keys_are_validated_not_silently_normalized() -> None:
+    for key in ("BadKey", "bad key", "bad-key", "cl\u00e9", "", "9leading"):
+        with pytest.raises(ValidationError):
+            audit_event(details={key: 1})
+    for key in ("token", "api_key", "authorization_header", "password"):
+        with pytest.raises(ValidationError):
+            audit_event(details={key: 1})
+
+
+def test_audit_detail_values_reject_nested_structures() -> None:
+    for value in (["nested"], {"nested": 1}, None):
+        with pytest.raises(ValidationError):
+            audit_event(details={"note": value})
+    # Binary floating point is not canonicalizable for any sealed contract.
+    with pytest.raises(ValueError):
+        audit_event(details={"note": 1.5})
+
+
+def test_audit_detail_hash_is_order_independent_and_content_sensitive() -> None:
+    first = audit_event(details={"a_first": 1, "b_second": True})
+    second = audit_event(details={"b_second": True, "a_first": 1})
+    assert first.event_sha256 == second.event_sha256
+    changed = audit_event(details={"a_first": 2, "b_second": True})
+    assert changed.event_sha256 != first.event_sha256
+
+
+def test_audit_hash_check_runs_for_empty_and_non_empty_details() -> None:
+    for details in ({}, {"a_first": 1}):
+        event = audit_event(details=details)
+        assert len(event.event_sha256) == 64
+        tampered = _model_kwargs(event)
+        tampered["event_sha256"] = "0" * 64
+        with pytest.raises(ValidationError):
+            AuditEvent(**tampered)
+
+
+# ---------------------------------------------------------------------------
+# Correction 8.2: target version belongs in the execution idempotency key
+# ---------------------------------------------------------------------------
+
+
+def test_execution_idempotency_key_includes_target_version() -> None:
+    base = idempotency_key()
+    bumped = idempotency_key(target=target(target_version=2))
+    assert base.key_sha256 != bumped.key_sha256
+    assert base.key_sha256 == idempotency_key().key_sha256
+
+
+def test_execution_idempotency_key_covers_every_immutable_intent_field() -> None:
+    base = idempotency_key()
+    variants = (
+        idempotency_key(execution_id="execution-2"),
+        idempotency_key(approval_id="approval-2"),
+        idempotency_key(operation_id="simulated.other"),
+        idempotency_key(operation_version=2),
+        idempotency_key(target=target(target_type="other_target")),
+        idempotency_key(target=target(target_id="sim-target-2")),
+        idempotency_key(target=target(environment="staging")),
+        idempotency_key(target=target(target_version=2)),
+        idempotency_key(
+            canonical_parameters_sha256=compute_parameters_sha256(
+                parameters(values={"marker_value": "different"})
+            )
+        ),
+    )
+    digests = {variant.key_sha256 for variant in variants}
+    assert base.key_sha256 not in digests
+    assert len(digests) == len(variants)
+
+
+def test_execution_idempotency_helper_takes_no_attempt_metadata() -> None:
+    import inspect
+
+    from services.incident_service.execution_contracts import (
+        execution_idempotency_key_sha256,
+    )
+
+    parameters = set(inspect.signature(execution_idempotency_key_sha256).parameters)
+    assert parameters == {
+        "execution_id",
+        "approval_id",
+        "operation_id",
+        "operation_version",
+        "target",
+        "canonical_parameters_sha256",
+    }
+    for forbidden in (
+        "attempt_id",
+        "lease_id",
+        "worker_id",
+        "retry_count",
+        "attempted_at",
+    ):
+        assert forbidden not in parameters
+
+
+# ---------------------------------------------------------------------------
+# Correction 8.3: typed audit provenance
+# ---------------------------------------------------------------------------
+
+
+def test_audit_provenance_fields_accept_valid_typed_values() -> None:
+    event = audit_event(
+        operation_id="simulated.set_marker",
+        operation_version=1,
+        verifier_strategy_id="verifier.simulated.marker",
+        verifier_strategy_version=1,
+        source_snapshot_id="snapshot-1",
+        source_snapshot_sha256="d" * 64,
+        source_digests=digests(),
+        fencing_token=3,
+        request_idempotency_key_sha256="1" * 64,
+        execution_idempotency_key_sha256="2" * 64,
+    )
+    assert event.fencing_token == 3
+    assert event.operation_version == 1
+    assert event.source_digests is not None
+
+
+def test_audit_fencing_token_is_bounded_and_typed() -> None:
+    for token in (-1, INT_BOUND + 1):
+        with pytest.raises(ValidationError):
+            audit_event(fencing_token=token)
+    with pytest.raises(ValidationError):
+        audit_event(fencing_token="3")
+    with pytest.raises(ValidationError):
+        audit_event(fencing_token=3, execution_id=None)
+
+
+def test_audit_provenance_digest_fields_reject_raw_values() -> None:
+    for field_name in (
+        "source_snapshot_sha256",
+        "request_idempotency_key_sha256",
+        "execution_idempotency_key_sha256",
+    ):
+        with pytest.raises(ValidationError):
+            audit_event(
+                source_snapshot_id="snapshot-1",
+                **{field_name: "raw-client-key"},
+            )
+        with pytest.raises(ValidationError):
+            audit_event(
+                source_snapshot_id="snapshot-1",
+                **{field_name: "G" * 64},
+            )
+
+
+def test_audit_provenance_pairs_must_be_complete() -> None:
+    with pytest.raises(ValidationError, match="appear together"):
+        audit_event(operation_id="simulated.set_marker")
+    with pytest.raises(ValidationError, match="appear together"):
+        audit_event(operation_version=1)
+    with pytest.raises(ValidationError, match="appear together"):
+        audit_event(verifier_strategy_id="verifier.simulated.marker")
+    with pytest.raises(ValidationError, match="appear together"):
+        audit_event(verifier_strategy_version=1)
+    with pytest.raises(ValidationError, match="appear together"):
+        audit_event(source_snapshot_id="snapshot-1")
+    with pytest.raises(ValidationError, match="appear together"):
+        audit_event(source_snapshot_sha256="d" * 64)
+    with pytest.raises(ValidationError, match="require a source snapshot"):
+        audit_event(source_digests=digests())
+
+
+def test_audit_event_hash_covers_every_new_provenance_field() -> None:
+    base = audit_event()
+    variants = (
+        audit_event(operation_id="simulated.set_marker", operation_version=1),
+        audit_event(
+            verifier_strategy_id="verifier.simulated.marker",
+            verifier_strategy_version=1,
+        ),
+        audit_event(
+            source_snapshot_id="snapshot-1",
+            source_snapshot_sha256="d" * 64,
+        ),
+        audit_event(
+            source_snapshot_id="snapshot-1",
+            source_snapshot_sha256="d" * 64,
+            source_digests=digests(),
+        ),
+        audit_event(fencing_token=1),
+        audit_event(request_idempotency_key_sha256="1" * 64),
+        audit_event(execution_idempotency_key_sha256="2" * 64),
+    )
+    observed = {variant.event_sha256 for variant in variants}
+    assert base.event_sha256 not in observed
+    assert len(observed) == len(variants)

@@ -11,8 +11,9 @@ Trust boundaries encoded here:
 * a source-snapshot reference is produced by ARES (``hashes_computed_by`` is
   fixed to ``"server"``); a client hash is only a *claim* to compare
   (``claim_source`` is fixed to ``"client"``) and never authoritative;
-* actor identity comes from :class:`ActorContext` supplied by a trusted
-  identity provider, never from a request field;
+* actor identity is *claimed* by :class:`ActorContext`. The model is data, not
+  proof: a future coordinator must resolve it through a trusted server-side
+  identity provider and must never treat client JSON as authenticated;
 * an approval binds one reserved execution ID and the complete immutable
   operation intent, including exact policy and verifier versions;
 * a terminal execution outcome is immutable, and reconciliation is a separate
@@ -192,6 +193,9 @@ PreconditionField = Literal[
     "incident_status",
 ]
 PostconditionField = Literal["target_version", "current_marker"]
+#: Tri-state per-postcondition outcome. ``INCONCLUSIVE`` is a distinct state:
+#: an unreadable observation is never recorded as a known false comparison.
+PostconditionStatus = Literal["SATISFIED", "NOT_SATISFIED", "INCONCLUSIVE"]
 CapabilityName = Literal[
     "identity_provider",
     "operation_dispatcher",
@@ -348,6 +352,13 @@ AuditDetailValue = Annotated[
 ] | StrictBool | Annotated[
     str,
     StringConstraints(strict=True, min_length=1, max_length=MAX_AUDIT_DETAIL_LENGTH),
+]
+#: Bounded lowercase ASCII audit detail key; validated, never silently rewritten.
+AuditDetailKey = Annotated[
+    str,
+    StringConstraints(
+        strict=True, min_length=1, max_length=MAX_PARAMETER_NAME_LENGTH
+    ),
 ]
 
 
@@ -511,11 +522,21 @@ def hash_claim_conflicts(
 
 
 class ActorContext(ImmutableContract):
-    """A trusted actor, supplied by an identity provider, never by a request.
+    """A trusted actor *record*, supplied by a server-side identity provider.
 
-    ``authenticated`` and ``identity_source`` are fixed: an unauthenticated or
-    self-asserted context cannot be represented. A test-only provider may
-    construct ``actor_type="test_identity"`` in an isolated harness.
+    This model is data, not proof. ``authenticated=True`` and
+    ``identity_source="trusted_identity_provider"`` are validated contract
+    fields, not evidence that a trusted provider created the object. Pydantic
+    validation and ``frozen=True`` do not authenticate a caller and cannot turn
+    client-controlled JSON into trusted identity.
+
+    A future coordinator may accept an ``ActorContext`` only from a trusted,
+    server-side ``IdentityProvider`` implementation, constructed after its own
+    authentication and authorization checks. Untrusted request JSON must never
+    be deserialized directly into a privileged ``ActorContext`` and trusted.
+    Phase 0.28.1 defines this contract only and contains no ``IdentityProvider``
+    implementation. A test-only provider may construct
+    ``actor_type="test_identity"`` in an isolated harness.
     """
 
     actor_id: Identifier
@@ -655,6 +676,10 @@ class OperationIntent(ImmutableContract):
 
     ``parameters_sha256`` is verified against the canonical parameters body, so
     the intent cannot carry a digest that disagrees with its own parameters.
+    ``execution_profile`` is fixed to ``"simulation_only"`` and is an enforced
+    invariant, not a convention: the intent target must be ``"simulation"``.
+    The broad :data:`Environment` type stays available for read-only
+    observation and reference contracts.
     """
 
     operation_id: OperationId
@@ -698,6 +723,13 @@ class OperationIntent(ImmutableContract):
             self.material_incident_fields
         ):
             raise ValueError("material incident fields must be unique")
+        # Enforced Phase 0.28 invariant: a simulation-only profile can never
+        # describe a staging or production target.
+        if self.target.environment != "simulation":
+            raise ValueError(
+                "a simulation_only operation intent must target "
+                f"environment='simulation', not {self.target.environment!r}"
+            )
         return self
 
 
@@ -787,7 +819,11 @@ class OperationApproval(ImmutableContract):
 
     The approval reserves exactly one execution ID at creation and binds every
     operation-defining field, the source hashes, the verifier and policy
-    versions, the approving identity, and its validity window.
+    versions, the approving identity, and its validity window. Its model
+    validator enforces the complete authorization binding: exact policy
+    version, full actor-context equality, timestamp ordering, and a simulation
+    target. An approval therefore cannot represent authorization for a real
+    environment even before any cross-record helper runs.
     """
 
     approval_id: Identifier
@@ -819,8 +855,51 @@ class OperationApproval(ImmutableContract):
             raise ValueError("approval requires an APPROVAL_AUTHORIZATION decision")
         if not self.authorization.allowed:
             raise ValueError("approval requires an allowed authorization decision")
-        if self.authorization.actor.actor_id != self.approver.actor_id:
-            raise ValueError("authorization actor must match the approver")
+        # Exact policy version: a decision taken under another policy version
+        # never authorizes this approval.
+        if self.authorization.policy_version != self.policy_version:
+            raise ValueError(
+                "approval requires authorization.policy_version == "
+                f"approval.policy_version ({self.authorization.policy_version!r} "
+                f"!= {self.policy_version!r})"
+            )
+        # Complete actor-context equality, not just actor_id: identity provider,
+        # actor type, roles, authentication timestamp, and expiry must all agree.
+        if self.authorization.actor != self.approver:
+            raise ValueError(
+                "approval requires the authorization actor context to equal the "
+                "approver context across every identity-bearing field"
+            )
+        # Timestamp ordering: authenticate -> decide -> approve.
+        if self.authorization.decided_at < self.authorization.actor.authenticated_at:
+            raise ValueError(
+                "the actor must have authenticated no later than the "
+                "authorization decision"
+            )
+        if self.authorization.decided_at > self.approved_at:
+            raise ValueError(
+                "the authorization decision must not be later than approved_at"
+            )
+        # An actor context that has expired cannot approve or stay approval-valid.
+        actor_expiry = self.approver.expires_at
+        if actor_expiry is not None:
+            if self.authorization.decided_at >= actor_expiry:
+                raise ValueError(
+                    "the authorization decision must predate actor expiry"
+                )
+            if self.approved_at >= actor_expiry:
+                raise ValueError("the approval must predate actor expiry")
+            if self.expires_at > actor_expiry:
+                raise ValueError(
+                    "the approval must not outlive the approver's actor context"
+                )
+        # Enforced Phase 0.28 invariant: an approval can never authorize a real
+        # environment, independently of any later proposal-binding helper.
+        if self.target.environment != "simulation":
+            raise ValueError(
+                "a simulation_only approval must bind a simulation target, "
+                f"not {self.target.environment!r}"
+            )
         return self
 
 
@@ -914,20 +993,52 @@ class ExecutionAttempt(ImmutableContract):
 
 
 class ObservedTargetState(ImmutableContract):
-    """Independent target observation bound to target identity and version."""
+    """Independent target observation bound to target identity and version.
+
+    ``target_version_readable`` and ``current_marker_readable`` distinguish a
+    value that is genuinely absent from one the reader could not obtain. An
+    unreadable field is ``None`` with its ``*_readable`` flag ``False`` and can
+    only support an ``INCONCLUSIVE`` postcondition result, never a false
+    negative. A readable ``current_marker`` of ``None`` is a *known absent*
+    marker, which is a real observed state.
+    """
 
     target_id: Identifier
     environment: Environment
-    target_version: StrictInt = Field(ge=0, le=INT_BOUND)
+    target_version: StrictInt | None = Field(default=None, ge=0, le=INT_BOUND)
+    target_version_readable: StrictBool = True
     current_marker: MarkerValue | None = None
+    current_marker_readable: StrictBool = True
     observed_at: AwareTimestamp
+
+    @model_validator(mode="after")
+    def _validate_readability(self) -> ObservedTargetState:
+        if not self.target_version_readable and self.target_version is not None:
+            raise ValueError(
+                "an unreadable target_version cannot carry an observed value"
+            )
+        if self.target_version_readable and self.target_version is None:
+            raise ValueError(
+                "a readable target_version must carry an observed value"
+            )
+        if not self.current_marker_readable and self.current_marker is not None:
+            raise ValueError(
+                "an unreadable current_marker cannot carry an observed value"
+            )
+        return self
 
 
 class PostconditionResult(ImmutableContract):
-    """Evaluation of one expected postcondition against observed state."""
+    """Tri-state evaluation of one expected postcondition.
+
+    ``status`` is the single source of truth: an unreadable observation is
+    ``INCONCLUSIVE`` and is never recorded as ``NOT_SATISFIED``.
+    ``observed_value`` carries the value actually compared, and is ``None`` when
+    nothing could be read or when the marker was genuinely absent.
+    """
 
     postcondition_id: Identifier
-    satisfied: StrictBool
+    status: PostconditionStatus
     observed_value: ParameterValue | None = None
 
 
@@ -948,8 +1059,11 @@ class ExecutionVerification(ImmutableContract):
     """Independent observations and the classification they support.
 
     The adapter result is not an input. Every required postcondition identity is
-    declared, checked, and either passed or failed, so SUCCEEDED cannot be
-    claimed from a partial observation set.
+    declared and checked, and each result carries an explicit tri-state status,
+    so SUCCEEDED cannot be claimed from a partial observation set and an
+    unreadable value cannot be reported as a known failure. This validator
+    checks internal consistency only; binding the record to the exact approved
+    intent is the separate :func:`validate_verification_binds_intent` API.
     """
 
     verification_id: Identifier
@@ -995,6 +1109,10 @@ class ExecutionVerification(ImmutableContract):
             raise ValueError("required postcondition IDs must be unique")
         if len(checked) != len(self.checked_postcondition_ids):
             raise ValueError("checked postcondition IDs must be unique")
+        if len(passed) != len(self.passed_postcondition_ids):
+            raise ValueError("passed postcondition IDs must be unique")
+        if len(failed) != len(self.failed_postcondition_ids):
+            raise ValueError("failed postcondition IDs must be unique")
         if not checked <= required:
             raise ValueError("checked postconditions must be required postconditions")
         if not passed <= checked or not failed <= checked:
@@ -1009,37 +1127,60 @@ class ExecutionVerification(ImmutableContract):
             raise ValueError(
                 "postcondition results must cover exactly the checked postconditions"
             )
-        for item in self.postcondition_results:
-            expected_membership = item.satisfied
-            if expected_membership != (item.postcondition_id in passed):
-                raise ValueError(
-                    "postcondition result disagrees with the passed/failed sets"
-                )
+
+        derived_passed = {
+            item.postcondition_id
+            for item in self.postcondition_results
+            if item.status == "SATISFIED"
+        }
+        derived_failed = {
+            item.postcondition_id
+            for item in self.postcondition_results
+            if item.status == "NOT_SATISFIED"
+        }
+        derived_inconclusive = {
+            item.postcondition_id
+            for item in self.postcondition_results
+            if item.status == "INCONCLUSIVE"
+        }
+        if derived_passed != passed or derived_failed != failed:
+            raise ValueError(
+                "postcondition results disagree with the passed/failed sets"
+            )
+        # A required postcondition that was never checked is also unobserved, so
+        # it must be treated as inconclusive rather than silently dropped.
+        inconclusive = derived_inconclusive | (required - checked)
+        conclusively_checked = checked - derived_inconclusive
 
         if self.classification == "SUCCEEDED":
-            if failed or passed != required:
+            if inconclusive or failed or conclusively_checked != required:
                 raise ValueError(
-                    "SUCCEEDED requires every required postcondition to pass"
+                    "SUCCEEDED requires every required postcondition to be "
+                    "observed and satisfied"
                 )
         elif self.classification == "FAILED":
-            if passed or failed != required:
+            if inconclusive or passed or conclusively_checked != required:
                 raise ValueError(
-                    "FAILED requires every required postcondition to fail"
+                    "FAILED requires every required postcondition to be "
+                    "observed and not satisfied"
                 )
         elif self.classification == "PARTIAL":
-            if checked != required:
+            if inconclusive or conclusively_checked != required:
                 raise ValueError(
-                    "PARTIAL requires every required postcondition to be checked"
+                    "PARTIAL requires every required postcondition to be "
+                    "observed conclusively"
                 )
             if not passed or not failed:
                 raise ValueError(
-                    "PARTIAL requires at least one pass and at least one miss"
-                )
-            if passed | failed != required:
-                raise ValueError(
-                    "PARTIAL requires every required postcondition to pass or fail"
+                    "PARTIAL requires at least one satisfied and at least one "
+                    "not-satisfied postcondition"
                 )
         else:
+            if not inconclusive:
+                raise ValueError(
+                    "UNKNOWN verification requires at least one genuinely "
+                    "inconclusive required postcondition"
+                )
             if not self.inconclusive_reasons:
                 raise ValueError(
                     "UNKNOWN verification requires at least one inconclusive reason"
@@ -1097,6 +1238,7 @@ def verification_reference_from(
     )
 
 
+
 def verification_reference_conflicts(
     *,
     verification: ExecutionVerification,
@@ -1117,10 +1259,200 @@ def verification_reference_conflicts(
 
 
 # ---------------------------------------------------------------------------
-# Execution lifecycle and immutable terminal outcome
+# Cross-record validation: bind ExecutionVerification to exact OperationIntent
 # ---------------------------------------------------------------------------
 
 
+def _observed_postcondition_value(
+    observation: ObservedTargetState, field: PostconditionField
+) -> tuple[object, bool]:
+    """Extract the actual observed value and its readability for one field."""
+    if field == "target_version":
+        return observation.target_version, observation.target_version_readable
+    return observation.current_marker, observation.current_marker_readable
+
+
+def validate_verification_binds_intent(
+    *,
+    verification: ExecutionVerification,
+    intent: OperationIntent,
+    execution_id: str,
+    attempt_id: str,
+    reference: VerificationReference | None = None,
+) -> None:
+    """Prove a verification describes exactly the approved intent and observation.
+
+    A model validator on :class:`ExecutionVerification` cannot see a separate
+    :class:`OperationIntent`, so this is an explicit cross-record API rather
+    than a hidden dependency. A future coordinator must call it with the exact
+    approved intent and the committed attempt identifiers *before* deriving a
+    terminal :class:`VerificationReference` from the record. It is pure: no
+    store, clock, provider, adapter, or module-global state is consulted.
+
+    The function rejects every way the verification can drift from the approval:
+    the execution/attempt it names, the operation and its version, the approved
+    target identity and environment, the verifier strategy, the required
+    postcondition set, the mapping from postcondition IDs to approved fields and
+    expected values, the actual observed values, the per-postcondition tri-state
+    status, and the resulting classification. ``after_observation`` is the only
+    source of actual values, so a correctly recomputed hash over a false claim is
+    still rejected. A target version that legitimately changes from the approved
+    pre-state is not itself a mismatch: only the approved pre-dispatch identity
+    and environment are compared.
+
+    Raises ``ValueError`` on any mismatch. The verification's own canonical hash
+    is re-asserted here so callers cannot reach this path with a mutated body.
+    """
+    if verification.execution_id != execution_id:
+        raise ValueError(
+            "verification belongs to another execution than the committed attempt"
+        )
+    if verification.attempt_id != attempt_id:
+        raise ValueError(
+            "verification belongs to another attempt than the committed attempt"
+        )
+    if verification.operation_id != intent.operation_id:
+        raise ValueError("verification operation_id does not match the intent")
+    if verification.operation_version != intent.operation_version:
+        raise ValueError("verification operation_version does not match the intent")
+    if verification.target.target_type != intent.target.target_type:
+        raise ValueError("verification target_type does not match the intent")
+    if verification.target.target_id != intent.target.target_id:
+        raise ValueError("verification target_id does not match the intent")
+    if verification.target.environment != intent.target.environment:
+        raise ValueError("verification environment does not match the intent")
+    if verification.verifier_strategy_id != intent.verifier_strategy_id:
+        raise ValueError("verification verifier strategy ID does not match the intent")
+    if verification.verifier_strategy_version != intent.verifier_strategy_version:
+        raise ValueError(
+            "verification verifier strategy version does not match the intent"
+        )
+
+    approved: dict[str, ExpectedPostcondition] = {}
+    approved_fields: dict[str, str] = {}
+    for postcondition in intent.expected_postconditions:
+        if postcondition.postcondition_id in approved:
+            raise ValueError(
+                "the approved intent has ambiguous postcondition IDs"
+            )
+        if postcondition.field in approved_fields:
+            raise ValueError(
+                "the approved intent declares an ambiguous duplicate postcondition "
+                f"field {postcondition.field!r}"
+            )
+        approved[postcondition.postcondition_id] = postcondition
+        approved_fields[postcondition.field] = postcondition.postcondition_id
+
+    required = set(verification.required_postcondition_ids)
+    if len(required) != len(verification.required_postcondition_ids):
+        raise ValueError("required postcondition IDs must be unique")
+    if required != set(approved):
+        missing = set(approved) - required
+        extra = required - set(approved)
+        raise ValueError(
+            "verification required postconditions must equal the approved set; "
+            f"missing={sorted(missing)}, extra={sorted(extra)}"
+        )
+
+    checked = set(verification.checked_postcondition_ids)
+    if not checked <= required:
+        raise ValueError("checked postconditions must be approved postconditions")
+    result_ids = [item.postcondition_id for item in verification.postcondition_results]
+    if len(set(result_ids)) != len(result_ids):
+        raise ValueError("postcondition results must be unique")
+    if set(result_ids) != checked:
+        raise ValueError(
+            "postcondition results must cover exactly the checked postconditions"
+        )
+
+    derived_passed: set[str] = set()
+    derived_failed: set[str] = set()
+    derived_inconclusive: set[str] = set()
+    for result in verification.postcondition_results:
+        postcondition = approved[result.postcondition_id]
+        actual, readable = _observed_postcondition_value(
+            verification.after_observation, postcondition.field
+        )
+        if not readable:
+            if result.status != "INCONCLUSIVE":
+                raise ValueError(
+                    "an unreadable postcondition must be recorded as INCONCLUSIVE, "
+                    f"not {result.status!r}"
+                )
+            if result.observed_value is not None:
+                raise ValueError(
+                    "an inconclusive postcondition cannot claim an observed value"
+                )
+            derived_inconclusive.add(result.postcondition_id)
+            continue
+        expected_status = (
+            "SATISFIED" if actual == postcondition.expected else "NOT_SATISFIED"
+        )
+        if result.status != expected_status:
+            raise ValueError(
+                f"postcondition {result.postcondition_id!r} status {result.status!r} "
+                f"contradicts the approved equals comparison ({expected_status!r})"
+            )
+        if result.observed_value != actual:
+            raise ValueError(
+                f"postcondition {result.postcondition_id!r} observed_value contradicts "
+                "after_observation"
+            )
+        if expected_status == "SATISFIED":
+            derived_passed.add(result.postcondition_id)
+        else:
+            derived_failed.add(result.postcondition_id)
+
+    unobserved = required - checked
+    inconclusive = derived_inconclusive | unobserved
+
+    declared_passed = set(verification.passed_postcondition_ids)
+    declared_failed = set(verification.failed_postcondition_ids)
+    if declared_passed != derived_passed:
+        raise ValueError(
+            "passed postcondition IDs disagree with the observed results"
+        )
+    if declared_failed != derived_failed:
+        raise ValueError(
+            "failed postcondition IDs disagree with the observed results"
+        )
+
+    if inconclusive:
+        expected_classification = "UNKNOWN"
+    elif not derived_failed:
+        expected_classification = "SUCCEEDED"
+    elif not derived_passed:
+        expected_classification = "FAILED"
+    else:
+        expected_classification = "PARTIAL"
+    if verification.classification != expected_classification:
+        raise ValueError(
+            f"verification classification {verification.classification!r} does not "
+            f"match the observed results ({expected_classification!r})"
+        )
+    if expected_classification == "UNKNOWN" and not verification.inconclusive_reasons:
+        raise ValueError("an UNKNOWN verification requires an inconclusive reason")
+
+    _assert_contract_hash(
+        verification,
+        hash_field="verification_sha256",
+        record_type=_VERIFICATION_RECORD_TYPE,
+    )
+
+    if reference is not None:
+        conflicts = verification_reference_conflicts(
+            verification=verification, reference=reference
+        )
+        if conflicts:
+            raise ValueError(
+                "verification reference does not match the bound verification: "
+                + ", ".join(conflicts)
+            )
+
+
+# ---------------------------------------------------------------------------
+# Execution lifecycle and immutable terminal outcome
+# ---------------------------------------------------------------------------
 def _validate_outcome_evidence(
     *,
     outcome: str,
@@ -1153,6 +1485,18 @@ def _validate_outcome_evidence(
                 "UNKNOWN requires a committed attempt marker: an un-attempted "
                 "execution is BLOCKED, not uncertain"
             )
+        if reference is not None:
+            if reference.classification != "UNKNOWN":
+                raise ValueError(
+                    "an UNKNOWN outcome cannot carry a verification reference "
+                    f"classified {reference.classification!r}"
+                )
+            if reference.execution_id != execution_id:
+                raise ValueError(
+                    "verification reference belongs to another execution"
+                )
+            if reference.attempt_id != attempt_id:
+                raise ValueError("verification reference belongs to another attempt")
     else:  # pragma: no cover - Literal validation already rejects this
         raise ValueError(f"unsupported execution outcome {outcome!r}")
 
@@ -1279,8 +1623,52 @@ class ReconciliationResolutionRecord(ImmutableContract):
 # ---------------------------------------------------------------------------
 
 
+def _materialize_audit_details(value: object) -> object:
+    """Normalize audit detail input into sorted, duplicate-free immutable pairs.
+
+    Accepts a mapping or a sequence of pairs at the input boundary and never
+    mutates or lower-cases a caller's key: an invalid key is rejected later by
+    the after-model validator rather than silently normalized into a different
+    name.
+    """
+    if isinstance(value, Mapping):
+        items: list[object] = list(value.items())
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        raise ValueError(
+            "audit details must be a mapping or a sequence of key/value pairs"
+        )
+    pairs: list[tuple[str, Any]] = []
+    for item in items:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError(
+                "each audit detail entry must be exactly one key and one value"
+            )
+        key, detail_value = item
+        if not isinstance(key, str):
+            raise ValueError("audit detail keys must be strings")
+        pairs.append((key, detail_value))
+    pairs.sort(key=lambda pair: pair[0])
+    keys = [key for key, _detail_value in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("audit detail keys must be unique")
+    return tuple(pairs)
+
+
 class AuditEvent(ImmutableContract):
     """Validated, bounded audit content with an integrity checksum.
+
+    ``details`` is a sorted tuple of immutable key/value pairs, never a mutable
+    mapping: a frozen model would otherwise still expose a dictionary whose
+    contents could change without recomputing ``event_sha256``. Values stay
+    scalar and bounded; nested lists or mappings are rejected.
+
+    Typed provenance fields (operation/verifier versions, source snapshot
+    digests, fencing token, and hashed idempotency references) are optional
+    because not every event carries them, and every one is covered by the same
+    canonical checksum. Raw idempotency keys, credentials, provider payloads,
+    exception text, and arbitrary user text are never stored here.
 
     ``event_sha256`` detects mismatched content; it is not a signature and is
     not tamper evidence against an actor who can rewrite the database. The
@@ -1297,19 +1685,32 @@ class AuditEvent(ImmutableContract):
     execution_id: Identifier | None = None
     attempt_id: Identifier | None = None
     lease_id: Identifier | None = None
+    fencing_token: StrictInt | None = Field(default=None, ge=0, le=INT_BOUND)
     operation_id: OperationId | None = None
+    operation_version: StrictInt | None = Field(default=None, ge=1, le=INT_BOUND)
+    verifier_strategy_id: Identifier | None = None
+    verifier_strategy_version: StrictInt | None = Field(
+        default=None, ge=1, le=INT_BOUND
+    )
+    source_snapshot_id: Identifier | None = None
+    source_snapshot_sha256: Sha256Hex | None = None
+    source_digests: SourceSnapshotDigests | None = None
+    request_idempotency_key_sha256: Sha256Hex | None = None
+    execution_idempotency_key_sha256: Sha256Hex | None = None
     policy_version: PolicyVersion | None = None
     state_before: StateToken | None = None
     state_after: StateToken | None = None
     reason_code: ExecutionErrorCode | None = None
-    details: dict[str, AuditDetailValue] = Field(
-        default_factory=dict, max_length=MAX_AUDIT_DETAILS
-    )
+    details: Annotated[
+        tuple[tuple[AuditDetailKey, AuditDetailValue], ...],
+        BeforeValidator(_materialize_audit_details),
+    ] = Field(default_factory=tuple, max_length=MAX_AUDIT_DETAILS)
     event_sha256: Sha256Hex
 
     @model_validator(mode="after")
     def _validate_audit_event(self) -> AuditEvent:
-        for key in self.details:
+        previous_key: str | None = None
+        for key, _detail_value in self.details:
             if not _is_parameter_name(key):
                 raise ValueError(
                     f"audit detail key {key!r} is not a bounded lowercase token"
@@ -1319,14 +1720,54 @@ class AuditEvent(ImmutableContract):
                 raise ValueError(
                     f"audit detail key {key!r} may name a secret or credential"
                 )
+            if previous_key is not None and previous_key >= key:
+                raise ValueError(
+                    "audit details must be sorted by key without duplicates"
+                )
+            previous_key = key
+        self._validate_provenance_pairs()
         _assert_contract_hash(
             self, hash_field="event_sha256", record_type=_AUDIT_RECORD_TYPE
         )
         return self
 
+    def _validate_provenance_pairs(self) -> None:
+        """Reject incomplete typed provenance field pairs."""
+        if (self.operation_id is None) != (self.operation_version is None):
+            raise ValueError(
+                "audit operation_id and operation_version must appear together"
+            )
+        if (self.verifier_strategy_id is None) != (
+            self.verifier_strategy_version is None
+        ):
+            raise ValueError(
+                "audit verifier strategy ID and version must appear together"
+            )
+        if (self.source_snapshot_id is None) != (
+            self.source_snapshot_sha256 is None
+        ):
+            raise ValueError(
+                "audit source snapshot ID and digest must appear together"
+            )
+        if self.source_digests is not None and self.source_snapshot_id is None:
+            raise ValueError(
+                "audit source digests require a source snapshot reference"
+            )
+        if self.fencing_token is not None and self.execution_id is None:
+            raise ValueError(
+                "an audit fencing token requires the execution it fences"
+            )
+
 
 def seal_audit_event(**payload: Any) -> AuditEvent:
-    """Build an audit event and compute its integrity checksum."""
+    """Build an audit event and compute its integrity checksum.
+
+    ``details`` is materialized into its canonical sorted tuple form before the
+    digest is computed, so the sealed hash is over the exact immutable content
+    the record stores and is independent of the caller's input ordering.
+    """
+    if "details" in payload:
+        payload["details"] = _materialize_audit_details(payload["details"])
     return _seal_contract(
         AuditEvent,
         payload,
@@ -1430,6 +1871,7 @@ def execution_idempotency_key_sha256(
                 "target_type": target.target_type,
                 "target_id": target.target_id,
                 "environment": target.environment,
+                "target_version": target.target_version,
             },
             "canonical_parameters_sha256": canonical_parameters_sha256,
         },
@@ -1485,6 +1927,7 @@ __all__ = [
     "ApprovalConsumption",
     "AttemptMarker",
     "AttemptStatus",
+    "AuditDetailKey",
     "AuditDetailValue",
     "AuditEvent",
     "AuditEventType",
@@ -1524,6 +1967,7 @@ __all__ = [
     "ParameterValue",
     "PolicyVersion",
     "PostconditionResult",
+    "PostconditionStatus",
     "PreconditionField",
     "PostconditionField",
     "ProposalLifecycleState",
@@ -1550,6 +1994,7 @@ __all__ = [
     "seal_audit_event",
     "seal_execution_verification",
     "seal_operation_proposal",
+    "validate_verification_binds_intent",
     "verification_reference_conflicts",
     "verification_reference_from",
 ]

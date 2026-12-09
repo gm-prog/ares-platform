@@ -67,6 +67,11 @@ class OperationRegistryEntry(ImmutableContract):
     There is intentionally no adapter, handler, callable, import path, or target
     URL field. ``enabled`` is fixed to ``False`` in Phase 0.28.1, so even a
     future entry cannot be turned into an execution path by configuration here.
+
+    ``allowed_environments`` is an enforced Phase 0.28 invariant, not a
+    convention: every entry must declare exactly the ``simulation`` environment
+    with no duplicates, so a registry entry can never describe staging or
+    production capability.
     """
 
     operation_id: OperationId
@@ -114,6 +119,18 @@ class OperationRegistryEntry(ImmutableContract):
                 "entry must require the declared capabilities: "
                 + ", ".join(sorted(missing_capabilities))
             )
+        # Enforced Phase 0.28 invariant: simulation-only environments, no
+        # staging/production and no duplicate declarations.
+        if len(set(self.allowed_environments)) != len(self.allowed_environments):
+            raise ValueError(
+                "registry entry allowed_environments must not repeat a value"
+            )
+        for environment in self.allowed_environments:
+            if environment != "simulation":
+                raise ValueError(
+                    "registry entry allowed_environments must contain only "
+                    f"'simulation', not {environment!r}"
+                )
         return self
 
 

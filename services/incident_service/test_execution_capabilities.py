@@ -313,3 +313,51 @@ def test_typed_operation_parameters_are_bounded_and_versioned() -> None:
         registry.SimulatedSetMarkerParameters(
             marker_value="ok", parameters_schema_version=2
         )
+
+
+class CompositeTargetReaderDispatcher:
+    """One object exposing both the read-only reader and the dispatch shapes.
+
+    Python Protocols are structural: nothing stops a single object from
+    satisfying several capability shapes at once.
+    """
+
+    def read_target_state(self, target):
+        return None
+
+    def dispatch(self, *, intent, execution_id, attempt_id):
+        return None
+
+
+def test_a_composite_object_structurally_satisfies_both_protocols() -> None:
+    # This is the documented limitation: protocols check shape, not isolation.
+    composite = CompositeTargetReaderDispatcher()
+    assert isinstance(composite, capabilities.TargetReader)
+    assert isinstance(composite, capabilities.OperationDispatcher)
+
+    dependencies = capabilities.ReconciliationDependencies(
+        target_reader=composite,
+        reconciliation_store=DummyReconciliationStore(),
+        clock=DummyClock(),
+        audit_appender=DummyAuditAppender(),
+    )
+    # The closed container limits the declared references, not the object's
+    # surface: the referenced reader still carries dispatch capability.
+    assert isinstance(dependencies.target_reader, CompositeTargetReaderDispatcher)
+    assert hasattr(dependencies.target_reader, "dispatch")
+
+    with pytest.raises(ValidationError):
+        capabilities.ReconciliationDependencies(
+            target_reader=composite,
+            reconciliation_store=DummyReconciliationStore(),
+            clock=DummyClock(),
+            audit_appender=DummyAuditAppender(),
+            dispatcher=composite,
+        )
+
+
+def test_capability_docs_state_protocols_are_not_a_sandbox() -> None:
+    docstring = (capabilities.__doc__ or "").lower()
+    assert "not a sandbox" in docstring
+    # Real isolation is deferred to wrappers or a process/service boundary.
+    assert "process" in docstring

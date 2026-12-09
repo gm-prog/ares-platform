@@ -15,6 +15,18 @@ Capability separation is intentional and explicit:
   dispatcher, an adapter, an operation-registry execute capability, a provider
   write client, or a generic store. :class:`ReconciliationDependencies` makes
   that boundary a testable contract rather than developer convention.
+
+**A Protocol is a shape, not a sandbox.** Conformance here is structural
+`typing` subtyping: it validates the capability shape and makes dependencies
+explicit for in-process composition. It does not sandbox an object, enforce
+method-level isolation, or prove that an object cannot expose additional
+capabilities. One object may implement both :class:`TargetReader` and
+:class:`OperationDispatcher`, and :class:`ReconciliationDependencies` cannot
+prevent a referenced concrete object from carrying `dispatch()` as well; it only
+fixes the declared reference set to target reader, reconciliation store, clock,
+and audit appender. Stronger isolation requires dedicated narrow wrappers owned
+by the coordinator, or a separate process/service boundary with OS/runtime
+isolation. Phase 0.28.1 builds neither.
 """
 
 from __future__ import annotations
@@ -152,7 +164,13 @@ class ReconciliationStore(Protocol):
 
 
 class ReconciliationDependencies(ImmutableContract):
-    """The complete, closed set of capabilities reconciliation may receive."""
+    """The complete, closed set of capability *references* reconciliation receives.
+
+    ``extra="forbid"`` limits the declared reference set to the four permitted
+    names. It does not inspect the concrete objects: a target reader that also
+    implements ``OperationDispatcher`` still satisfies this container. See the
+    module docstring on Protocols as shapes rather than sandboxes.
+    """
 
     model_config = ConfigDict(
         extra="forbid",
