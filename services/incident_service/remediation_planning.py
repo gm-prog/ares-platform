@@ -206,6 +206,7 @@ def _collection_requirements(
     report: InvestigationReport,
     missing_sources: list[str],
 ) -> tuple[list[str], list[str]]:
+    """Return bounded manual requirements without echoing untrusted report text."""
     required: list[str] = []
     instructions: list[str] = []
 
@@ -215,48 +216,38 @@ def _collection_requirements(
             instructions.append(guidance)
 
     sufficiency = report.data_sufficiency
-    if _has_unrecognized_gaps(report):
-        required.append("classified_investigation_evidence_gaps")
-        instructions.append(
-            "Manually classify every unrecognized evidence-gap category using "
-            "its authoritative source before relying on the investigation."
-        )
-
     unresolved_findings = any(
         finding.status == "insufficient_evidence" for finding in report.findings
     )
+    unknown_gaps = _has_unrecognized_gaps(report)
+
     if not sufficiency.sufficient_for_comparison:
         required.append("complete_before_after_telemetry")
-        instruction = (
-            "Resolve the reported sample-count and evidence-completeness gates "
-            "before relying on metric pattern findings."
-        )
-        if unresolved_findings:
-            instruction += (
-                " Also address every unresolved finding's documented evidence "
-                "requirements before relying on that finding."
-            )
-        instructions.append(instruction)
     if not sufficiency.correlation_valid_for_investigation:
         required.append("verified_incident_alert_observation_linkage")
-        instructions.append(
-            "Verify incident, alert, and observation identifiers against "
-            "authoritative records. Do not rewrite or repair ARES records here."
-        )
     if sufficiency.timeline_truncated:
         required.append("complete_incident_event_history")
-        instructions.append(
-            "Obtain the complete event history from its authoritative source "
-            "before making claims that depend on event ordering."
-        )
-    if unresolved_findings and sufficiency.sufficient_for_comparison:
+    if unresolved_findings:
         required.append("evidence_sufficient_for_unresolved_findings")
+    if unknown_gaps:
+        required.append("classified_investigation_evidence_gaps")
+
+    # One consolidated manual instruction covers all non-modality gates. This
+    # keeps the collection step inside its hard eight-instruction schema bound
+    # even when all evidence checks and an unknown gap category fail together.
+    if (
+        not sufficiency.sufficient_for_comparison
+        or not sufficiency.correlation_valid_for_investigation
+        or sufficiency.timeline_truncated
+        or unresolved_findings
+        or unknown_gaps
+    ):
         instructions.append(
-            "Keep unresolved findings classified as unknown until their "
-            "documented evidence requirements are met."
+            "Resolve every additional sample-sufficiency, correlation, timeline, "
+            "unresolved-finding, and evidence-gap-classification prerequisite "
+            "listed in required_evidence before relying on affected findings."
         )
 
-    # Stable deduplication protects the bounded response contract.
     required = list(dict.fromkeys(required))
     instructions = list(dict.fromkeys(instructions))
     return required, instructions
