@@ -1,6 +1,6 @@
 # ARES Phase 0.28.2 — Architecture Decision Addendum (Revised)
 
-*Design-only task. No code, tests, migrations, branches, commits, or pushes have been implemented or created. This document is a design deliverable only; implementation is gated by owner approval.*
+*Design-only documentation task. No product code, product tests, runtime migrations, or database DDL were implemented or executed. This document is a design deliverable only; implementation is gated by owner approval. A review branch, commits, and pushes were created as part of the documentation publication process.*
 
 ---
 ## 1. Corrected Live Baseline and Publication State
@@ -9,11 +9,11 @@
 |------|-------|--------|
 | **Remote main SHA** (verified `git ls-remote origin refs/heads/main`) | `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` | Live GitHub fetch, December 2026 |
 | **PR #18 merged status** | **Merged** into main at `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` | GitHub PR #18 metadata; merge commit on main |
-| **PR #18 head SHA** | `adb417b53cf64aebec011d8080ac5c6ea7e1ea1` | `git rev-parse HEAD` in original workspace; confirmed via GitHub PR #18 metadata |
+| **PR #18 head SHA** | `aadb417b53cf64aebec011d8080ac5c6ea7e1ea1` | `git rev-parse HEAD` in original workspace; confirmed via GitHub PR #18 metadata |
 | **PR #18 merge commit SHA** | `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` | Merge commit on main; `git merge-base --is-ancestor adb417... main` confirms descent |
 | **Post-merge CI run 48530142474** | Conclusion: success; all jobs passed (lint-and-test, hook-governance-windows, build-containers) | GitHub Actions run metadata |
-| **Current main on original workspace** | `418b8c3783dba79c09b8ac7ceda850ad48743c93` (Phase 0.27 merge) | `git rev-parse origin/main` in original workspace |
-| **Branch relationship** | Review branch `review/phase-0-28-2-architecture-decisions-20261210` is two commits ahead of main, zero behind; its only changed file is `review-artifacts/phase-0.28.2-architecture-decisions.md` | Git status verification |
+| **Current main on original workspace** | `418b8c3783dba79c09b8ac7ceda850ad48743c93` (Phase 0.27 merge, stale local ref; live remote main is `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`) | `git rev-parse origin/main` in original workspace — stale local ref, not current remote main |
+| **Branch relationship** | Review branch `review/phase-0-28-2-architecture-decisions-20261210` was created from main prior to the PR #18 merge commit `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`. The review branch contains Phase 0.28.1 contract invariants plus Phase 0.28.2 architecture addendum documentation. Live main is `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` (PR #18 merge). The review branch has one changed path relative to main: `review-artifacts/phase-0.28.2-architecture-decisions.md`. | Git status verification, GitHub compare |
 | **No PR created for review branch** | The branch itself is the review handoff; no pull request was opened | GitHub API verification |
 
 **Baseline correction from previous addendum**: The previous document claimed main was `fd8ad12ec1e46d7ae2ced437aeae44afc6760a73` and that PR #18 was unmerged. That claim is **false**: `fd8ad12...` returns "No commit found for SHA" from GitHub. The live remote main is `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`, which is the PR #18 merge commit. The previous addendum also incorrectly described the review branch as creating "no branch, commit, or push"; this publication created exactly one review branch and one commit as specified.
@@ -194,7 +194,7 @@
 
     **State machine**:
 
-  ```python
+  python
   def migration_runner(db_path: Path) -> str:
       """Run ordered migrations and return the final user_version."""
       connection = _connect(db_path)
@@ -203,6 +203,7 @@
       try:
           current_version = connection.execute("PRAGMA user_version").fetchone()[0]
 
+          # v0: truly empty or unversioned database
           if current_version == 0:
               # Truly empty or unversioned database
               if is_database_empty(conn):
@@ -221,17 +222,17 @@
                   connection.execute("PRAGMA user_version = 1")
                   current_version = 1
 
-          elif current_version == 1:
-              # Already at validated Phase 0.27 baseline
+          # After v0 handling, apply subsequent migrations based on current version
+          # Using separate if (not elif) so a fresh/recognized v0 reaches v2 in one invocation
+          if current_version == 1:
+              # Already at validated Phase 0.27 baseline (either originally or after v0 handling)
               # Apply Phase 0.28.2 additive migration
               apply_0_28_2_additive_migration(connection)
               connection.execute("PRAGMA user_version = 2")
               current_version = 2
-
           elif current_version == 2:
               # Already at Phase 0.28.2 schema; idempotent no-op
               pass
-
           else:
               # Unsupported future version
               raise StoreError(f"unsupported schema version {current_version}; migration aborted")
@@ -243,8 +244,7 @@
 
       # Verification while connection is open and before committing
       verify_schema(connection)
-      return str(current_version)
-  ```
+
 
   **Rollback specification**: If a migration fails partway through:
   1. Roll back DDL changes: All DDL statements within the transaction can be rolled back by SQLite `ROLLBACK`.
@@ -269,9 +269,9 @@
 ### 3.9 Use executable SQLite syntax, not pseudocode SQL masquerading as DDL (Resolved)
 - **Previous defect**: The document used pseudo-regex syntax such as `match '^[0-9a-f]{64}$'` as though SQLite directly understands it. It does not define this as built-in CHECK syntax.
 - **Resolution**: Valid SQLite-native pattern for SHA-256 text CHECK:
-  ```sql
+  sql
   CHECK (length(column_name) = 64 AND column_name NOT GLOB '*[^0-9a-f]*')
-  ```
+
   Use the actual column name and NOT NULL separately. Explain that the Pydantic contract remains the authoritative format validator as well. Do not use `REGEXP` or regex `MATCH` unless explicitly defining/registering the required SQL function on every connection and justifying that dependency; do not imply SQLite has a built-in regex function.
 
   **Valid CHECK constraint examples** from the revised DDL:
@@ -466,7 +466,7 @@ The following flow is derived from `request_idempotency_key_sha256()` in `execut
 
 ### 6.2 Detailed algorithm (pseudocode)
 
-```python
+python
 def handle_idempotent_request(raw_key: str, scope: RequestIdempotencyScope, now: datetime):
     # Step 1: Derive scoped key fingerprint (raw key never persisted/logged)
     key_sha256 = request_idempotency_key_sha256(raw_key=raw_key, scope=scope)
@@ -520,7 +520,7 @@ def handle_idempotent_request(raw_key: str, scope: RequestIdempotencyScope, now:
             return handle_idempotent_request(raw_key, scope, now)
         else:
             raise StoreError(f"could not acquire write transaction: {exc}")
-```
+
 
 ### 6.3 Key invariants
 
@@ -545,63 +545,23 @@ def handle_idempotent_request(raw_key: str, scope: RequestIdempotencyScope, now:
 - **`BEGIN DEFERRED`** is the read transaction boundary: every statement sees one snapshot; without this, each `SELECT` would be its own implicit transaction and a concurrent commit could land between them, so a detail response could mix an incident row from one version with events from another. A deferred transaction takes its read snapshot at the first read and holds it until `COMMIT`, which is exactly the coherence a detail response needs.
 - **SQLite does not provide multiple simultaneous writers or distributed/multi-node guarantees.** Only one writer can hold the lock at a time.
 - **Transactions do not nest.** A migration runner must not call a method that starts its own `BEGIN IMMEDIATE` inside an already-open transaction. Use `SAVEPOINT` only when actual nested units are required.
-- **Existing `IncidentStore._connect()` enables foreign keys before entering write transactions.** Preserve that order; do not attempt to change `PRAGMA foreign_keys` after a transaction has begun.
+### 7.2 Migration runner algorithm (reference to Section 3.8)
 
-### 7.2 Migration runner algorithm
+The migration runner delegates to the canonical algorithm defined in Section 3.8. That algorithm provides the authoritative single implementation for all schema version migration paths, including:
 
-The migration runner uses `PRAGMA user_version` as the single authoritative application schema version.
+- v0 handling with empty-database classification and Phase 0.27 baseline stamping
+- `if current_version == 1` (not `elif`) so a fresh/recognized v0 reaches v2 in one invocation
+- v1 applies the additive Phase 0.28.2 DDL and reaches v2
+- v2 validates/no-ops; invalid/future states fail closed
+- `BEGIN IMMEDIATE` transaction serialization with `PRAGMA foreign_keys=ON`
+- Verification while connection is open and before COMMIT
+- Rollback restores `user_version` atomically — no manual reset needed
 
-```python
-def migration_runner(db_path: Path) -> str:
-    """Run ordered migrations and return the final user_version."""
+See the complete algorithm and its acceptance matrix in Section 3.8.
 
-    with _connect(db_path) as conn:
-        # Step 1: Read current user_version
-        current_version = conn.execute("PRAGMA user_version").fetchone()[0]
 
-        # Step 2: Validate schema shape for the current version
-        if current_version == 0:
-            # Truly empty or unversioned database
-            if is_database_empty(conn):
-                # Apply baseline Phase 0.27 DDL
-                for stmt in BASELINE_SCHEMA_STATEMENTS:
-                    conn.execute(stmt)
-                conn.execute("PRAGMA user_version = 1")
-                # Validate baseline schema shape
-                validate_baseline_schema(conn)
-                current_version = 1
-            else:
-                # Non-empty database: strict legacy schema-shape check
-                if not validate_phase_0_27_schema_shape(conn):
-                    raise StoreError("partial/corrupt unversioned database; cannot auto-upgrade")
-                # Schema is valid Phase 0.27; stamp as v1
-                conn.execute("PRAGMA user_version = 1")
-                current_version = 1
 
-        elif current_version == 1:
-            # Already at validated Phase 0.27 baseline
-            # Apply Phase 0.28.2 additive migration
-            apply_0_28_2_additive_migration(conn)
-            conn.execute("PRAGMA user_version = 2")
-            current_version = 2
 
-        elif current_version == 2:
-            # Already at Phase 0.28.2 schema; idempotent no-op
-            pass
-
-        else:
-            # Unsupported future version
-            raise StoreError(f"unsupported schema version {current_version}; migration aborted")
-
-        # Step 7: Verify final state
-        verify_schema(conn)
-
-        return str(current_version)
-
-        # Rollback: if any step fails, the transaction is rolled back,
-    which undoes all DDL and PRAGMA user_version changes.
-    (See test: "failed migration rollback of DDL and version value")
-```
 
 ### 7.3 Rollback specification
 
@@ -627,13 +587,6 @@ Each test must name the invariant, fixture/database state, operation, expected p
 
 | # | Test | Invariant / Failure Mode |
 |---|------|--------------------------|
-| **T1** | Empty DB bootstrap to validated baseline and Phase 0.28.2 version | Baseline DDL applied only after proving genuinely empty; `user_version` set to 1, then migration applied to v2; final `user_version` is 2 |
-| **T2** | Known unversioned Phase 0.27 database recognition with representative existing rows preserved | Strict legacy schema-shape check; every existing telemetry/alert/incident/event row survives semantically; `user_version` stamped to 1 |
-| **T3** | Partial/corrupt unversioned database rejection without auto-repair | Reject; do not let `CREATE TABLE IF NOT EXISTS` silently repair or bless a partial schema |
-| **T4** | Unexpected/future `user_version` rejection | Raise `StoreError`; do not attempt guess; unsupported version aborts migration |
-| **T5** | Failed migration rollback of DDL and version value | After failed DDL, `user_version` restored to pre-migration value; database consistent in pre-migration state |
-| **T6** | Repeated initialization is a no-op | `initialize()` idempotent; running twice produces same schema; no duplicate tables/columns |
-| **T7** | Concurrent migration startup using independent connections/processes | Multiple processes can run migration; no corruption; `SQLITE_BUSY` handled with bounded retry |
 | **T8** | `PRAGMA foreign_keys=ON` applied before transaction and `foreign_key_check` after migration | FK enforcement on; verified after migration DDL via `PRAGMA foreign_key_check` |
 | **T9** | Schema validation catches missing columns, indexes, foreign keys, unique constraints, incompatible DDL | Automated schema validation step in migration runner; detects incompatible DDL |
 | **T10** | Source-body round-trip and all source/proposal/aggregate hashes recomputed on read | Retrieval recomputes `source_snapshot_sha256`; comparison with stored value passes |
@@ -766,8 +719,8 @@ After the document passes Section 11:
 
 | Artifact | SHA | Source |
 |----------|-----|--------|
-| `git rev-parse HEAD` (original workspace) | `adb417b53cf64aebec011d8080ac5c6ea7e1ea1` | `git rev-parse HEAD` in `/c/Users/deysa/ares-platform-governance` |
-| `git rev-parse main` (original workspace) | `418b8c3783dba79c09b8ac7ceda850ad48743c93` | `git rev-parse origin/main` in workspace |
+| `git rev-parse HEAD` (original workspace) | `aadb417b53cf64aebec011d8080ac5c6ea7e1ea1` | `git rev-parse HEAD` in `/c/Users/deysa/ares-platform-governance` |
+| `git rev-parse main` (original workspace) | `418b8c3783dba79c09b8ac7ceda850ad48743c93` (stale local ref; live remote main is `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`) | `git rev-parse origin/main` in workspace — stale local ref, not current remote main |
 | `git ls-remote origin refs/heads/main` (live fetch) | `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` | Live GitHub fetch; current remote main SHA |
 | `git merge-base HEAD main` (original workspace) | `65ffbea23bc043979d66fd2ec9984d9f9a69a227` | `git merge-base HEAD main` |
 | Post-merge CI run | `https://github.com/gm-prog/ares-platform/actions/runs/48530142474` | Task specification |
