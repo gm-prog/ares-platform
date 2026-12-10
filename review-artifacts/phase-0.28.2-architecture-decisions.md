@@ -13,7 +13,7 @@
 | **PR #18 merge commit SHA** | `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` | Merge commit on main; `git merge-base --is-ancestor aadb417... main` confirms descent |
 | **Post-merge CI run 48530142474** | Conclusion: success; all jobs passed (lint-and-test, hook-governance-windows, build-containers) | GitHub Actions run metadata |
 | **Current main on original workspace** | `418b8c3783dba79c09b8ac7ceda850ad48743c93` (Phase 0.27 merge) | `git rev-parse origin/main` in original workspace |
-| **Branch relationship** | Review branch `review/phase-0-28-2-architecture-decisions-20261210` is one commit ahead of main, zero behind; its only changed file is `review-artifacts/phase-0.28.2-architecture-decisions.md` | Git status verification |
+| **Branch relationship** | Review branch `review/phase-0-28-2-architecture-decisions-20261210` is two commits ahead of main, zero behind; its only changed file is `review-artifacts/phase-0.28.2-architecture-decisions.md` | Git status verification |
 | **No PR created for review branch** | The branch itself is the review handoff; no pull request was opened | GitHub API verification |
 
 **Baseline correction from previous addendum**: The previous document claimed main was `fd8ad12ec1e46d7ae2ced437aeae44afc6760a73` and that PR #18 was unmerged. That claim is **false**: `fd8ad12...` returns "No commit found for SHA" from GitHub. The live remote main is `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`, which is the PR #18 merge commit. The previous addendum also incorrectly described the review branch as creating "no branch, commit, or push"; this publication created exactly one review branch and one commit as specified.
@@ -47,7 +47,7 @@
 ## 3. Review Findings From Previous Addendum and Explicit Resolutions
 
 ### 3.1 False baseline and contradictory task claims (Resolved)
-- **Claim**: main = `fd8ad12ec1e46d7ae2ced437aeae44afc6760a73` 
+- **Claim**: main = `fd8ad12ec1e46d7ae2ced437aeae44afc6760a73`
 - **Resolution**: **false**. `fd8ad12...` returns "No commit found for SHA" from GitHub. Live remote main is `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` (PR #18 merge commit). The previous addendum's baseline section is fully corrected.
 - **Claim**: PR #18 was unmerged and its commits are not on main
 - **Resolution**: **false**. PR #18 IS merged; merge commit `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` is on main. The previous addendum claimed `git log --oneline main..HEAD` shows PR #18 commits not on main, but this was checked against a stale local main, not the live remote.
@@ -62,16 +62,16 @@
   - `evidence_body: TEXT` — Phase 0.25 evidence snapshot, serialized using Phase 0.25 serializer/hash helper, original format preserved (NOT re-hashed with ARES-CANONICAL-JSON-V1)
   - `investigation_body: TEXT` — Phase 0.26 investigation report, serialized using Phase 0.26 deterministic helper, original format preserved
   - `remediation_plan_body: TEXT` — Phase 0.27 remediation plan, serialized using Phase 0.27 planner, original format preserved
-  
+
   **Source format version and original per-phase digest**:
   - `evidence_format_version = 1` with `evidence_sha256` computed over the exact Phase 0.25 serialized bytes using Phase 0.25 hash function
   - `investigation_format_version = 1` with `investigation_sha256` computed over the exact Phase 0.26 serialized bytes using Phase 0.26 hash function
   - `remediation_plan_format_version = 1` with `remediation_plan_sha256` computed over the exact Phase 0.27 serialized bytes using Phase 0.27 hash function
-  
+
   **Byte-level digest of exact stored representation**: Each body's stored SHA-256 is computed over the exact TEXT bytes as persisted in the `source_snapshots` table. On read, the server recomputes the SHA-256 from those exact bytes and compares with the stored value.
-  
-  **Aggregate `source_snapshot_sha256` envelope**: Computed by server-side provenance code over the canonical snapshot envelope (NFC-normalized strings and object keys, lexicographic key sorting, compact JSON with `separators=(",", ":")`, domain separation prefix `f"1\nsource-snapshot-reference\n1\n"`). The envelope includes: `snapshot_id`, `incident_id`, `incident_version`, `incident_status`, `digests` (the `SourceSnapshotDigests` record with all three format versions and their three SHA-256 digests), `captured_at` (RFC 3339 UTC). The hash also binds the three persisted body TEXT fields via their exact byte-level hashes (each body's hash is computed over its exact stored TEXT bytes and included in the envelope as a bound field). If any body byte changes, the aggregate hash differs and the record is rejected.
-  
+
+  **Aggregate `source_snapshot_sha256` envelope**: Computed by server-side provenance code over the canonical snapshot envelope (NFC-normalized strings and object keys, lexicographic key sorting, compact JSON with `separators=(",", ":")`, domain separation prefix `f"ARES-CANONICAL-JSON-V1\nsource-snapshot-reference\n1\n"`). The envelope includes: `snapshot_id`, `incident_id`, `incident_version`, `incident_status`, `digests` (the `SourceSnapshotDigests` record with all three format versions and their three SHA-256 digests), `captured_at` (RFC 3339 UTC). The hash also binds the three persisted body TEXT fields via their exact byte-level hashes (each body's hash is computed over its exact stored TEXT bytes and included in the envelope as a bound field). If any body byte changes, the aggregate hash differs and the record is rejected.
+
   **Client `SourceHashClaim`**: Never authoritative. Carries at least one of `evidence_sha256`, `investigation_sha256`, `remediation_plan_sha256`. Compared with server values only via `hash_claim_conflicts()` after server reconstruction. A non-empty conflict result is treated as a fail-closed conflict.
 
   **Phase 0.25–0.27 serialization/hash semantics preserved**: The Phase 0.28 canonicalizer (ARES-CANONICAL-JSON-V1) is used **only** for the new aggregate snapshot/proposal/idempotency/audit contracts as specified by their record type and contract version. Phase 0.25–0.27 bodies are NOT re-hashed or reinterpreted with ARES-CANONICAL-JSON-V1. Each phase's own serialization and digest semantics are preserved exactly.
@@ -85,15 +85,13 @@
   **Full `OperationProposal` persistence columns**:
   - `proposal_id: TEXT PRIMARY KEY` — unique identifier (e.g., `"proposal-1"`)
   - `incident_id: TEXT NOT NULL` FK → `incidents(incident_id)`
-  - `intent_proposal_sha256: TEXT NOT NULL CHECK (length = 64, match ^[0-9a-f]{64}$)` — canonical hash of the `OperationProposal` record
+  - `proposal_sha256: TEXT NOT NULL CHECK (length(proposal_sha256) = 64 AND proposal_sha256 NOT GLOB '*[^0-9a-f]*')` — canonical hash of the `OperationProposal` record
+  - `proposal_body: TEXT NOT NULL` — complete canonical serialized `OperationProposal`, including: `proposal_id`, `incident_id`, the complete nested `OperationIntent` and every `OperationIntent` field, the complete `source_snapshot` reference, `created_at`, `proposal_sha256`
   - `source_snapshot_id: TEXT NOT NULL` FK → `source_snapshots(snapshot_id)`
-  - `created_at: TEXT NOT NULL` — ISO 8601 UTC timestamp
-  - `proposal_lifecycle_status: TEXT NOT DEFAULT 'PROPOSED' CHECK (proposal_lifecycle_status IN ('PROPOSED','AWAITING_APPROVAL','APPROVED','BLOCKED','CANCELLED'))` — **kept separate from immutable proposal content**; see decision above
-  - `version: INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1)` — schema version within the proposal
 
   **Foreign keys**: `incident_id` references `incidents(incident_id)` with `ON DELETE RESTRICT`; `source_snapshot_id` references `source_snapshots(snapshot_id)` with `ON DELETE RESTRICT`.
 
-  **Immutability and tamper detection**: The `proposal_sha256` is computed from the canonical content of the full `OperationProposal` (including nested `OperationIntent`, `source_snapshot` reference, and all fields). Any modification to any proposal field causes the hash to mismatch on recomputation, which is detected on read. The database column `intent_proposal_sha256` is the exact contract field name `proposal_sha256`. No UPDATE is permitted on the proposal row after creation (enforced by application boundary and, optionally, a DB trigger that rejects UPDATE on `operation_proposals`; if a trigger is used, it uses RESTRICT action, never CASCADE or SET NULL).
+  **Immutability and tamper detection**: The `proposal_sha256` is computed from the canonical content of the full `OperationProposal` (including nested `OperationIntent`, `source_snapshot` reference, and all fields). Any modification to any proposal field causes the hash to mismatch on recomputation, which is detected on read. The database column `proposal_sha256` is the exact contract field name. No UPDATE is permitted on the proposal row after creation (enforced by application boundary and, optionally, a DB trigger that rejects UPDATE on `operation_proposals`; if a trigger is used, it uses RESTRICT action, never CASCADE or SET NULL).
 
   **Source snapshot agreement**: The proposal's embedded `source_snapshot_id` must match the exact stored `source_snapshots.snapshot_id` row. A read path validates this agreement: `proposal.source_snapshot.incident_id` must equal `proposal.incident_id`, and the source snapshot's `incident_id` and `incident_version` must match the incident's current state. If they differ, the proposal is rejected as stale.
 
@@ -115,13 +113,13 @@
 
   **`event_sha256`**: Integrity checksum, computed by `seal_audit_event()` using the canonical contract helper. **NOT** a signature or tamper-proof evidence against a privileged actor who can rewrite the database. The event is append-only by application and storage discipline.
 
-  **No destructive FK actions**: 
+  **No destructive FK actions**:
   - `FOREIGN KEY (incident_id) REFERENCES incidents(incident_id) ON DELETE RESTRICT` — prevents deleting an incident that has existing audit events; audit history must remain interpretable.
-  - `FOREIGN KEY (proposal_id) REFERENCES operation_proposals(proposal_id) ON DELETE SET NULL` — if a proposal is deleted, audit references are set to NULL but the audit row is preserved.
-  - `FOREIGN KEY (source_snapshot_id) REFERENCES source_snapshots(snapshot_id) ON DELETE SET NULL` — same pattern.
-  - `FOREIGN KEY (idempotency_key_sha256) REFERENCES request_idempotency(idempotency_key_sha256) ON DELETE SET NULL` — same pattern.
-  
-  **No ON DELETE CASCADE or ON DELETE SET NULL** that destroys or rewrites audit history. Prefer RESTRICT or immutable historical identifiers without destructive referential actions. Justify every FK action: RESTRICT protects audit history; SET NULL preserves the audit row with a null foreign key reference.
+  - `FOREIGN KEY (proposal_id) REFERENCES operation_proposals(proposal_id) ON DELETE RESTRICT` — prevents deleting a proposal that has existing audit events; audit history must remain interpretable.
+  - `FOREIGN KEY (source_snapshot_id) REFERENCES source_snapshots(snapshot_id) ON DELETE RESTRICT` — prevents deleting a source snapshot that has existing audit events; audit history must remain interpretable.
+  - `FOREIGN KEY (idempotency_key_sha256) REFERENCES request_idempotency(idempotency_key_sha256) ON DELETE RESTRICT` — prevents deleting an idempotency record that has existing audit events; audit history must remain interpretable.
+
+  **No ON DELETE CASCADE or ON DELETE SET NULL** that destroys or rewrites audit history. Prefer RESTRICT for all relational references so a referenced object cannot be deleted while audit history needs it. The table must preserve an interpretable event if the referenced proposal/snapshot/idempotency record is retained for the audit retention period.
 
   **Emit Phase 0.28.2 event types only**: The following `AuditEventType` values are actually emitted in 0.28.2 behavior (no others):
   - `proposal_created` — when a new proposal is atomically created
@@ -145,8 +143,8 @@
      - `target` (from trusted internal caller, validated against `OperationTarget` contract)
      - `material_incident_fields` (from trusted internal caller)
      - Excluded: mutable server-reconstructed source data, capture timestamps, random proposal/snapshot IDs, or other generated values that would make a retry of the same semantic request become a different request.
-     
-     The canonicalizer helper is `canonical_contract_sha256(payload, record_type="request-payload", contract_version=1)` with domain separation. The exact encoded fields and recomputation procedure are specified in Section 10.
+
+     The canonicalizer helper is `canonical_contract_sha256(payload, record_type="request-payload")` with domain separation. The exact encoded fields and recomputation procedure are specified in Section 10.
 
   **Invalid pseudocode removed**: The previous `compute_request_payload_sha256(raw_key, scope)` is removed. `idempotency_key_sha256` is NOT a hash of both the raw key and payload; that would deviate from the existing contract and prevent correct different-payload conflict detection under a stable key fingerprint.
 
@@ -185,7 +183,7 @@
 - **Previous defects**:
   1. Empty database bootstrap sets `user_version=1` and stops, even though 1 is the Phase 0.27 baseline and 2 is Phase 0.28.2.
   2. No explicit `BEGIN IMMEDIATE` transaction around the full migration sequence.
-  3. Catches `sqlite3.BusyError`, which is not the standard Python sqlite3 exception type.
+  3. Catches `sqlite3.OperationalError`, which is the standard Python sqlite3 exception type for database operations. SQLite busy conditions are inspected via `sqlite_errorcode`/`sqlite_errorname` on Python 3.11+.
 
 - **Resolution**: Exact state machine and pseudocode defined below.
 
@@ -194,55 +192,63 @@
   - `1`: Validated existing Phase 0.27 operational baseline.
   - `2`: Phase 0.28.2 schema after the additive execution-domain migration.
 
-  **State machine**:
+    **State machine**:
 
   ```python
   def migration_runner(db_path: Path) -> str:
       """Run ordered migrations and return the final user_version."""
-      with _connect(db_path) as conn:
-          current_version = conn.execute("PRAGMA user_version").fetchone()[0]
-          
+      connection = _connect(db_path)
+      connection.execute("PRAGMA foreign_keys = ON")
+      connection.execute("BEGIN IMMEDIATE")
+      try:
+          current_version = connection.execute("PRAGMA user_version").fetchone()[0]
+
           if current_version == 0:
               # Truly empty or unversioned database
               if is_database_empty(conn):
                   # Apply baseline Phase 0.27 DDL
                   for stmt in BASELINE_SCHEMA_STATEMENTS:
-                      conn.execute(stmt)
-                  conn.execute("PRAGMA user_version = 1")
+                      connection.execute(stmt)
+                  connection.execute("PRAGMA user_version = 1")
                   # Validate baseline schema shape
-                  validate_baseline_schema(conn)
+                  validate_baseline_schema(connection)
                   current_version = 1
               else:
                   # Non-empty database: strict legacy schema-shape check
-                  if not validate_phase_0_27_schema_shape(conn):
+                  if not validate_phase_0_27_schema_shape(connection):
                       raise StoreError("partial/corrupt unversioned database; cannot auto-upgrade")
                   # Schema is valid Phase 0.27; stamp as v1
-                  conn.execute("PRAGMA user_version = 1")
+                  connection.execute("PRAGMA user_version = 1")
                   current_version = 1
-          
+
           elif current_version == 1:
               # Already at validated Phase 0.27 baseline
               # Apply Phase 0.28.2 additive migration
-              apply_0_28_2_additive_migration(conn)
-              conn.execute("PRAGMA user_version = 2")
+              apply_0_28_2_additive_migration(connection)
+              connection.execute("PRAGMA user_version = 2")
               current_version = 2
-          
+
           elif current_version == 2:
               # Already at Phase 0.28.2 schema; idempotent no-op
               pass
-          
+
           else:
               # Unsupported future version
               raise StoreError(f"unsupported schema version {current_version}; migration aborted")
-      
-      # Verification
-      verify_schema(conn)
+      except BaseException:
+          connection.execute("ROLLBACK")
+          raise
+      else:
+          connection.execute("COMMIT")
+
+      # Verification while connection is open and before committing
+      verify_schema(connection)
       return str(current_version)
   ```
 
   **Rollback specification**: If a migration fails partway through:
   1. Roll back DDL changes: All DDL statements within the transaction can be rolled back by SQLite `ROLLBACK`.
-  2. Reset `user_version`: After `ROLLBACK`, explicitly set `PRAGMA user_version` back to its pre-migration value.
+  2. After `ROLLBACK`, `user_version` is automatically restored to its pre-migration value as part of the atomic transaction rollback. No manual reset is needed or permitted.
   3. Test requirement: A test verifies "failed migration rollback of DDL and version value" — after a deliberate DDL failure, `user_version` is correctly restored and the database is in a consistent pre-migration state.
 
   **Transaction boundaries**: Given the existing `isolation_level=None` in `_connect()`:
@@ -294,7 +300,7 @@
 ### 4.2 How `source_snapshot_sha256` is computed
 1. Construct the envelope dict with fields: `snapshot_id`, `incident_id`, `incident_version`, `incident_status`, `digests` (the `SourceSnapshotDigests` record), `captured_at` (formatted as RFC 3339 UTC ending in `Z`).
 2. Serialize using `ARES-CANONICAL-JSON-V1` (from `execution_canonical.py`): NFC normalization of strings and object keys, lexicographic key sorting, compact JSON with `separators=(",", ":")`, no insignificant whitespace.
-3. Domain-separate: prepend `f"1\nsource-snapshot-reference\n1\n"` where `record_type = "source-snapshot-reference"` and `contract_version = 1`.
+3. Domain-separate: prepend `f"ARES-CANONICAL-JSON-V1\nsource-snapshot-reference\n1\n"` where `record_type = "source-snapshot-reference"` and `contract_version = 1`.
 4. Compute `hashlib.sha256(domain.encode("utf-8") + body.encode("utf-8")).hexdigest()` where body is the serialized envelope from step 2, **and** the three body-level hashes (each computed over the exact persisted TEXT bytes of evidence_body, investigation_body, remediation_plan_body) are also included as bound fields in the envelope.
 
 ### 4.3 Retrieval recomputation
@@ -323,7 +329,7 @@ All four tables are **additive** — they do not replace the existing `telemetry
 | Column | Type | Constraints | Description |
 |--------|------|-------------|-------------|
 | `snapshot_id` | TEXT PRIMARY KEY | NOT NULL, unique identifier (e.g., `"snapshot-1"`) | |
-| `incident_id` | TEXT NOT NULL | FK → `incidents(incident_id)`, ON DELETE RESTRICT | |
+| `incident_id` | TEXT | FK → `incidents(incident_id)`, ON DELETE RESTRICT | Nullable | |
 | `incident_version` | INTEGER NOT NULL CHECK (incident_version >= 0) | Incident version at capture time | |
 | `incident_status` | TEXT NOT NULL CHECK (incident_status IN ('OPEN','INVESTIGATING','ESCALATED','RESOLVED')) | Incident status at capture time | |
 | `evidence_format_version` | INTEGER NOT NULL CHECK (evidence_format_version = 1) | Phase 0.25 format version | |
@@ -332,10 +338,10 @@ All four tables are **additive** — they do not replace the existing `telemetry
 | `evidence_body` | TEXT NOT NULL | Exact Phase 0.25 evidence snapshot, original serialization preserved | |
 | `investigation_body` | TEXT NOT NULL | Exact Phase 0.26 investigation report, original serialization preserved | |
 | `remediation_plan_body` | TEXT NOT NULL | Exact Phase 0.27 remediation plan, original serialization preserved | |
-| `evidence_sha256` | TEXT NOT NULL CHECK (length = 64, match `^[0-9a-f]{64}$`) | Server-computed evidence digest (over exact stored bytes) | |
-| `investigation_sha256` | TEXT NOT NULL CHECK (length = 64, match `^[0-9a-f]{64}$`) | Server-computed investigation digest (over exact stored bytes) | |
-| `remediation_plan_sha256` | TEXT NOT NULL CHECK (length = 64, match `^[0-9a-f]{64}$`) | Server-computed remediation-plan digest (over exact stored bytes) | |
-| `source_snapshot_sha256` | TEXT NOT NULL CHECK (length = 64, match `^[0-9a-f]{64}$`) | Aggregate hash over the exact immutable snapshot envelope and stored bodies | |
+| `evidence_sha256` | TEXT NOT NULL CHECK (length(evidence_sha256) = 64 AND evidence_sha256 NOT GLOB '*[^0-9a-f]*') | Server-computed evidence digest (over exact stored bytes) | |
+| `investigation_sha256` | TEXT NOT NULL CHECK (length(investigation_sha256) = 64 AND investigation_sha256 NOT GLOB '*[^0-9a-f]*') | Server-computed investigation digest (over exact stored bytes) | |
+| `remediation_plan_sha256` | TEXT NOT NULL CHECK (length(remediation_plan_sha256) = 64 AND remediation_plan_sha256 NOT GLOB '*[^0-9a-f]*') | Server-computed remediation-plan digest (over exact stored bytes) | |
+| `source_snapshot_sha256` | TEXT NOT NULL CHECK (length(source_snapshot_sha256) = 64 AND source_snapshot_sha256 NOT GLOB '*[^0-9a-f]*') | Aggregate hash over the exact immutable snapshot envelope and stored bodies | |
 | `captured_at` | TEXT NOT NULL | ISO 8601 UTC timestamp (RFC 3339) | |
 | `hashes_computed_by` | TEXT NOT NULL DEFAULT 'server' CHECK (hashes_computed_by = 'server') | Fixed to `"server"` | |
 | **Unique constraint** | `UNIQUE(snapshot_id)` | One snapshot per snapshot_id (NOT per incident_version pair) | |
@@ -349,13 +355,14 @@ All four tables are **additive** — they do not replace the existing `telemetry
 |--------|------|-------------|-------------|
 | `proposal_id` | TEXT PRIMARY KEY | NOT NULL, unique identifier (e.g., `"proposal-1"`) | |
 | `incident_id` | TEXT NOT NULL | FK → `incidents(incident_id)`, ON DELETE RESTRICT | |
-| `proposal_sha256` | TEXT NOT NULL CHECK (length = 64, match `^[0-9a-f]{64}$`) | Canonical hash of the `OperationProposal` record | |
+| `proposal_sha256` | TEXT NOT NULL CHECK (length(proposal_sha256) = 64 AND proposal_sha256 NOT GLOB '*[^0-9a-f]*') | Canonical hash of the `OperationProposal` record | |
+| `proposal_body` | TEXT NOT NULL | Complete canonical serialized `OperationProposal`, including `proposal_id`, `incident_id`, nested `OperationIntent` with all fields, `source_snapshot` reference, `created_at`, `proposal_sha256` | |
 | `source_snapshot_id` | TEXT NOT NULL | FK → `source_snapshots(snapshot_id)`, ON DELETE RESTRICT | |
 | `created_at` | TEXT NOT NULL | ISO 8601 UTC timestamp | |
-| `proposal_lifecycle_status` | TEXT NOT NULL DEFAULT 'PROPOSED' CHECK (proposal_lifecycle_status IN ('PROPOSED','AWAITING_APPROVAL','APPROVED','BLOCKED','CANCELLED')) | Proposal lifecycle state — **separate from immutable OperationProposal content** | |
-| `version` | INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1) | Schema version within the proposal | |
 
 **Foreign keys**: `incident_id` references `incidents(incident_id)` with `ON DELETE RESTRICT`; `source_snapshot_id` references `source_snapshots(snapshot_id)` with `ON DELETE RESTRICT`.
+
+**Check constraints** match the `OperationProposal` Pydantic contract: the proposal binds the source snapshot and exact intent, and its hash must recompute from its canonical content. The `proposal_body` provides the complete immutable representation; SQL CHECK constraints cannot recompute a Pydantic canonical hash, so the Python contract remains the authoritative format validator.
 
 **Check constraints** match the `OperationProposal` Pydantic contract: the proposal binds the source snapshot and exact intent, and its hash must recompute from its canonical content. `proposal_lifecycle_status` is kept separate from the immutable proposal body; see Decision 3 in Section 3.
 
@@ -365,9 +372,9 @@ All four tables are **additive** — they do not replace the existing `telemetry
 
 | Column | Type | Constraints | Description |
 |--------|------|-------------|-------------|
-| `idempotency_key_sha256` | TEXT PRIMARY KEY | NOT NULL, length = 64, match `^[0-9a-f]{64}$` | SHA-256 of the scoped key + request payload; never the raw key | |
+| `idempotency_key_sha256` | TEXT PRIMARY KEY | NOT NULL, length = 64, CHECK (length(idempotency_key_sha256) = 64 AND idempotency_key_sha256 NOT GLOB '*[^0-9a-f]*') | SHA-256 of the scoped key + request payload; never the raw key | |
 | `scope` | TEXT NOT NULL | Serialized `RequestIdempotencyScope` (JSON) | |
-| `request_payload_sha256` | TEXT NOT NULL CHECK (length = 64, match `^[0-9a-f]{64}$`) | Canonical hash of the normalized caller request intent | |
+| `request_payload_sha256` | TEXT NOT NULL CHECK (length(request_payload_sha256) = 64 AND request_payload_sha256 NOT GLOB '*[^0-9a-f]*') | Canonical hash of the normalized caller request intent | |
 | `linked_resource_type` | TEXT NOT NULL CHECK (linked_resource_type IN ('proposal','execution')) | Type of linked resource | |
 | `linked_resource_id` | TEXT NOT NULL | Identifier of the linked resource | |
 | `response_reference` | TEXT NOT NULL | Reference returned to the caller | |
@@ -386,27 +393,42 @@ All four tables are **additive** — they do not replace the existing `telemetry
 | Column | Type | Constraints | Description |
 |--------|------|-------------|-------------|
 | `event_id` | TEXT PRIMARY KEY | NOT NULL, application-assigned Identifier (e.g., `"event-1"`) | String identifier, not integer surrogate |
-| `incident_id` | TEXT NOT NULL | FK → `incidents(incident_id)`, ON DELETE RESTRICT | |
-| `proposal_id` | TEXT | FK → `operation_proposals(proposal_id)`, ON DELETE SET NULL | Nullable |
-| `source_snapshot_id` | TEXT | FK → `source_snapshots(snapshot_id)`, ON DELETE SET NULL | Nullable |
-| `idempotency_key_sha256` | TEXT | FK → `request_idempotency(idempotency_key_sha256)`, ON DELETE SET NULL | Nullable |
+| `incident_id` | TEXT | FK → `incidents(incident_id)`, ON DELETE RESTRICT | Nullable | |
+| `proposal_id` | TEXT | FK → `operation_proposals(proposal_id)`, ON DELETE RESTRICT | Nullable |
+| `source_snapshot_id` | TEXT | FK → `source_snapshots(snapshot_id)`, ON DELETE RESTRICT | Nullable |
+| `idempotency_key_sha256` | TEXT | FK → `request_idempotency(idempotency_key_sha256)`, ON DELETE RESTRICT | Nullable |
 | `event_type` | TEXT NOT NULL CHECK (event_type IN ('proposal_created','proposal_blocked','source_snapshot_reconstructed','source_snapshot_validated','request_idempotency_replay','request_idempotency_conflict')) | Exact existing `AuditEventType` names only | |
 | `occurred_at` | TEXT NOT NULL | ISO 8601 UTC timestamp | |
-| `actor` | TEXT NOT NULL CHECK (actor IS NULL OR json_valid(actor)) | Full `ActorContext` serialized as JSON, or NULL; NOT flattened to "system"/"operator" enum | |
+| `actor` | TEXT CHECK (actor IS NULL OR json_valid(actor)) | Full `ActorContext` serialized as JSON, or NULL; NOT flattened to "system"/"operator" enum | |
 | `details` | TEXT NOT NULL | JSON string of sorted `(key, value)` pairs, bounded keys/values, no sensitive keys, no nested structures, no arrays | Matches `AuditEvent` contract's `details` field |
-| `event_sha256` | TEXT NOT NULL CHECK (length = 64, match `^[0-9a-f]{64}$`) | Integrity checksum, computed by `seal_audit_event()` | |
+| `event_sha256` | TEXT NOT NULL CHECK (length(event_sha256) = 64 AND event_sha256 NOT GLOB '*[^0-9a-f]*') | Integrity checksum, computed by `seal_audit_event()` | |
+| `event_body` | TEXT NOT NULL | Complete canonical serialized `AuditEvent` body, retaining every field including optional `ActorContext`, provenance fields, `details`, and `event_sha256` | |
 
 **Check constraints** use **only** the existing `AuditEventType` literal values: `proposal_created`, `proposal_blocked`, `source_snapshot_reconstructed`, `source_snapshot_validated`, `request_idempotency_replay`, `request_idempotency_conflict`. No approval/dispatch/recovery audit events are added to 0.28.2 behavior.
 
 **`details` column**: Stores a JSON string of sorted `(key, value)` pairs, bounded keys and values, no sensitive detail keys (no `token`, `secret`, `password`, `credential`, `apikey`, `api_key`, `private_key`, `authorization`, `cookie`, `session`), no nested structures, no arrays. This matches the `AuditEvent` contract's `details` field. Keys must be bounded lowercase ASCII tokens (`AuditDetailKey`). Values are `AuditDetailValue` (StrictInt, StrictBool, or bounded string). Details must be sorted by key without duplicates.
 
-**No destructive FK actions**: 
+**No destructive FK actions**:
 - `FOREIGN KEY (incident_id) REFERENCES incidents(incident_id) ON DELETE RESTRICT`
-- `FOREIGN KEY (proposal_id) REFERENCES operation_proposals(proposal_id) ON DELETE SET NULL`
-- `FOREIGN KEY (source_snapshot_id) REFERENCES source_snapshots(snapshot_id) ON DELETE SET NULL`
-- `FOREIGN KEY (idempotency_key_sha256) REFERENCES request_idempotency(idempotency_key_sha256) ON DELETE SET NULL`
+- `FOREIGN KEY (proposal_id) REFERENCES operation_proposals(proposal_id) ON DELETE RESTRICT`
+- `FOREIGN KEY (source_snapshot_id) REFERENCES source_snapshots(snapshot_id) ON DELETE RESTRICT`
+- `FOREIGN KEY (idempotency_key_sha256) REFERENCES request_idempotency(idempotency_key_sha256) ON DELETE RESTRICT`
 
-**Append-only enforcement**: The audit table is insert-only at the store-API boundary. The store methods (e.g., `IncidentStore`) never perform UPDATE or DELETE on `execution_audit_events`. Additionally, a database trigger may enforce append-only: `CREATE TRIGGER audit_append_only AFTER UPDATE ON execution_audit_events BEGIN SELECT 1 WHERE 1=2; END;` — this trigger always rejects UPDATE. A similar trigger rejects DELETE. The actual limitation is that a DB-file/schema privileged actor can still rewrite the database; triggers and `event_sha256` do not make SQLite tamper-proof. The design makes the intent clear: audit history is append-only by application and storage discipline.
+**Append-only enforcement**: The audit table is insert-only at the store-API boundary. The store methods (e.g., `IncidentStore`) never perform UPDATE or DELETE on `execution_audit_events`. Additionally, database triggers enforce append-only: `
+
+  CREATE TRIGGER execution_audit_events_no_update
+  BEFORE UPDATE ON execution_audit_events
+  BEGIN
+      SELECT RAISE(ABORT, 'execution_audit_events is append-only');
+  END;
+
+  CREATE TRIGGER execution_audit_events_no_delete
+  BEFORE DELETE ON execution_audit_events
+  BEGIN
+      SELECT RAISE(ABORT, 'execution_audit_events is append-only');
+  END;
+
+  The actual limitation is that a DB-file/schema privileged actor can still rewrite the database; triggers and `event_sha256` do not make SQLite tamper-proof. The design makes the intent clear: audit history is append-only by application and storage discipline.
 
 **Which Phase 0.28.2 event types are actually emitted**:
 - `proposal_created` — when a new proposal is atomically created (within the same `BEGIN IMMEDIATE`/`COMMIT` transaction as the snapshot/proposal/idempotency persistence)
@@ -448,35 +470,35 @@ The following flow is derived from `request_idempotency_key_sha256()` in `execut
 def handle_idempotent_request(raw_key: str, scope: RequestIdempotencyScope, now: datetime):
     # Step 1: Derive scoped key fingerprint (raw key never persisted/logged)
     key_sha256 = request_idempotency_key_sha256(raw_key=raw_key, scope=scope)
-    
+
     # Step 2: Pre-check before source reconstruction
     existing = query_idempotency_record(key_sha256, scope=scope)
     if existing is not None:
-        if existing.request_payload_sha256 == compute_request_payload_sha256(raw_key, scope):
+        if existing.request_payload_sha256 == canonical_contract_sha256(normalized_request_intent, record_type="request-payload"):
             # Replay: return the existing linked proposal
             return existing.linked_resource_id, "replay"
         else:
             # Conflict: same scope/key, different payload
             record_conflict_audit_event(key_sha256, scope, "different_payload")
             return existing.linked_resource_id, "conflict"
-    
+
     # Step 3: Source chain reconstruction (expensive; only for new requests)
     source_bundle = reconstruct_source_chain(...)  # get_incident_evidence → build_evidence_snapshot
-    
+
     # Step 4: Begin exclusive write transaction
     try:
         with write_transaction() as conn:
             # Step 5: Re-check within transaction
             existing2 = query_idempotency_record(key_sha256, scope=scope, lock=True)
             if existing2 is not None:
-                if existing2.request_payload_sha256 == compute_request_payload_sha256(raw_key, scope):
+                if existing2.request_payload_sha256 == canonical_contract_sha256(normalized_request_intent, record_type="request-payload"):
                     # Another request won; return existing proposal
                     return existing2.linked_resource_id, "replay"
                 else:
                     # Different payload conflict
                     record_conflict_audit_event(key_sha256, scope, "different_payload")
                     return existing2.linked_resource_id, "conflict"
-            
+
             # Step 6: Insert atomically
             snapshot_id = insert_source_snapshot(source_bundle, now)
             proposal_id = insert_operation_proposal(snapshot_id, source_bundle, now)
@@ -532,11 +554,11 @@ The migration runner uses `PRAGMA user_version` as the single authoritative appl
 ```python
 def migration_runner(db_path: Path) -> str:
     """Run ordered migrations and return the final user_version."""
-    
+
     with _connect(db_path) as conn:
         # Step 1: Read current user_version
         current_version = conn.execute("PRAGMA user_version").fetchone()[0]
-        
+
         # Step 2: Validate schema shape for the current version
         if current_version == 0:
             # Truly empty or unversioned database
@@ -555,37 +577,38 @@ def migration_runner(db_path: Path) -> str:
                 # Schema is valid Phase 0.27; stamp as v1
                 conn.execute("PRAGMA user_version = 1")
                 current_version = 1
-        
+
         elif current_version == 1:
             # Already at validated Phase 0.27 baseline
             # Apply Phase 0.28.2 additive migration
             apply_0_28_2_additive_migration(conn)
             conn.execute("PRAGMA user_version = 2")
             current_version = 2
-        
+
         elif current_version == 2:
             # Already at Phase 0.28.2 schema; idempotent no-op
             pass
-        
+
         else:
             # Unsupported future version
             raise StoreError(f"unsupported schema version {current_version}; migration aborted")
-        
+
         # Step 7: Verify final state
         verify_schema(conn)
-        
+
         return str(current_version)
-    
-    # Rollback: if any step fails, rollback DDL and reset user_version
-    # (See test: "failed migration rollback of DDL and version value")
+
+        # Rollback: if any step fails, the transaction is rolled back,
+    which undoes all DDL and PRAGMA user_version changes.
+    (See test: "failed migration rollback of DDL and version value")
 ```
 
 ### 7.3 Rollback specification
 
 If a migration fails partway through:
 1. **Roll back DDL changes**: The migration must be structured so that all DDL statements within the transaction can be rolled back by SQLite `ROLLBACK`.
-2. **Reset `user_version`**: After `ROLLBACK`, explicitly set `PRAGMA user_version` back to its pre-migration value.
-3. **Test requirement**: A test verifies "failed migration rollback of DDL and version value" — after a deliberate DDL failure, `user_version` is correctly restored and the database is in a consistent pre-migration state.
+2. **No manual user_version reset needed**: Because `PRAGMA user_version` changes are part of the same `BEGIN IMMEDIATE`/`COMMIT` transaction, a `ROLLBACK` automatically restores the pre-migration value.
+3. **Test requirement**: A test verifies "failed migration rollback of DDL and version value" — after a deliberate DDL failure, `user_version` is correctly restored to its pre-migration value and the database retains its exact valid pre-migration schema; a subsequent retry can migrate successfully.
 
 ### 7.4 Schema validation (what the migration runner checks)
 
