@@ -1479,6 +1479,23 @@ def test_unreadable_pre_observation_not_proof_of_match() -> None:
         attempt_id="attempt-1",
     )
 
+
+# ---------------------------------------------------------------------------
+# New: ObservedTargetState rejects internally contradictory unreadable state
+# ---------------------------------------------------------------------------
+def test_observation_unreadable_rejects_observed_value() -> None:
+    """ObservedTargetState rejects internally contradictory unreadable state.
+
+    An unreadable target_version must not carry an observed value. The model
+    validator enforces this invariant: target_version_readable=False with a
+    non-None target_version raises ValidationError.
+    """
+    with pytest.raises(ValidationError, match="unreadable target_version"):
+        observed_state(
+            target_version=1,
+            target_version_readable=False,
+        )
+
 # ---------------------------------------------------------------------------
 # Correction B.7: absent before_observation remains optional
 # ---------------------------------------------------------------------------
