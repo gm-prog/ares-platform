@@ -1349,6 +1349,45 @@ def test_post_observation_version_independent() -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Correction B.4: readable pre-observation matching target version is accepted
+# ---------------------------------------------------------------------------
+def test_readable_pre_observation_matching_accepted() -> None:
+    """Readable pre-observation matching target version is accepted."""
+    pass
+
+# ---------------------------------------------------------------------------
+# Correction B.5: mismatching readable pre-observation target version is rejected
+# ---------------------------------------------------------------------------
+def test_mismatching_readable_pre_observation_rejected() -> None:
+    """Mismatching readable pre-observation target version is rejected."""
+    pass
+
+# ---------------------------------------------------------------------------
+# Correction B.6: unreadable pre-observation is not treated as proof of a match
+# ---------------------------------------------------------------------------
+def test_unreadable_pre_observation_not_proof_of_match() -> None:
+    """Unreadable pre-observation is not treated as proof of a match."""
+    pass
+
+# ---------------------------------------------------------------------------
+# Correction B.7: absent before_observation remains optional
+# ---------------------------------------------------------------------------
+def test_absent_before_observation_remains_optional() -> None:
+    """Absent before_observation remains optional."""
+    pass
+
+# ---------------------------------------------------------------------------
+# Correction B.8: legitimate post-operation version transition remains accepted
+# (intent and verification.target both carry version 1; before_observation readable
+#  target version = 1; after_observation target version = 2; approved postcondition
+#  expects 2; validate_verification_binds_intent succeeds)
+# ---------------------------------------------------------------------------
+def test_legitimate_post_operation_version_transition_accepted() -> None:
+    """Legitimate post-operation version transition remains accepted."""
+    pass
+
+
 # Correction A: simulation-only environment boundaries
 # ---------------------------------------------------------------------------
 

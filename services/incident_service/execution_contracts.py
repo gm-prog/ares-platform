@@ -1298,15 +1298,25 @@ def validate_verification_binds_intent(
     source of actual values, so a correctly recomputed hash over a false claim is
     still rejected.
 
-    The verification's target_type, target_id, environment, and target_version
-    must exactly match the approved intent.target. A legitimate post-operation
-    target-version change belongs in after_observation.target_version. That
-    observed post-operation value is compared with the approved target-version
-    postcondition, not with the approved pre-dispatch version.
+    Exact matching semantics for version-bearing fields:
+
+    - verification.target.target_version must exactly equal
+      intent.target.target_version.
+    - If before_observation is present and its target_version_readable flag is True,
+      then before_observation.target_version must equal intent.target.target_version.
+    - If before_observation.target_version_readable is False, the unreadable value
+      carries no value and is not compared as if known (no mismatch is invented).
+    - If before_observation is absent (None), the optional contract is preserved;
+      absence is not evidence of a precondition match.
+    - after_observation.target_version may legitimately differ from the approved
+      pre-dispatch version when the approved target-version postcondition expects that
+      change; it is checked against the approved postcondition, not by comparing it
+      directly to the pre-dispatch version.
 
     Raises ``ValueError`` on any mismatch. The verification's own canonical hash
     is re-asserted here so callers cannot reach this path with a mutated body.
     """
+
     if verification.execution_id != execution_id:
         raise ValueError(
             "verification belongs to another execution than the committed attempt"

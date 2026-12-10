@@ -71,7 +71,25 @@ Golden vectors, NFC equivalence, collision rejection, timestamp normalization, n
 
 `ExecutionVerification` validates its internal consistency only. Per-postcondition results carry an explicit tri-state `status` (`SATISFIED`, `NOT_SATISFIED`, `INCONCLUSIVE`), and `ObservedTargetState` marks `target_version_readable`/`current_marker_readable` so a genuinely absent marker (readable `None`) is distinct from an unreadable one. An unreadable field must be `INCONCLUSIVE`; it can never be recorded as a known failure. `SUCCEEDED`/`FAILED` require every required postcondition to be observed conclusively (`FAILED` with all not satisfied), `PARTIAL` requires a genuine mixed conclusive set, and `UNKNOWN` requires at least one real inconclusive required postcondition plus a reason.
 
-Binding a verification to the approved intent is an explicit pure cross-record API, `validate_verification_binds_intent(verification=..., intent=..., execution_id=..., attempt_id=..., reference=...)`. It rejects execution/attempt, operation and version, **target type/ID/environment/target_version**, verifier strategy, required-postcondition-set, postcondition-field/expected-value, and observed-value drift; re-derives each status from `after_observation` and the approved `equals` comparison; re-derives the classification; re-asserts the verification hash; and compares every `VerificationReference` field when one is supplied. A changed post-execution target version is not itself a mismatch, because only the approved pre-dispatch identity and environment are compared. `ExecutionOutcomeRecord` stores only the reference, so a future coordinator must retain the validated verification record and call this API before deriving the terminal reference.
+Binding a verification to the approved intent is an explicit pure cross-record API, `validate_verification_binds_intent(verification=..., intent=..., execution_id=..., attempt_id=..., reference=...)`. It rejects execution/attempt, operation and version, **target type/ID/environment/target_version**, verifier strategy, required-postcondition-set, postcondition-field/expected-value, and observed-value drift; re-derives each status from `after_observation` and the approved `equals` comparison; re-derives the classification; re-asserts the verification hash; and compares every `VerificationReference` field when one is supplied. Binding a verification to the approved intent is an explicit pure cross-record API,
+`validate_verification_binds_intent(verification=..., intent=..., execution_id=..., attempt_id=..., reference=...)`.
+It rejects execution/attempt, operation and version, **target type/ID/environment/target_version**,
+verifier strategy, required-postcondition-set, postcondition-field/expected-value, and observed-value drift;
+re-derives each status from `after_observation` and the approved `equals` comparison;
+re-derives the classification; re-asserts the verification hash; and compares every
+`VerificationReference` field when one is supplied.
+
+- verification.target binds exact target type, ID, environment, and approved target version.
+- If before_observation is present and its target version is readable, that version must equal
+  the approved target version.
+- If the before-observation version is unreadable or the observation is absent, this binding
+  helper makes no claim that the target-version precondition was observed or satisfied; preflight
+  validation remains separate.
+- after_observation.target_version is post-operation state. It may differ from the approved
+  pre-dispatch version when the approved target-version postcondition expects that change, and it
+  is checked against that postcondition.
+- This helper does not validate incident version/status preconditions because those values are
+  not part of its observation input. `ExecutionOutcomeRecord` stores only the reference, so a future coordinator must retain the validated verification record and call this API before deriving the terminal reference.
 
 - For an `UNKNOWN` outcome, an attempt is mandatory and an optional `verification_reference` must itself be classified `UNKNOWN` and belong to the same execution and attempt; verified references are rejected. The rule is shared by `ExecutionRecord` and `ExecutionOutcomeRecord`.
 - Reconciliation cannot rewrite a terminal outcome or its original evidence.
