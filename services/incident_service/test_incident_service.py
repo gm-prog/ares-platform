@@ -228,6 +228,7 @@ def test_incident_service_imports_only_allowed_modules():
         "sqlite3",
         "threading",
         "typing",
+        "unicodedata",
         "uuid",
         "fastapi",
         "pydantic",
