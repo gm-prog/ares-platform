@@ -194,7 +194,7 @@
 
     **State machine**:
 
-  python
+  ```python
   def migration_runner(db_path: Path) -> str:
       """Run ordered migrations and return the final user_version."""
       connection = _connect(db_path)
@@ -230,7 +230,7 @@
               apply_0_28_2_additive_migration(connection)
               connection.execute("PRAGMA user_version = 2")
               current_version = 2
-          elif current_version == 2:
+          if current_version == 2:
               # Already at Phase 0.28.2 schema; idempotent no-op
               pass
           else:
@@ -244,6 +244,7 @@
 
       # Verification while connection is open and before committing
       verify_schema(connection)
+```
 
 
   **Rollback specification**: If a migration fails partway through:
@@ -269,8 +270,9 @@
 ### 3.9 Use executable SQLite syntax, not pseudocode SQL masquerading as DDL (Resolved)
 - **Previous defect**: The document used pseudo-regex syntax such as `match '^[0-9a-f]{64}$'` as though SQLite directly understands it. It does not define this as built-in CHECK syntax.
 - **Resolution**: Valid SQLite-native pattern for SHA-256 text CHECK:
-  sql
+```sql
   CHECK (length(column_name) = 64 AND column_name NOT GLOB '*[^0-9a-f]*')
+```
 
   Use the actual column name and NOT NULL separately. Explain that the Pydantic contract remains the authoritative format validator as well. Do not use `REGEXP` or regex `MATCH` unless explicitly defining/registering the required SQL function on every connection and justifying that dependency; do not imply SQLite has a built-in regex function.
 
@@ -329,7 +331,7 @@ All four tables are **additive** — they do not replace the existing `telemetry
 | Column | Type | Constraints | Description |
 |--------|------|-------------|-------------|
 | `snapshot_id` | TEXT PRIMARY KEY | NOT NULL, unique identifier (e.g., `"snapshot-1"`) | |
-| `incident_id` | TEXT | FK → `incidents(incident_id)`, ON DELETE RESTRICT | Nullable | |
+| `incident_id` | TEXT NOT NULL REFERENCES incidents(incident_id) ON DELETE RESTRICT | |
 | `incident_version` | INTEGER NOT NULL CHECK (incident_version >= 0) | Incident version at capture time | |
 | `incident_status` | TEXT NOT NULL CHECK (incident_status IN ('OPEN','INVESTIGATING','ESCALATED','RESOLVED')) | Incident status at capture time | |
 | `evidence_format_version` | INTEGER NOT NULL CHECK (evidence_format_version = 1) | Phase 0.25 format version | |
@@ -341,6 +343,9 @@ All four tables are **additive** — they do not replace the existing `telemetry
 | `evidence_sha256` | TEXT NOT NULL CHECK (length(evidence_sha256) = 64 AND evidence_sha256 NOT GLOB '*[^0-9a-f]*') | Server-computed evidence digest (over exact stored bytes) | |
 | `investigation_sha256` | TEXT NOT NULL CHECK (length(investigation_sha256) = 64 AND investigation_sha256 NOT GLOB '*[^0-9a-f]*') | Server-computed investigation digest (over exact stored bytes) | |
 | `remediation_plan_sha256` | TEXT NOT NULL CHECK (length(remediation_plan_sha256) = 64 AND remediation_plan_sha256 NOT GLOB '*[^0-9a-f]*') | Server-computed remediation-plan digest (over exact stored bytes) | |
+| `evidence_body_sha256` | TEXT NOT NULL CHECK (length(evidence_body_sha256) = 64 AND evidence_body_sha256 NOT GLOB '*[^0-9a-f]*') | Persisted-body hash of the exact stored evidence_body TEXT | |
+| `investigation_body_sha256` | TEXT NOT NULL CHECK (length(investigation_body_sha256) = 64 AND investigation_body_sha256 NOT GLOB '*[^0-9a-f]*') | Persisted-body hash of the exact stored investigation_body TEXT | |
+| `remediation_plan_body_sha256` | TEXT NOT NULL CHECK (length(remediation_plan_body_sha256) = 64 AND remediation_plan_body_sha256 NOT GLOB '*[^0-9a-f]*') | Persisted-body hash of the exact stored remediation_plan_body TEXT | |
 | `source_snapshot_sha256` | TEXT NOT NULL CHECK (length(source_snapshot_sha256) = 64 AND source_snapshot_sha256 NOT GLOB '*[^0-9a-f]*') | Aggregate hash over the exact immutable snapshot envelope and stored bodies | |
 | `captured_at` | TEXT NOT NULL | ISO 8601 UTC timestamp (RFC 3339) | |
 | `hashes_computed_by` | TEXT NOT NULL DEFAULT 'server' CHECK (hashes_computed_by = 'server') | Fixed to `"server"` | |
@@ -372,7 +377,7 @@ All four tables are **additive** — they do not replace the existing `telemetry
 
 | Column | Type | Constraints | Description |
 |--------|------|-------------|-------------|
-| `idempotency_key_sha256` | TEXT PRIMARY KEY | NOT NULL, length = 64, CHECK (length(idempotency_key_sha256) = 64 AND idempotency_key_sha256 NOT GLOB '*[^0-9a-f]*') | SHA-256 of the scoped key + request payload; never the raw key | |
+| `idempotency_key_sha256` | TEXT PRIMARY KEY | NOT NULL, length = 64, CHECK (length(idempotency_key_sha256) = 64 AND idempotency_key_sha256 NOT GLOB '*[^0-9a-f]*') | SHA-256 of the raw key + scope; never the raw key | |
 | `scope` | TEXT NOT NULL | Serialized `RequestIdempotencyScope` (JSON) | |
 | `request_payload_sha256` | TEXT NOT NULL CHECK (length(request_payload_sha256) = 64 AND request_payload_sha256 NOT GLOB '*[^0-9a-f]*') | Canonical hash of the normalized caller request intent | |
 | `linked_resource_type` | TEXT NOT NULL CHECK (linked_resource_type = 'proposal') | Type of linked resource | |
@@ -393,7 +398,7 @@ All four tables are **additive** — they do not replace the existing `telemetry
 | Column | Type | Constraints | Description |
 |--------|------|-------------|-------------|
 | `event_id` | TEXT PRIMARY KEY | NOT NULL, application-assigned Identifier (e.g., `"event-1"`) | String identifier, not integer surrogate |
-| `incident_id` | TEXT | FK → `incidents(incident_id)`, ON DELETE RESTRICT | Nullable | |
+| `incident_id` | TEXT | FK → `incidents(incident_id)`, ON DELETE RESTRICT | Nullable |
 | `proposal_id` | TEXT | FK → `operation_proposals(proposal_id)`, ON DELETE RESTRICT | Nullable |
 | `source_snapshot_id` | TEXT | FK → `source_snapshots(snapshot_id)`, ON DELETE RESTRICT | Nullable |
 | `idempotency_key_sha256` | TEXT | FK → `request_idempotency(idempotency_key_sha256)`, ON DELETE RESTRICT | Nullable |
@@ -466,7 +471,7 @@ The following flow is derived from `request_idempotency_key_sha256()` in `execut
 
 ### 6.2 Detailed algorithm (pseudocode)
 
-python
+```python
 def handle_idempotent_request(raw_key: str, scope: RequestIdempotencyScope, now: datetime):
     # Step 1: Derive scoped key fingerprint (raw key never persisted/logged)
     key_sha256 = request_idempotency_key_sha256(raw_key=raw_key, scope=scope)
@@ -520,7 +525,7 @@ def handle_idempotent_request(raw_key: str, scope: RequestIdempotencyScope, now:
             return handle_idempotent_request(raw_key, scope, now)
         else:
             raise StoreError(f"could not acquire write transaction: {exc}")
-
+```
 
 ### 6.3 Key invariants
 
@@ -648,7 +653,7 @@ Each test must name the invariant, fixture/database state, operation, expected p
 - ✅ Full OperationProposal and nested OperationIntent persisted; exact `proposal_sha256` name used
 - ✅ ProposalLifecycleState kept separate from immutable OperationProposal (explicit design choice, not mixed in)
 - ✅ Full AuditEvent contract retained, including nullable `ActorContext`, string `event_id`, all needed provenance, and `event_sha256`
-- ✅ No audit CASCADE or SET NULL destroys/rewrites historical records (RESTRICT/SET NULL only)
+- ✅ No audit CASCADE or SET NULL destroys/rewrites historical records (RESTRICT only)
 - ✅ Request-key fingerprint uses existing `request_idempotency_key_sha256()` only; payload fingerprint is separate and fully specified
 - ✅ No invented `expires_at`; retention/tombstone semantics match the contract and architecture-v2
 - ✅ Fresh empty DB reaches user_version 2; v0 populated legacy, v1, v2, and future versions all have exact behavior
