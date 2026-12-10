@@ -498,15 +498,44 @@ def _migrate(self) -> int:
 
         except sqlite3.OperationalError as exc:
 
-            # _write() does not retry COMMIT. If COMMIT failed while a reader held
+            # Classify using sqlite_errorcode/ sqlite_errorname (Python 3.11+),
+            # following the shared classifier from §7.4 instead of unconditionally
+            # reporting a "busy timeout."
+            primary_code = None
+            if hasattr(exc, "sqlite_errorcode") and exc.sqlite_errorcode is not None:
 
-            # the DB, the transaction may still be active: roll back, bounded StoreError.
+                primary_code = exc.sqlite_errorcode & 0xFF
 
-            if connection.in_transaction:
+            if primary_code == 5:  # SQLITE_BUSY (including extended BUSY values)
 
-                connection.execute("ROLLBACK")
+                # lock/busy contention. Respect the existing 5-second configured timeout.
+                # Do not retry DDL inside a partially completed transaction.
+                if connection.in_transaction:
 
-            raise StoreError("could not complete schema migration within bounded busy timeout") from exc
+                    connection.execute("ROLLBACK")
+
+                raise StoreError("schema migration blocked by database busy/lock contention; timeout of 5 seconds exhausted") from exc
+
+            elif primary_code == 6:  # SQLITE_LOCKED (including extended LOCKED values)
+
+                # a distinct locking/connection-use condition (same-connection contention).
+                # It is NOT labelled a busy timeout; do not apply busy-retry semantics.
+                if connection.in_transaction:
+
+                    connection.execute("ROLLBACK")
+
+                raise StoreError("schema migration blocked by database lock held by another connection") from exc
+
+            else:
+
+                # Any other OperationalError (no/unknown code, or a different primary code):
+                # propagate as a generic bounded storage/migration StoreError that does
+                # not claim lock contention; include no invented exception type.
+                if connection.in_transaction:
+
+                    connection.execute("ROLLBACK")
+
+                raise StoreError("schema migration failed with an operational storage error") from exc
 
     # _connect finally closes the connection on every path.
 
@@ -810,7 +839,22 @@ CREATE INDEX IF NOT EXISTS idx_operation_proposals_snapshot ON operation_proposa
 
 `proposal_body` is the complete canonical `OperationProposal` (full nested `OperationIntent`, source reference, timestamp, `proposal_sha256`). No lifecycle fields: `ProposalLifecycleState` stays a separate contract and its persistence is deferred. On read: reconstruct/Pydantic-validate the full proposal, recompute `proposal_sha256`, verify `proposal.incident_id == proposal.source_snapshot.incident_id`, and verify source-row identity/agreement.
 
+### 5.2 Proposal SQL-projection inventory (Remediation D)
 
+| SQL projection | Authoritative value | Exact read-time comparison |
+|---|---|---|
+| `proposal_id` | `OperationProposal.proposal_id` | Exact string equality |
+| `incident_id` | `OperationProposal.incident_id` | Exact string equality; also require `proposal.source_snapshot.incident_id == proposal.incident_id` |
+| `proposal_sha256` | `OperationProposal.proposal_sha256` | Exact equality, and Pydantic model validator recomputation using `canonical_contract_sha256(..., record_type="operation-proposal", exclude=("proposal_sha256",))` — the hash excludes `proposal_sha256` itself |
+| `proposal_body` | Whole validated `OperationProposal` | Parse with `OperationProposal.model_validate_json(...)`. Recompute canonical serialization using `canonical_json_body` over the fully validated model dump (defaults materialized). Require exact stored-body equality if canonical text is the storage invariant. |
+| `source_snapshot_id` | `OperationProposal.source_snapshot.snapshot_id` | Exact string equality; the referenced source row must exist and must match all `SourceSnapshotReference` fields |
+| `created_at` | `OperationProposal.created_at` | Exact canonical timestamp string equality using the canonical timestamp representation used by `canonical_json_body` |
+
+**Write rule:** Construct a fully validated/sealed `OperationProposal`; serialize the complete model including materialized defaults with `canonical_json_body(model.model_dump(mode="python"))`; populate every SQL projection only from that same sealed model; ensure the row is inserted once and treated immutable. Do not build projection values from separate unvalidated request fields.
+
+**Read rule:** Fetch all projections and body in one coherent transaction; `OperationProposal.model_validate_json(proposal_body)`. Rely on its validator to recompute the proposal hash while excluding `proposal_sha256`. Compute canonical serialization from the validated model and compare it with stored `proposal_body` if canonical text is required. Derive each projection from the validated model and compare exactly, including no implicit string/date coercion and no NULL substitutions. Verify source row identity and hashes as R2-A specifies.
+
+Reject malformed body, invalid hash, canonical-body mismatch, projection mismatch, missing snapshot, or proposal/snapshot cross-reference mismatch. Never silently repair, prefer one representation, or return a partial object.
 
 ### 5.3 `request_idempotency`
 
@@ -1008,6 +1052,12 @@ ProposalRequestResult = ProposalCreatedResult | ProposalReplayResult | Idempoten
 
 ```
 
+class ProposalBlockedResult:  # coordinator-local pseudotype for §6.3 B1-5 blocked-path return
+    status: str = "blocked"
+    detail: str = "creation freshness mismatch; creation transaction rolled back; separate proposal_blocked event committed"
+
+```
+
 
 
 Same scope/key/same payload → `ProposalReplayResult` (original proposal). Same scope/key/different payload → `IdempotencyConflictResult`. A conflict never returns the existing proposal ID in a success-shaped result.
@@ -1015,6 +1065,14 @@ Same scope/key/same payload → `ProposalReplayResult` (original proposal). Same
 
 
 **Scope-actor binding enforcement (Remediation C)**: `scope.actor_id` must exactly equal `actor.actor_id`; mismatch is rejected before looking up or mutating an idempotency record. The coordinator validates actor/scope agreement before either lookup path. A mismatch is rejected with a deterministic error and may warrant an audit event; if the addendum does not include a suitable event type, it is called out as a separate owner/design question. Do not accept a mismatch and "fix it" silently by overwriting either field.
+
+**Scope derivation and trust boundary (Remediation B)**: The coordinator derives scope internally from a trusted internal `ActorContext` and a server-resolved incident identifier. The derivation order and trust checks are:
+
+1. **actor_id** is obtained exclusively from the trusted internal `ActorContext.actor_id`. The actor is never supplied by the client or derived from untrusted HTTP body JSON. The `ActorContext` is a data contract, not authentication proof; its Pydantic validation and frozen/immutable behavior do not establish who created it.
+2. **request_operation** is a server-owned constant for the single proposal-creation operation in this phase. The design adopts `"proposal.create"` as the explicitly proposed server-owned constant for this coordinator, labeled as a coordinator constant (not a pre-existing contract literal).
+3. **resource_scope** is the canonical incident identifier resolved/validated by the server-side request/service context. It is not an arbitrary caller-provided scope string. The selected incident identifier must match the incident represented by the reconstructed source bundle and persisted snapshot.
+4. **Scope construction**: The coordinator constructs `RequestIdempotencyScope` internally from those three values: `actor_id`, `request_operation`, and `resource_scope`. If a preconstructed `RequestIdempotencyScope` is passed between trusted internal functions, the coordinator asserts `scope.actor_id == actor.actor_id`, `scope.request_operation == PROPOSAL_CREATE_REQUEST_OPERATION`, and `scope.resource_scope == resolved_incident_id` before `request_idempotency_key_sha256()` or any database lookup. Mismatch is rejected deterministically before key hash, database lookup, audit append, or mutation.
+5. **Raw key secrecy**: The raw idempotency key remains secret input; only its hash (`request_idempotency_key_sha256`) is persisted. Never log, trace, return, or put it into audit details.
 
 ### 6.3 Algorithm (every variable defined; one transaction owner per path)
 
@@ -1038,26 +1096,21 @@ def handle_idempotent_request(
 
 
 
-    # Fast pre-check (read-only). A hit never returns yet: re-read under a write transaction.
+    # B1 — Creation freshness path (proposal_blocked call path, §6.3).
 
-    existing = query_idempotency_record(key_sha256)
-
-    if existing is None:
-
-        source_bundle = reconstruct_source_chain(intent)  # outside the write lock
-
-    else:
-
-        source_bundle = None
-
-
+    # B1-1 — Reconstruct outside the write lock. When the fast idempotency pre-check misses,
+    # reconstruct the coherent evidence → investigation → remediation source bundle using
+    # the existing read path. Preserve original Phase 0.25–0.27 serialization and hashes.
+    source_bundle = reconstruct_source_chain(intent)  # outside the write lock
 
     with self._connect() as connection:
 
         try:
 
-            with self._write(connection):  # single BEGIN IMMEDIATE owner; never nested
+            with self._write(connection):  # B1-2 — single BEGIN IMMEDIATE owner; never nested
 
+                # B1-3 — Re-read idempotency. Under the write lock, re-read. If a record exists,
+                # handle conflict/replay as §§4 and 5 require; do not continue creation.
                 existing = query_idempotency_record(key_sha256)  # re-read/revalidate under lock
 
                 if existing is not None:
@@ -1078,8 +1131,44 @@ def handle_idempotent_request(
 
                     return ProposalReplayResult(existing.linked_resource_id, existing.response_reference)
 
-                # Still absent: atomically persist snapshot + proposal + record + proposal_created event.
+                # B1-4 — Re-check current incident material state. Re-read the incident's
+                # current row inside the final write transaction and compare the exact required
+                # material-state tuple against the reconstructed snapshot: incident ID, version, and
+                # status. Verify the referenced incident still exists. Use exact source contract
+                # field semantics; do not infer new material fields.
+                incident_row = connection.execute(
 
+                    "SELECT incident_id, version, status FROM incidents WHERE incident_id = :iid",
+
+                    {"iid": source_bundle.incident_id if source_bundle else "unknown"}
+
+                ).fetchone()
+
+                if incident_row is None:
+
+                    raise _CreationFreshnessFailure  # incident no longer exists
+
+                # Compare exact material state: incident ID, version, status against snapshot
+                if (incident_row[0] != source_bundle.incident_id
+                        or incident_row[1] != source_bundle.incident_version
+                        or incident_row[2] != source_bundle.incident_status):
+
+                    raise _CreationFreshnessFailure  # freshness mismatch
+
+                # B1-5 — Freshness mismatch means rollback first, then audit separately.
+                # Raise a narrowly named internal freshness sentinel from inside _write() so
+                # _write() rolls back the entire creation attempt. Catch that sentinel outside
+                # the failed _write() context but while the connection is still open. Only after
+                # rollback has completed, start a new, short, independent _write(connection) and
+                # append exactly one proposal_blocked AuditEvent. Commit that separate audit
+                # transaction, then return/raise the documented blocked result.
+                # Never append the event inside the failed transaction and never claim it
+                # survives a rollback of its own transaction.
+
+                # B1-6 — Fresh state permits atomic creation. Persist snapshot, proposal,
+                # idempotency record, and proposal_created event together in the same write transaction.
+
+                # Persist snapshot, proposal, idempotency row, and proposal_created event atomically.
                 snapshot_id, proposal_id, proposal, response_reference = persist_new_proposal(
 
                     connection, source_bundle, intent, actor, now)
@@ -1092,13 +1181,60 @@ def handle_idempotent_request(
 
                 return ProposalCreatedResult(proposal_id, response_reference)
 
+        except _CreationFreshnessFailure:
+
+            # _write() has already rolled back. Catch the sentinel outside the failed
+            # _write() context but while the connection is still open. Only after rollback
+            # has completed, start a new, short, independent _write(connection) and append
+            # exactly one proposal_blocked AuditEvent. Commit that separate audit transaction,
+            # then return/raise the documented blocked result.
+            with self._write(connection):
+
+                append_audit(connection, "proposal_blocked", actor, now, key_sha256,
+                             incident_id=source_bundle.incident_id if source_bundle else None)
+
+            return ProposalBlockedResult()
+
         except sqlite3.OperationalError as exc:
 
-            if connection.in_transaction:
+            # Classify using sqlite_errorcode/ sqlite_errorname (Python 3.11+),
+            # following the shared classifier from §7.4 instead of unconditionally
+            # reporting a "busy timeout."
+            primary_code = None
+            if hasattr(exc, "sqlite_errorcode") and exc.sqlite_errorcode is not None:
 
-                connection.execute("ROLLBACK")
+                primary_code = exc.sqlite_errorcode & 0xFF
 
-            raise StoreError("idempotent request could not be completed within bounded busy timeout") from exc
+            if primary_code == 5:  # SQLITE_BUSY (including extended BUSY values)
+
+                # lock/busy contention. Respect the existing 5-second configured timeout.
+                # Do not retry DDL inside a partially completed transaction.
+                if connection.in_transaction:
+
+                    connection.execute("ROLLBACK")
+
+                raise StoreError("idempotent request blocked by database busy/lock contention; timeout of 5 seconds exhausted") from exc
+
+            elif primary_code == 6:  # SQLITE_LOCKED (including extended LOCKED values)
+
+                # a distinct locking/connection-use condition (same-connection contention).
+                # It is NOT labelled a busy timeout; do not apply busy-retry semantics.
+                if connection.in_transaction:
+
+                    connection.execute("ROLLBACK")
+
+                raise StoreError("idempotent request blocked by database lock held by another connection") from exc
+
+            else:
+
+                # Any other OperationalError (no/unknown code, or a different primary code):
+                # propagate as a generic bounded storage/migration StoreError that does
+                # not claim lock contention; include no invented exception type.
+                if connection.in_transaction:
+
+                    connection.execute("ROLLBACK")
+
+                raise StoreError("idempotent request failed with an operational storage error") from exc
 
 ```
 
@@ -1209,6 +1345,58 @@ After applying DDL, the runner must validate:
 - Incompatible DDL raises a clear error; the migration does not silently proceed (inside the transaction, before COMMIT)
 
 
+
+### 7.5 Migration helper contracts (Remediation E.2)
+
+The following five design contracts are referenced from §3.8 and §7.4. They are design specifications for the migration pseudocode; they do not claim that these functions already exist in the product code.
+
+#### 1. `is_database_empty(connection: sqlite3.Connection) -> bool`
+
+- Read-only; called only after the connection has foreign-key/busy-timeout configuration and after the migration writer transaction has started.
+- Returns **True** only when there are no application-owned tables, indexes, views, or triggers in `main.sqlite_schema`; account for SQLite-internal objects such as `sqlite_sequence` and autoindexes without mistaking them for application objects.
+- Must **not** use a broad `NOT LIKE 'sqlite_%'` predicate as the only proof that a database is empty if that would ignore an internal object that signals prior application DDL; define the exact allowed internal-object treatment. The safest acceptable behavior is to **fail closed** when the file contains ambiguous internal schema state.
+- Any unexpected user object means **not empty**; it must then pass the exact Phase 0.27 schema validator or the migration fails closed.
+- No mutation, no transaction opening, no SQL script execution.
+
+#### 2. `validate_baseline_schema(connection: sqlite3.Connection) -> None`
+
+- Read-only postcondition checker called after fresh bootstrap executes the pinned `SCHEMA_STATEMENTS` and before setting/accepting version 1.
+- Verifies the exact four original table definitions (`telemetry_observations`, `incidents`, `alerts`, `incident_events`), their column order/declared type/nullability/default/PK semantics, checks, unique constraint, foreign keys and seven named explicit indexes listed in the helper inventory below.
+- Verifies no extra application tables/views/triggers/indexes and allows only SQLite-generated internal objects required by those definitions.
+- Raises existing `StoreError` (or a clearly documented schema-mismatch subclass only if one already exists in the baseline; do **not** invent a production exception class) on any mismatch. **Never** repairs or modifies.
+
+**Expected baseline schema inventory:**
+- Tables: `telemetry_observations`, `incidents`, `alerts`, `incident_events` (in that column order).
+- Indexes: `idx_telemetry_observed_at`, `idx_telemetry_service_observed_at`, `idx_incidents_updated_at`, `idx_incidents_service_updated_at`, `idx_incidents_status_updated_at`, `idx_alerts_incident`, `idx_incident_events_sequence`.
+- FK: `alerts.incident_id → incidents.incident_id` with default NO ACTION; `incident_events.incident_id → incidents.incident_id` with default NO ACTION.
+- No FK on `trigger_observation_id` or `observation_id`.
+- CHECK constraints as declared in the pinned `SCHEMA_STATEMENTS` (see Section 3.3).
+
+#### 3. `validate_phase_0_27_schema_shape(connection: sqlite3.Connection) -> bool`
+
+- Read-only recognizer for an unversioned, already-populated Phase 0.27 database (the pre-`user_version` migration case).
+- Returns **True** only if the whole existing operational schema exactly matches the source-grounded Phase 0.27 schema inventory below. It must **reject** partial tables, extra application objects, missing indexes, wrong column order/affinity/nullability/defaults, wrong CHECK/UNIQUE/FK definitions, unexpected triggers/views, and inconsistent internal schema evidence.
+- Does **not** mutate and does **not** "repair" the old database. Any exception while inspecting schema is **not** converted to **True**; fail closed with a migration error.
+
+**Expected Phase 0.27 schema inventory:**
+- Tables and column order/declared type/nullability/default/PK: `telemetry_observations` (observation_id TEXT PRIMARY KEY, observed_at TEXT NOT NULL, service_name TEXT NOT NULL, window_seconds REAL NOT NULL, request_count INTEGER NOT NULL, error_count INTEGER NOT NULL, error_rate_pct REAL NOT NULL, avg_latency_ms REAL NOT NULL, avg_success_latency_ms REAL NULL, avg_error_latency_ms REAL NULL, source_run TEXT NULL, received_at TEXT NOT NULL), `incidents` (incident_id TEXT PRIMARY KEY, service_name TEXT NOT NULL, severity TEXT NOT NULL CHECK IN ('low','medium','high','critical'), status TEXT NOT NULL CHECK IN ('OPEN','INVESTIGATING','ESCALATED','RESOLVED'), trigger_alert_id TEXT NOT NULL, trigger_condition TEXT NOT NULL, trigger_summary TEXT NOT NULL, trigger_observation_id TEXT NULL, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL CHECK (version >= 1)), `alerts` (alert_id TEXT PRIMARY KEY, status TEXT NOT NULL CHECK IN ('firing','resolved'), service_name TEXT NOT NULL, severity TEXT NOT NULL CHECK IN ('low','medium','high','critical'), condition TEXT NOT NULL, summary TEXT NOT NULL, fired_at TEXT NOT NULL, observation_id TEXT NULL, labels TEXT NOT NULL, incident_id TEXT NULL REFERENCES incidents(incident_id) with default NO ACTION, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL), `incident_events` (event_id INTEGER PRIMARY KEY AUTOINCREMENT, incident_id TEXT NOT NULL REFERENCES incidents(incident_id) with default NO ACTION, sequence INTEGER NOT NULL CHECK (sequence >= 1), event_type TEXT NOT NULL, status_before TEXT NULL, status_after TEXT NULL, actor TEXT NOT NULL CHECK IN ('system','operator'), reason TEXT NULL, created_at TEXT NOT NULL, metadata TEXT NOT NULL). Table UNIQUE constraint (incident_id, sequence).
+- Indexes: `idx_telemetry_observed_at` on telemetry_observations(observed_at DESC, observation_id DESC), `idx_telemetry_service_observed_at` on telemetry_observations(service_name, observed_at DESC, observation_id DESC), `idx_incidents_updated_at` on incidents(updated_at DESC, incident_id DESC), `idx_incidents_service_updated_at` on incidents(service_name, updated_at DESC, incident_id DESC), `idx_incidents_status_updated_at` on incidents(status, updated_at DESC, incident_id DESC), `idx_alerts_incident` on alerts(incident_id), `idx_incident_events_sequence` on incident_events(incident_id, sequence).
+- FK: `alerts.incident_id → incidents.incident_id` with default NO ACTION; `incident_events.incident_id → incidents.incident_id` with default NO ACTION. No FK on `trigger_observation_id` or `observation_id`.
+- CHECK constraints as declared in the pinned SCHEMA_STATEMENTS.
+
+#### 4. `apply_0_28_2_additive_migration(connection: sqlite3.Connection) -> None`
+
+- Executes exactly the four additive table definitions in §5 (source_snapshots, operation_proposals, request_idempotency, execution_audit_events) plus their explicitly named indexes and the two append-only audit triggers; do **not** modify any Phase 0.27 table or data.
+- Does **not** call `_connect`, `_write`, `BEGIN`, `COMMIT`, or any helper that opens its own transaction. The caller owns the one `IncidentStore._write(connection)` transaction.
+- `CREATE ... IF NOT EXISTS` may make an existing object a no-op; therefore it must be followed by `verify_schema` and **never** treated as proof that the existing object is correct.
+- No version stamping; `_migrate` owns all `PRAGMA user_version` changes.
+
+#### 5. `verify_schema(connection: sqlite3.Connection) -> None`
+
+- Read-only postcondition checker for the complete expected Phase 0.28.2 version-2 schema: the exact Phase 0.27 baseline plus all four additive tables, every named index, the two audit append-only triggers, and all declared column/check/unique/FK relationships.
+- Validates all required SQL object types/names, table layouts, indexes and their column/order/unique/partial properties, FKs/actions, and CHECK/trigger definitions. **No** additional unrecognized application objects are silently accepted.
+- Also require `PRAGMA integrity_check` to return **ok** if the design chooses it as a required schema/data integrity gate; **do not** confuse it with `PRAGMA foreign_key_check`. At minimum, `PRAGMA foreign_key_check` must return zero rows and `PRAGMA user_version` must equal 2 before commit.
+- Raises `StoreError` on a mismatch; **no** repair, **no** data transformation, **no** mutation.
 
 ---
 
