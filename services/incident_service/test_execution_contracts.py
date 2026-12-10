@@ -1224,6 +1224,137 @@ def test_records_are_frozen() -> None:
 
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Correction B.1: valid version transition remains accepted
+# (intent and verification.target both carry version 1; after_observation reports 2)
+def test_valid_version_transition_accepted() -> None:
+    """Valid version transition remains accepted.
+
+    The approved intent and verification.target both carry version 1; after_observation
+    reports version 2; the approved postcondition expects 2; validate_verification_binds_intent succeeds.
+    """
+    intent_v1 = intent(
+        expected_postconditions=(
+            ExpectedPostcondition(postcondition_id="post-marker", field="current_marker", expected="ok"),
+            ExpectedPostcondition(postcondition_id="post-version", field="target_version", expected=2),
+        ),
+    )
+    verification_v1_after2 = verification(
+        after_observation=observed_state(target_version=2),
+        required_postcondition_ids=("post-marker", "post-version"),
+        checked_postcondition_ids=("post-marker", "post-version"),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker",
+                status="SATISFIED",
+                observed_value="ok",
+            ),
+            PostconditionResult(
+                postcondition_id="post-version",
+                status="SATISFIED",
+                observed_value=2,
+            ),
+        ),
+        passed_postcondition_ids=("post-marker", "post-version"),
+        failed_postcondition_ids=(),
+        classification="SUCCEEDED",
+    )
+    validate_verification_binds_intent(
+        verification=verification_v1_after2,
+        intent=intent_v1,
+        execution_id="execution-1",
+        attempt_id="attempt-1",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Correction B.2: verification target-version drift is rejected
+# (drift in target_version while identity/environment are correct)
+def test_verification_target_version_drift_rejected() -> None:
+    """Verification target-version drift is rejected.
+
+    Keep target type, target ID, and environment correct, but set verification.target.target_version
+    to a value different from the approved intent. Assert that the binding validator rejects
+    it with an error mentioning target_version.
+    """
+    # target and observed_state are built-in helpers in this module; use the module-level builders
+
+    # Build intent with target_version=1
+    intent_drift = intent(target=target(target_version=1))
+
+    # Build verification with target_version=2 (drift!) but correct identity/environment
+    verification_drift = verification(
+        target=target(target_version=2),  # drift: 2 vs approved 1
+        after_observation=observed_state(target_version=2),
+        required_postcondition_ids=("post-marker",),
+        checked_postcondition_ids=("post-marker",),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker",
+                status="SATISFIED",
+                observed_value="ok",
+            ),
+        ),
+        passed_postcondition_ids=("post-marker",),
+        failed_postcondition_ids=(),
+        classification="SUCCEEDED",
+    )
+
+    # The verification's hash will be recomputed by seal_execution_verification,
+    # but we need to test the validator directly.
+    # We call validate_verification_binds_intent which will check target_version
+    try:
+        validate_verification_binds_intent(
+            verification=verification_drift,
+            intent=intent_drift,
+            execution_id="execution-1",
+            attempt_id="attempt-1",
+        )
+        raise AssertionError("Expected ValueError was not raised")
+    except ValueError as e:
+        assert "target_version" in str(e).lower() or "Target version" in str(e),             f"Error message should mention target_version but got: {e}"
+
+
+# ---------------------------------------------------------------------------
+# Correction B.3: post-observation version remains independent
+# (after_observation.target_version differs but verification.target matches intent)
+def test_post_observation_version_independent() -> None:
+    """Post-observation version remains independent.
+
+    Keep verification.target.target_version equal to the approved version and change only
+    after_observation.target_version to the expected post-operation version. The validator
+    should continue to accept it when the postcondition is satisfied.
+    """
+    intent_v1 = intent(
+        expected_postconditions=(
+            ExpectedPostcondition(postcondition_id="post-marker", field="current_marker", expected="ok"),
+        ),
+    )
+    verification_v1_obs2 = verification(
+        after_observation=observed_state(target_version=2),
+        required_postcondition_ids=("post-marker",),
+        checked_postcondition_ids=("post-marker",),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker",
+                status="SATISFIED",
+                observed_value="ok",
+            ),
+        ),
+        passed_postcondition_ids=("post-marker",),
+        failed_postcondition_ids=(),
+        classification="SUCCEEDED",
+    )
+    # verification.target still has target_version=1 (matches intent)
+    # after_observation.target_version=2 (legitimate post-op observation)
+    validate_verification_binds_intent(
+        verification=verification_v1_obs2,
+        intent=intent_v1,
+        execution_id="execution-1",
+        attempt_id="attempt-1",
+    )
+
+
 # Correction A: simulation-only environment boundaries
 # ---------------------------------------------------------------------------
 

@@ -1298,7 +1298,16 @@ def validate_verification_binds_intent(
     source of actual values, so a correctly recomputed hash over a false claim is
     still rejected. A target version that legitimately changes from the approved
     pre-state is not itself a mismatch: only the approved pre-dispatch identity
-    and environment are compared.
+    and environment are compared unless the binding is enforced. The verification's
+    target must carry the same approved target_version as the intent. A legitimate
+    version change is represented by after_observation.target_version, which is
+    checked against the approved postcondition rather than against the approved
+    pre-dispatch version.
+
+    Specifically, verification.target.target_version must equal intent.target.target_version.
+    The approved postcondition's target_version expected value (in expected_postconditions)
+    may differ from intent.target.target_version, and it is after_observation.target_version
+    that is compared against that postcondition, not intent.target.target_version directly.
 
     Raises ``ValueError`` on any mismatch. The verification's own canonical hash
     is re-asserted here so callers cannot reach this path with a mutated body.
@@ -1321,6 +1330,11 @@ def validate_verification_binds_intent(
         raise ValueError("verification target_id does not match the intent")
     if verification.target.environment != intent.target.environment:
         raise ValueError("verification environment does not match the intent")
+    if verification.target.target_version != intent.target.target_version:
+        raise ValueError(
+            f"verification target_version {verification.target.target_version!r} "
+            f"does not match the approved intent target_version {intent.target.target_version!r}"
+        )
     if verification.verifier_strategy_id != intent.verifier_strategy_id:
         raise ValueError("verification verifier strategy ID does not match the intent")
     if verification.verifier_strategy_version != intent.verifier_strategy_version:
