@@ -1353,29 +1353,168 @@ def test_post_observation_version_independent() -> None:
 # Correction B.4: readable pre-observation matching target version is accepted
 # ---------------------------------------------------------------------------
 def test_readable_pre_observation_matching_accepted() -> None:
-    """Readable pre-observation matching target version is accepted."""
-    pass
+    """Readable pre-observation matching target version is accepted.
+
+    Constructs an approved intent and a verification whose before_observation
+    carries a readable target_version equal to the approved intent target version.
+    The cross-record validator must return normally: a matching readable
+    before-observation is accepted.
+    """
+    # Approved intent with target_version=1
+    intent_v1 = intent(
+        target=target(target_version=1),
+    )
+
+    # Verification with before_observation explicitly constructed:
+    # target_version=1, readable=True, matching the approved intent.
+    before_obs = observed_state(
+        target_version=1,
+        target_version_readable=True,
+        current_marker="old",
+    )
+    verification_v1 = verification(
+        before_observation=before_obs,
+        after_observation=observed_state(
+            target_version=1,
+            current_marker="ok",
+        ),
+        target=target(target_version=1),
+    )
+
+    # Cross-record validator should accept the matching readable pre-observation.
+    validate_verification_binds_intent(
+        verification=verification_v1,
+        intent=intent_v1,
+        execution_id="execution-1",
+        attempt_id="attempt-1",
+    )
 
 # ---------------------------------------------------------------------------
 # Correction B.5: mismatching readable pre-observation target version is rejected
 # ---------------------------------------------------------------------------
 def test_mismatching_readable_pre_observation_rejected() -> None:
-    """Mismatching readable pre-observation target version is rejected."""
-    pass
+    """Mismatching readable pre-observation target version is rejected.
+
+    Constructs an approved intent with target_version=1 and a verification whose
+    before_observation carries a readable target_version=2, which contradicts
+    the approved intent.  The cross-record validator must raise ValueError
+    identifying the before-observation target-version conflict.
+    """
+    # Approved intent with target_version=1
+    intent_v1 = intent(
+        target=target(target_version=1),
+    )
+
+    # Verification with before_observation target_version=2 (mismatch!) but
+    # readable=True.  The validator must reject this.
+    before_obs = observed_state(
+        target_version=2,
+        target_version_readable=True,
+        current_marker="old",
+    )
+    verification_drift = verification(
+        before_observation=before_obs,
+        after_observation=observed_state(
+            target_version=1,
+            current_marker="ok",
+        ),
+        target=target(target_version=1),
+    )
+
+    # The validator must reject the mismatching readable pre-observation.
+    with pytest.raises(ValueError, match="before_observation.*target_version"):
+        validate_verification_binds_intent(
+            verification=verification_drift,
+            intent=intent_v1,
+            execution_id="execution-1",
+            attempt_id="attempt-1",
+        )
 
 # ---------------------------------------------------------------------------
 # Correction B.6: unreadable pre-observation is not treated as proof of a match
 # ---------------------------------------------------------------------------
 def test_unreadable_pre_observation_not_proof_of_match() -> None:
-    """Unreadable pre-observation is not treated as proof of a match."""
-    pass
+    """Unreadable pre-observation is not treated as proof of a match.
+
+    Constructs a verification whose before_observation exists but has
+    target_version=None and target_version_readable=False.  The cross-record
+    validator must NOT raise a ValueError about a target-version mismatch,
+    because an unreadable value carries no known comparison and should not
+    be treated as proof that the precondition was satisfied.
+
+    The model's unreadability invariant is enforced explicitly: an unreadable
+    target_version cannot carry an observed value.
+    """
+    # Approved intent with target_version=1
+    intent_v1 = intent(
+        target=target(target_version=1),
+    )
+
+    # Verification with before_observation that is unreadable:
+    # target_version=None, target_version_readable=False.
+    # The model validator will enforce that an unreadable target_version cannot
+    # carry an observed value — this is the invariant we are exercising.
+    before_obs = observed_state(
+        target_version=None,
+        target_version_readable=False,
+        current_marker=None,
+        current_marker_readable=False,
+    )
+    verification_unreadable = verification(
+        before_observation=before_obs,
+        after_observation=observed_state(
+            target_version=1,
+            current_marker="ok",
+        ),
+        target=target(target_version=1),
+    )
+
+    # The validator must NOT raise a ValueError about target_version mismatch:
+    # an unreadable before_observation is not compared as a known value.
+    # A successful call does not prove the precondition was observed or satisfied.
+    validate_verification_binds_intent(
+        verification=verification_unreadable,
+        intent=intent_v1,
+        execution_id="execution-1",
+        attempt_id="attempt-1",
+    )
 
 # ---------------------------------------------------------------------------
 # Correction B.7: absent before_observation remains optional
 # ---------------------------------------------------------------------------
 def test_absent_before_observation_remains_optional() -> None:
-    """Absent before_observation remains optional."""
-    pass
+    """Absent before_observation remains optional.
+
+    Constructs a valid sealed verification with before_observation=None.
+    The cross-record validator must return normally: absence of a before-observation
+    does not make the record invalid, and it is not evidence that the
+    target-version precondition succeeded — it merely means the verification
+    record does not carry a supplemental before-observation.
+    """
+    # Approved intent with target_version=1
+    intent_v1 = intent(
+        target=target(target_version=1),
+    )
+
+    # Verification with before_observation explicitly absent (None).
+    verification_no_before = verification(
+        before_observation=None,
+        after_observation=observed_state(
+            target_version=1,
+            current_marker="ok",
+        ),
+        target=target(target_version=1),
+    )
+
+    # The validator must accept the record even though before_observation is absent.
+    # Absence is not evidence of precondition success; it only means the record
+    # does not carry a supplemental before-observation.
+    validate_verification_binds_intent(
+        verification=verification_no_before,
+        intent=intent_v1,
+        execution_id="execution-1",
+        attempt_id="attempt-1",
+    )
 
 # ---------------------------------------------------------------------------
 # Correction B.8: legitimate post-operation version transition remains accepted
@@ -1384,8 +1523,75 @@ def test_absent_before_observation_remains_optional() -> None:
 #  expects 2; validate_verification_binds_intent succeeds)
 # ---------------------------------------------------------------------------
 def test_legitimate_post_operation_version_transition_accepted() -> None:
-    """Legitimate post-operation version transition remains accepted."""
-    pass
+    """Legitimate post-operation version transition remains accepted.
+
+    The approved intent and verification.target both carry version 1;
+    before_observation has a readable target_version=1 (matching the intent);
+    after_observation.target_version=2 reflects a legitimate post-operation
+    observation.  The approved postcondition expects version 2, and the validator
+    must return normally — it checks after_observation against the approved
+    postcondition, not by comparing it directly to the pre-dispatch version.
+    """
+    # Approved intent with target_version=1 and a post-version postcondition
+    # expecting version 2 after the operation.
+    intent_v1 = intent(
+        expected_postconditions=(
+            ExpectedPostcondition(
+                postcondition_id="post-marker",
+                field="current_marker",
+                expected="ok",
+            ),
+            ExpectedPostcondition(
+                postcondition_id="post-version",
+                field="target_version",
+                expected=2,
+            ),
+        ),
+        target=target(target_version=1),
+    )
+
+    # Verification: verification.target.target_version=1 (matches intent),
+    # before_observation readable target_version=1 (matches intent),
+    # after_observation.target_version=2 (legitimate post-op change),
+    # postcondition results consistent with the approved post-version expectation.
+    verification_v1_obs2 = verification(
+        before_observation=observed_state(
+            target_version=1,
+            target_version_readable=True,
+            current_marker="old",
+        ),
+        after_observation=observed_state(
+            target_version=2,
+            current_marker="ok",
+        ),
+        required_postcondition_ids=("post-marker", "post-version"),
+        checked_postcondition_ids=("post-marker", "post-version"),
+        postcondition_results=(
+            PostconditionResult(
+                postcondition_id="post-marker",
+                status="SATISFIED",
+                observed_value="ok",
+            ),
+            PostconditionResult(
+                postcondition_id="post-version",
+                status="SATISFIED",
+                observed_value=2,
+            ),
+        ),
+        passed_postcondition_ids=("post-marker", "post-version"),
+        failed_postcondition_ids=(),
+        classification="SUCCEEDED",
+    )
+
+    # The validator must accept the legitimate post-operation version transition.
+    # after_observation.target_version=2 is checked against the approved
+    # post-condition, not by comparing it directly to the pre-dispatch version.
+    validate_verification_binds_intent(
+        verification=verification_v1_obs2,
+        intent=intent_v1,
+        execution_id="execution-1",
+        attempt_id="attempt-1",
+    )
 
 
 # Correction A: simulation-only environment boundaries

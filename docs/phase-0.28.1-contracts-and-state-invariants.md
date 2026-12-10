@@ -69,15 +69,14 @@ Golden vectors, NFC equivalence, collision rejection, timestamp normalization, n
 
 ### Verification binding and tri-state results
 
-`ExecutionVerification` validates its internal consistency only. Per-postcondition results carry an explicit tri-state `status` (`SATISFIED`, `NOT_SATISFIED`, `INCONCLUSIVE`), and `ObservedTargetState` marks `target_version_readable`/`current_marker_readable` so a genuinely absent marker (readable `None`) is distinct from an unreadable one. An unreadable field must be `INCONCLUSIVE`; it can never be recorded as a known failure. `SUCCEEDED`/`FAILED` require every required postcondition to be observed conclusively (`FAILED` with all not satisfied), `PARTIAL` requires a genuine mixed conclusive set, and `UNKNOWN` requires at least one real inconclusive required postcondition plus a reason.
-
-Binding a verification to the approved intent is an explicit pure cross-record API, `validate_verification_binds_intent(verification=..., intent=..., execution_id=..., attempt_id=..., reference=...)`. It rejects execution/attempt, operation and version, **target type/ID/environment/target_version**, verifier strategy, required-postcondition-set, postcondition-field/expected-value, and observed-value drift; re-derives each status from `after_observation` and the approved `equals` comparison; re-derives the classification; re-asserts the verification hash; and compares every `VerificationReference` field when one is supplied. Binding a verification to the approved intent is an explicit pure cross-record API,
-`validate_verification_binds_intent(verification=..., intent=..., execution_id=..., attempt_id=..., reference=...)`.
-It rejects execution/attempt, operation and version, **target type/ID/environment/target_version**,
-verifier strategy, required-postcondition-set, postcondition-field/expected-value, and observed-value drift;
-re-derives each status from `after_observation` and the approved `equals` comparison;
-re-derives the classification; re-asserts the verification hash; and compares every
-`VerificationReference` field when one is supplied.
+Binding a verification to the approved intent is an explicit pure cross-record API,
+`validate_verification_binds_intent(verification=..., intent=..., execution_id=...,
+attempt_id=..., reference=...)`. It rejects execution/attempt mismatch, operation and
+version mismatch, target type/ID/environment/target_version mismatch, verifier strategy
+mismatch, required-postcondition-set mismatch, postcondition-field/expected-value drift,
+and observed-value drift. It re-derives each status from `after_observation` and the
+approved `equals` comparison, re-derives the classification, re-asserts the verification
+hash, and compares every `VerificationReference` field when one is supplied.
 
 - verification.target binds exact target type, ID, environment, and approved target version.
 - If before_observation is present and its target version is readable, that version must equal
