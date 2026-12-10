@@ -9,8 +9,8 @@
 |------|-------|--------|
 | **Remote main SHA** (verified `git ls-remote origin refs/heads/main`) | `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` | Live GitHub fetch, December 2026 |
 | **PR #18 merged status** | **Merged** into main at `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` | GitHub PR #18 metadata; merge commit on main |
-| **PR #18 head SHA** | `aaadb417b53cf64aebec011d8080ac5c6ea7e1ea1` | `git rev-parse HEAD` in original workspace; confirmed via GitHub PR #18 metadata |
-| **PR #18 merge commit SHA** | `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` | Merge commit on main; `git merge-base --is-ancestor aadb417... main` confirms descent |
+| **PR #18 head SHA** | `adb417b53cf64aebec011d8080ac5c6ea7e1ea1` | `git rev-parse HEAD` in original workspace; confirmed via GitHub PR #18 metadata |
+| **PR #18 merge commit SHA** | `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` | Merge commit on main; `git merge-base --is-ancestor adb417... main` confirms descent |
 | **Post-merge CI run 48530142474** | Conclusion: success; all jobs passed (lint-and-test, hook-governance-windows, build-containers) | GitHub Actions run metadata |
 | **Current main on original workspace** | `418b8c3783dba79c09b8ac7ceda850ad48743c93` (Phase 0.27 merge) | `git rev-parse origin/main` in original workspace |
 | **Branch relationship** | Review branch `review/phase-0-28-2-architecture-decisions-20261210` is two commits ahead of main, zero behind; its only changed file is `review-artifacts/phase-0.28.2-architecture-decisions.md` | Git status verification |
@@ -153,7 +153,7 @@
 ### 3.6 Remove fields not present in the contracts; correct retention (Resolved)
 - **Removed**: `expires_at` from `request_idempotency` — the current `RequestIdempotencyRecord` has no such field.
 - **Retention**: Request-idempotency records are retained for at least the lifetime of the linked resource. A future compaction must retain a tombstone with `key_fingerprint`, `scope`, `request_payload_hash`, `linked_resource_identity`, `response_reference/creation details` required by the contract, and `tombstoned_at`. Never silently treat an old key as new.
-- **`linked_resource_type`**: Must align with the actual `OperationScope` contract. Phase 0.28.2 persists proposal requests only; `linked_resource_type IN ('proposal','execution')` is supported by the contract, but the design states that only proposal resources are created by this path while preserving contract compatibility.
+- **`linked_resource_type`**: Must align with the actual `OperationScope` contract. Phase 0.28.2 persists proposal requests only; the authorized phase invariant is `linked_resource_type = 'proposal'`. The full OperationScope literal set is `{proposal, approval, execution, reconciliation}`, but this creation path writes only `proposal`‑typed records with an explicit phase‑scope rationale.
 - **Tombstone semantics**: A tombstone is NOT an arbitrary time-based expiry. Do not invent an expiry window or permit purge while the linked resource is still retained. When `status='TOMBSTONE'`, the `idempotency_key_sha256` is retained even after the linked resource is deleted, to prevent a new request with the same key from being accepted.
 
 ### 3.7 Fix the request-idempotency event and replay semantics (Resolved)
@@ -285,10 +285,10 @@
 - **`UNIQUE(incident_id, incident_version)` on `source_snapshots`**: Removed. A source snapshot is time-captured and may legitimately differ while `incident_version` stays unchanged (e.g., new telemetry appended). Prefer `UNIQUE(snapshot_id)` unless a stronger invariant is established by source materials.
 - **No destructive FK actions on audit**: No `ON DELETE CASCADE` or `ON DELETE SET NULL` that deletes or rewrites audit history. Choices:
   - `FOREIGN KEY (incident_id) REFERENCES incidents(incident_id) ON DELETE RESTRICT` — prevents deleting an incident with existing audit events.
-  - `FOREIGN KEY (proposal_id) REFERENCES operation_proposals(proposal_id) ON DELETE SET NULL` — preserves audit row with NULL proposal reference.
-  - `FOREIGN KEY (source_snapshot_id) REFERENCES source_snapshots(snapshot_id) ON DELETE SET NULL` — same pattern.
-  - `FOREIGN KEY (idempotency_key_sha256) REFERENCES request_idempotency(idempotency_key_sha256) ON DELETE SET NULL` — same pattern.
-- **Polymorphic `linked_resource_type`/`linked_resource_id`**: Do not invent an invalid single-column foreign key to several resource tables. Explain which referential checks are enforced in the application (e.g., the store layer validates `linked_resource_type IN ('proposal','execution')` before looking up the linked resource). Use normalized type-specific links if genuinely needed. Index every foreign-key child column needed for efficient parent deletion checks.
+  - `FOREIGN KEY (proposal_id) REFERENCES operation_proposals(proposal_id) ON DELETE RESTRICT` — prevents deleting a proposal that has existing audit events; audit history must remain interpretable.
+  - `FOREIGN KEY (source_snapshot_id) REFERENCES source_snapshots(snapshot_id) ON DELETE RESTRICT` — prevents deleting a source snapshot that has existing audit events; audit history must remain interpretable.
+  - `FOREIGN KEY (idempotency_key_sha256) REFERENCES request_idempotency(idempotency_key_sha256) ON DELETE RESTRICT` — prevents deleting an idempotency record that has existing audit events; audit history must remain interpretable.
+| `linked_resource_type` | TEXT NOT NULL CHECK (linked_resource_type = 'proposal') | Type of linked resource |
 
 ---
 ## 4. Detailed Source Snapshot Storage Format and Hash Derivation
@@ -364,7 +364,7 @@ All four tables are **additive** — they do not replace the existing `telemetry
 
 **Check constraints** match the `OperationProposal` Pydantic contract: the proposal binds the source snapshot and exact intent, and its hash must recompute from its canonical content. The `proposal_body` provides the complete immutable representation; SQL CHECK constraints cannot recompute a Pydantic canonical hash, so the Python contract remains the authoritative format validator.
 
-**Check constraints** match the `OperationProposal` Pydantic contract: the proposal binds the source snapshot and exact intent, and its hash must recompute from its canonical content. `proposal_lifecycle_status` is kept separate from the immutable proposal body; see Decision 3 in Section 3.
+**Check constraints** match the `OperationProposal` Pydantic contract: the proposal binds the source snapshot and exact intent, and its hash must recompute from its canonical content. Lifecycle-state persistence is deferred beyond the creation fact; `proposal_lifecycle_status` is not a column of `operation_proposals`. ProposalLifecycleState remains a separate contract and its persistence is deferred to a future phase.
 
 **Immutability**: After creation, UPDATE on `operation_proposals` is rejected by the application boundary and, optionally, a DB trigger that rejects UPDATE on the proposal row. The `proposal_sha256` provides tamper detection: any modification causes a hash mismatch on recomputation.
 
@@ -375,7 +375,7 @@ All four tables are **additive** — they do not replace the existing `telemetry
 | `idempotency_key_sha256` | TEXT PRIMARY KEY | NOT NULL, length = 64, CHECK (length(idempotency_key_sha256) = 64 AND idempotency_key_sha256 NOT GLOB '*[^0-9a-f]*') | SHA-256 of the scoped key + request payload; never the raw key | |
 | `scope` | TEXT NOT NULL | Serialized `RequestIdempotencyScope` (JSON) | |
 | `request_payload_sha256` | TEXT NOT NULL CHECK (length(request_payload_sha256) = 64 AND request_payload_sha256 NOT GLOB '*[^0-9a-f]*') | Canonical hash of the normalized caller request intent | |
-| `linked_resource_type` | TEXT NOT NULL CHECK (linked_resource_type IN ('proposal','execution')) | Type of linked resource | |
+| `linked_resource_type` | TEXT NOT NULL CHECK (linked_resource_type = 'proposal') | Type of linked resource | |
 | `linked_resource_id` | TEXT NOT NULL | Identifier of the linked resource | |
 | `response_reference` | TEXT NOT NULL | Reference returned to the caller | |
 | `created_at` | TEXT NOT NULL | ISO 8601 UTC timestamp | |
@@ -766,7 +766,7 @@ After the document passes Section 11:
 
 | Artifact | SHA | Source |
 |----------|-----|--------|
-| `git rev-parse HEAD` (original workspace) | `aaadb417b53cf64aebec011d8080ac5c6ea7e1ea1` | `git rev-parse HEAD` in `/c/Users/deysa/ares-platform-governance` |
+| `git rev-parse HEAD` (original workspace) | `adb417b53cf64aebec011d8080ac5c6ea7e1ea1` | `git rev-parse HEAD` in `/c/Users/deysa/ares-platform-governance` |
 | `git rev-parse main` (original workspace) | `418b8c3783dba79c09b8ac7ceda850ad48743c93` | `git rev-parse origin/main` in workspace |
 | `git ls-remote origin refs/heads/main` (live fetch) | `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` | Live GitHub fetch; current remote main SHA |
 | `git merge-base HEAD main` (original workspace) | `65ffbea23bc043979d66fd2ec9984d9f9a69a227` | `git merge-base HEAD main` |
