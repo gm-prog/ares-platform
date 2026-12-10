@@ -288,9 +288,9 @@ OD-1 and OD-4 are listed as separate rows because they are separately recorded o
 
   - `proposal_created` — appended inside the creation write transaction when a new proposal is atomically created.
 
-  - `proposal_blocked` — appended inside its own short write transaction recording a creation-freshness rejection (Section 6.3, step B1-5). It is deliberately **not** written inside the failed creation transaction: no snapshot/proposal/idempotency row is persisted for a blocked creation, so the rejection event commits alone in a separate transaction after the creation transaction has rolled back. An event is never claimed to survive a rollback of the transaction that wrote it.
+  - `proposal_blocked` — appended inside its own short write transaction recording a creation-freshness rejection (§6.3, B1-4/B1-5 blocked path). It is deliberately **not** written inside the failed creation transaction: no snapshot/proposal/idempotency row is persisted for a blocked creation, so the rejection event commits alone in a **separate** transaction that starts only after the creation transaction has rolled back and that rollback is confirmed (§6.3, §7.3). An event is never claimed to survive a rollback of the transaction that wrote it.
 
-  - `request_idempotency_replay` — appended inside the re-read write transaction on the historical-replay path (Section 6.3, B2).
+  - `request_idempotency_replay` — appended inside the re-read write transaction on the historical-replay path only after the persisted idempotency → proposal → snapshot chain is fully validated (§6.3, `validate_and_resolve_existing`).
 
   - `request_idempotency_conflict` — appended inside the write transaction on the payload-conflict path (and for a tombstone collision, Section 6.3).
 
@@ -499,8 +499,10 @@ def _migrate(self) -> int:
         except sqlite3.OperationalError as exc:
 
             # Classify using sqlite_errorcode/ sqlite_errorname (Python 3.11+),
-            # following the shared classifier from §7.4 instead of unconditionally
-            # reporting a "busy timeout."
+            # following the shared classifier from §7.4.
+            # Python 3.10 does not have sqlite_errorcode or sqlite_errorname attributes;
+            # on 3.10, fall through to the generic classification below.
+            # Never infer BUSY from exception type or error-message text.
             primary_code = None
             if hasattr(exc, "sqlite_errorcode") and exc.sqlite_errorcode is not None:
 
@@ -524,13 +526,15 @@ def _migrate(self) -> int:
 
                     connection.execute("ROLLBACK")
 
-                raise StoreError("schema migration blocked by database lock held by another connection") from exc
+                raise StoreError("schema migration blocked by SQLITE_LOCKED (same-connection/shared-cache contention)") from exc
 
             else:
 
                 # Any other OperationalError (no/unknown code, or a different primary code):
                 # propagate as a generic bounded storage/migration StoreError that does
                 # not claim lock contention; include no invented exception type.
+                # On Python 3.10 without sqlite_errorcode metadata, classify conservatively
+                # as a generic operational/storage error.
                 if connection.in_transaction:
 
                     connection.execute("ROLLBACK")
@@ -846,13 +850,13 @@ CREATE INDEX IF NOT EXISTS idx_operation_proposals_snapshot ON operation_proposa
 | `proposal_id` | `OperationProposal.proposal_id` | Exact string equality |
 | `incident_id` | `OperationProposal.incident_id` | Exact string equality; also require `proposal.source_snapshot.incident_id == proposal.incident_id` |
 | `proposal_sha256` | `OperationProposal.proposal_sha256` | Exact equality, and Pydantic model validator recomputation using `canonical_contract_sha256(..., record_type="operation-proposal", exclude=("proposal_sha256",))` — the hash excludes `proposal_sha256` itself |
-| `proposal_body` | Whole validated `OperationProposal` | Parse with `OperationProposal.model_validate_json(...)`. Recompute canonical serialization using `canonical_json_body` over the fully validated model dump (defaults materialized). Require exact stored-body equality if canonical text is the storage invariant. |
+| `proposal_body` | Whole validated `OperationProposal` | Parse with `OperationProposal.model_validate_json(...)`. Recompute canonical serialization using `canonical_json_body` over the fully validated model dump (defaults materialized). Require **unconditional** exact stored-body equality: `canonical_json_body(proposal.model_dump(mode="python")) == row["proposal_body"]`. |
 | `source_snapshot_id` | `OperationProposal.source_snapshot.snapshot_id` | Exact string equality; the referenced source row must exist and must match all `SourceSnapshotReference` fields |
-| `created_at` | `OperationProposal.created_at` | Exact canonical timestamp string equality using the canonical timestamp representation used by `canonical_json_body` |
+| `created_at` | `OperationProposal.created_at` | Exact string equality with `format_canonical_timestamp(proposal.created_at)`; do not invent a timestamp formatter or permit implicit timezone/string coercion |
 
 **Write rule:** Construct a fully validated/sealed `OperationProposal`; serialize the complete model including materialized defaults with `canonical_json_body(model.model_dump(mode="python"))`; populate every SQL projection only from that same sealed model; ensure the row is inserted once and treated immutable. Do not build projection values from separate unvalidated request fields.
 
-**Read rule:** Fetch all projections and body in one coherent transaction; `OperationProposal.model_validate_json(proposal_body)`. Rely on its validator to recompute the proposal hash while excluding `proposal_sha256`. Compute canonical serialization from the validated model and compare it with stored `proposal_body` if canonical text is required. Derive each projection from the validated model and compare exactly, including no implicit string/date coercion and no NULL substitutions. Verify source row identity and hashes as R2-A specifies.
+**Read rule:** Fetch all projections and body in one coherent transaction; `OperationProposal.model_validate_json(proposal_body)`. Rely on its validator to recompute the proposal hash while excluding `proposal_sha256`. Compute canonical serialization from the validated model and compare it **unconditionally** with stored `proposal_body` (`canonical_json_body(proposal.model_dump(mode="python")) == row["proposal_body"]`). Derive each projection from the validated model and compare exactly, including no implicit string/date coercion and no NULL substitutions. Verify source row identity and hashes as R2-A specifies.
 
 Reject malformed body, invalid hash, canonical-body mismatch, projection mismatch, missing snapshot, or proposal/snapshot cross-reference mismatch. Never silently repair, prefer one representation, or return a partial object.
 
@@ -1038,27 +1042,29 @@ request_payload_sha256 = canonical_contract_sha256(intent, record_type="request-
 
 ### 6.2 Result types (replay ≠ conflict ≠ creation)
 
-
-
 ```python
+class ProposalCreatedResult:
+    proposal_id: str; response_reference: str
 
-class ProposalCreatedResult:   proposal_id: str; response_reference: str
+class ProposalReplayResult:
+    proposal_id: str; response_reference: str
 
-class ProposalReplayResult:    proposal_id: str; response_reference: str
-
-class IdempotencyConflictResult: code: str = "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST"; status: int = 409
-
-ProposalRequestResult = ProposalCreatedResult | ProposalReplayResult | IdempotencyConflictResult
-
-```
+class IdempotencyConflictResult:
+    code: str = "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST"; status: int = 409
 
 class ProposalBlockedResult:  # coordinator-local pseudotype for §6.3 B1-5 blocked-path return
     status: str = "blocked"
     detail: str = "creation freshness mismatch; creation transaction rolled back; separate proposal_blocked event committed"
 
+ProposalRequestResult = (
+    ProposalCreatedResult
+    | ProposalReplayResult
+    | IdempotencyConflictResult
+    | ProposalBlockedResult
+)
 ```
 
-
+This is illustrative design pseudocode only. Do not add a stable HTTP status, response body, public API contract, or invented ExecutionErrorCode for blocked freshness. Keep the existing conflict status/code only if already explicitly described and supported.
 
 Same scope/key/same payload → `ProposalReplayResult` (original proposal). Same scope/key/different payload → `IdempotencyConflictResult`. A conflict never returns the existing proposal ID in a success-shaped result.
 
@@ -1076,183 +1082,347 @@ Same scope/key/same payload → `ProposalReplayResult` (original proposal). Same
 
 ### 6.3 Algorithm (every variable defined; one transaction owner per path)
 
-
+**Coordinator-local freshness sentinel (R3-D)**: The blocked path raises a narrowly named internal sentinel from inside the creation transaction. It is a design pseudotype, **not** a persisted contract type and **not** a new product exception class. It carries the minimum bounded fields the post-rollback audit path needs to distinguish an existing-but-changed incident from a missing incident, without relying on an absent database parent:
 
 ```python
+class _CreationFreshnessFailure(Exception):
+    # coordinator-local sentinel only; not a persisted or public contract type
+    def __init__(self, *, reason: str, incident_id: str, incident_existed: bool):
+        super().__init__(reason)
+        self.reason = reason                    # "incident_missing" | "material_state_changed"
+        self.incident_id = incident_id           # resolved/attempted identifier (detail only)
+        self.incident_existed = incident_existed # True if the incident row still existed
+```
 
+The creation transaction owner must confirm rollback completed (see §6.3/§7.3) **before** the sentinel is caught and before a separate `proposal_blocked` audit transaction starts.
+
+```python
 def handle_idempotent_request(
-
-    *, raw_key: str, scope: RequestIdempotencyScope, intent: OperationIntent,
-
+    *, raw_key: str, resolved_incident_id: str, intent: OperationIntent,
     actor: ActorContext, now: datetime,
-
 ) -> ProposalRequestResult:
+    # R3-B — Trusted actor and server-derived scope, enforced before any hashing or DB lookup.
+    # `actor` is a trusted internal ActorContext supplied only by the server-side trust
+    # boundary; it is never deserialized from client request JSON, and Pydantic/frozen
+    # validation is composition proof, not authentication proof. `resolved_incident_id` is
+    # the incident identifier resolved/validated by the server-side service context, not an
+    # arbitrary caller-supplied scope string. The primary coordinator accepts no
+    # caller-supplied RequestIdempotencyScope.
+    PROPOSAL_CREATE_REQUEST_OPERATION = "proposal.create"  # coordinator-local constant; not a prior contract literal
+
+    scope = RequestIdempotencyScope(
+        actor_id=actor.actor_id,
+        request_operation=PROPOSAL_CREATE_REQUEST_OPERATION,
+        resource_scope=resolved_incident_id,
+    )
+    # Reject any mismatch before key hash, before any read/query, before any audit/mutation.
+    assert scope.actor_id == actor.actor_id
+    assert scope.request_operation == PROPOSAL_CREATE_REQUEST_OPERATION
+    assert scope.resource_scope == resolved_incident_id
 
     key_sha256 = request_idempotency_key_sha256(raw_key=raw_key, scope=scope)
-
     request_payload_sha256 = canonical_contract_sha256(intent, record_type="request-payload")
 
-    retry_count = 0  # bounded only if a future StoreError policy is approved; DDL is not retried here
-
-
-
-    # B1 — Creation freshness path (proposal_blocked call path, §6.3).
-
-    # B1-1 — Reconstruct outside the write lock. When the fast idempotency pre-check misses,
-    # reconstruct the coherent evidence → investigation → remediation source bundle using
-    # the existing read path. Preserve original Phase 0.25–0.27 serialization and hashes.
-    source_bundle = reconstruct_source_chain(intent)  # outside the write lock
-
+    # ---- B0 — Bounded read-only fast lookup (do NOT open a long-lived transaction) ----
+    # Read the idempotency row without any write. Never reconstruct current source data when
+    # the key is already known to exist.
     with self._connect() as connection:
+        fast_row = connection.execute(
+            "SELECT idempotency_key_sha256, scope_json, request_payload_sha256, "
+            "linked_resource_type, linked_resource_id, response_reference, created_at, "
+            "status, tombstoned_at FROM request_idempotency WHERE idempotency_key_sha256 = :k",
+            {"k": key_sha256},
+        ).fetchone()
+    fast_hit = fast_row is not None
 
+    # ---- B1 — Reconstruct the source bundle only when the fast lookup misses ----
+    # R3-A: a known replay must NOT reconstruct today's evidence. Reconstruct only on the
+    # creation path, outside the write lock, preserving original Phase 0.25–0.27 serializers
+    # and digests. Bind the resolved incident identifier.
+    source_bundle = None
+    if not fast_hit:
+        source_bundle = reconstruct_source_chain(intent)  # outside the write lock
+        if source_bundle.incident_id != resolved_incident_id:
+            raise StoreError("resolved incident id does not match reconstructed source bundle")
+
+    # ---- Single write transaction owner ----
+    with self._connect() as connection:
+        # The blocked-event transaction is only attempted after a confirmed rollback (R3-C/R3-F).
         try:
-
-            with self._write(connection):  # B1-2 — single BEGIN IMMEDIATE owner; never nested
-
-                # B1-3 — Re-read idempotency. Under the write lock, re-read. If a record exists,
-                # handle conflict/replay as §§4 and 5 require; do not continue creation.
-                existing = query_idempotency_record(key_sha256)  # re-read/revalidate under lock
+            with self._write(connection):  # sole BEGIN IMMEDIATE owner (store.py:311); never nested
+                # B1-3 — Re-read the idempotency row under the write lock (race resolution).
+                existing = query_idempotency_record(connection, key_sha256)
 
                 if existing is not None:
+                    # A fast miss followed by a locked present row is a concurrent winner:
+                    # take the validated replay/conflict path, never continue to creation.
+                    return validate_and_resolve_existing(
+                        connection, existing, key_sha256, request_payload_sha256, actor, now
+                    )  # ProposalReplayResult | IdempotencyConflictResult
 
-                    if existing.status == "TOMBSTONE":
+                if fast_hit and existing is None:
+                    # A fast hit followed by a missing locked row violates the retention
+                    # invariant. Phase 0.28.2 defines no GC and no deletion path; fail closed
+                    # and never turn the vanished historical key into a new create.
+                    raise StoreError(
+                        "persisted idempotency record vanished under lock; retention invariant violated"
+                    )
 
-                        append_audit(connection, "request_idempotency_conflict", actor, now, key_sha256)
-
-                        return IdempotencyConflictResult()
-
-                    if existing.request_payload_sha256 != request_payload_sha256:
-
-                        append_audit(connection, "request_idempotency_conflict", actor, now, key_sha256)
-
-                        return IdempotencyConflictResult()
-
-                    append_audit(connection, "request_idempotency_replay", actor, now, key_sha256)
-
-                    return ProposalReplayResult(existing.linked_resource_id, existing.response_reference)
-
-                # B1-4 — Re-check current incident material state. Re-read the incident's
-                # current row inside the final write transaction and compare the exact required
-                # material-state tuple against the reconstructed snapshot: incident ID, version, and
-                # status. Verify the referenced incident still exists. Use exact source contract
-                # field semantics; do not infer new material fields.
+                # B1-4 — Creation freshness: re-read the incident's current material state
+                # inside the write transaction and compare to the captured snapshot.
                 incident_row = connection.execute(
-
                     "SELECT incident_id, version, status FROM incidents WHERE incident_id = :iid",
-
-                    {"iid": source_bundle.incident_id if source_bundle else "unknown"}
-
+                    {"iid": resolved_incident_id},
                 ).fetchone()
-
                 if incident_row is None:
-
-                    raise _CreationFreshnessFailure  # incident no longer exists
-
-                # Compare exact material state: incident ID, version, status against snapshot
+                    raise _CreationFreshnessFailure(
+                        reason="incident_missing",
+                        incident_id=resolved_incident_id,
+                        incident_existed=False,
+                    )
                 if (incident_row[0] != source_bundle.incident_id
                         or incident_row[1] != source_bundle.incident_version
                         or incident_row[2] != source_bundle.incident_status):
+                    raise _CreationFreshnessFailure(
+                        reason="material_state_changed",
+                        incident_id=resolved_incident_id,
+                        incident_existed=True,
+                    )
 
-                    raise _CreationFreshnessFailure  # freshness mismatch
-
-                # B1-5 — Freshness mismatch means rollback first, then audit separately.
-                # Raise a narrowly named internal freshness sentinel from inside _write() so
-                # _write() rolls back the entire creation attempt. Catch that sentinel outside
-                # the failed _write() context but while the connection is still open. Only after
-                # rollback has completed, start a new, short, independent _write(connection) and
-                # append exactly one proposal_blocked AuditEvent. Commit that separate audit
-                # transaction, then return/raise the documented blocked result.
-                # Never append the event inside the failed transaction and never claim it
-                # survives a rollback of its own transaction.
-
-                # B1-6 — Fresh state permits atomic creation. Persist snapshot, proposal,
-                # idempotency record, and proposal_created event together in the same write transaction.
-
-                # Persist snapshot, proposal, idempotency row, and proposal_created event atomically.
+                # B1-6 — Fresh state: atomic creation of snapshot, proposal, idempotency row,
+                # and proposal_created event in this one transaction.
                 snapshot_id, proposal_id, proposal, response_reference = persist_new_proposal(
-
-                    connection, source_bundle, intent, actor, now)
-
-                insert_idempotency_record(connection, key_sha256, scope, request_payload_sha256,
-
-                                         proposal_id, response_reference, now)
-
+                    connection, source_bundle, intent, actor, now
+                )
+                insert_idempotency_record(
+                    connection, key_sha256, scope, request_payload_sha256,
+                    proposal_id, response_reference, now,
+                )
                 append_audit(connection, "proposal_created", actor, now, key_sha256, proposal)
-
                 return ProposalCreatedResult(proposal_id, response_reference)
 
-        except _CreationFreshnessFailure:
+        except _CreationFreshnessFailure as freshness:
+            # R3-F: the creation transaction owner must have rolled back and confirmed it
+            # (connection.in_transaction is False) before the blocked event may be written on
+            # this connection. If rollback failed or its status is uncertain, do not reuse the
+            # connection, do not start a second transaction, and do not claim the event exists.
+            if not _rollback_confirmed(connection):
+                connection.close()
+                raise StoreError(
+                    "creation transaction rollback could not be confirmed; "
+                    "blocked event not written; transaction outcome uncertain"
+                ) from freshness
 
-            # _write() has already rolled back. Catch the sentinel outside the failed
-            # _write() context but while the connection is still open. Only after rollback
-            # has completed, start a new, short, independent _write(connection) and append
-            # exactly one proposal_blocked AuditEvent. Commit that separate audit transaction,
-            # then return/raise the documented blocked result.
+            # R3-C — Separate, independent proposal_blocked transaction AFTER confirmed rollback.
             with self._write(connection):
-
-                append_audit(connection, "proposal_blocked", actor, now, key_sha256,
-                             incident_id=source_bundle.incident_id if source_bundle else None)
-
+                # Blocked path persists no snapshot/proposal/idempotency rows. FK projections:
+                # - proposal_id = None           (no proposal row exists)
+                # - source_snapshot_id = None    (failed-attempt snapshot was never persisted)
+                # - request_idempotency_key_sha256 = None (no request_idempotency parent row)
+                # - incident_id references the real incident row only if it still exists; if the
+                #   incident is missing, incident_id = None and the attempted identifier is kept
+                #   only as a bounded non-relational detail (requested_incident_id), never as a
+                #   dangling FK.
+                # append_audit() seals one AuditEvent and derives every SQL projection from that
+                # same model, so body and projections cannot disagree. A non-secret request-key
+                # fingerprint (if wanted) is stored only via a valid bounded detail key, never the
+                # raw key.
+                append_audit(
+                    connection,
+                    "proposal_blocked",
+                    actor,
+                    now,
+                    incident_id=freshness.incident_id if freshness.incident_existed else None,
+                    proposal_id=None,
+                    source_snapshot_id=None,
+                    request_idempotency_key_sha256=None,
+                    details=(
+                        ("freshness_reason", freshness.reason),
+                        ("requested_incident_id", freshness.incident_id),
+                    ),
+                )
+            # Because blocked creation writes no idempotency row, repeated client attempts can
+            # each produce one blocked event. No global exactly-once blocked-event emission is
+            # claimed; achieving that needs persistent idempotency state and owner approval.
             return ProposalBlockedResult()
 
         except sqlite3.OperationalError as exc:
-
-            # Classify using sqlite_errorcode/ sqlite_errorname (Python 3.11+),
-            # following the shared classifier from §7.4 instead of unconditionally
-            # reporting a "busy timeout."
+            # Shared classifier (§7.4). Python 3.10 lacks sqlite_errorcode/sqlite_errorname;
+            # fall through to the generic branch. Never infer BUSY from type or message text.
             primary_code = None
             if hasattr(exc, "sqlite_errorcode") and exc.sqlite_errorcode is not None:
-
                 primary_code = exc.sqlite_errorcode & 0xFF
-
-            if primary_code == 5:  # SQLITE_BUSY (including extended BUSY values)
-
-                # lock/busy contention. Respect the existing 5-second configured timeout.
-                # Do not retry DDL inside a partially completed transaction.
+            if primary_code == 5:  # SQLITE_BUSY (incl. extended BUSY values)
                 if connection.in_transaction:
-
                     connection.execute("ROLLBACK")
-
-                raise StoreError("idempotent request blocked by database busy/lock contention; timeout of 5 seconds exhausted") from exc
-
-            elif primary_code == 6:  # SQLITE_LOCKED (including extended LOCKED values)
-
-                # a distinct locking/connection-use condition (same-connection contention).
-                # It is NOT labelled a busy timeout; do not apply busy-retry semantics.
+                raise StoreError("idempotent request blocked by database busy/lock contention; timeout exhausted") from exc
+            elif primary_code == 6:  # SQLITE_LOCKED (incl. extended LOCKED values)
+                # same-connection or shared-cache contention; NOT a busy timeout, not another
+                # independent connection.
                 if connection.in_transaction:
-
                     connection.execute("ROLLBACK")
-
-                raise StoreError("idempotent request blocked by database lock held by another connection") from exc
-
+                raise StoreError("idempotent request blocked by SQLITE_LOCKED (same-connection/shared-cache contention)") from exc
             else:
-
-                # Any other OperationalError (no/unknown code, or a different primary code):
-                # propagate as a generic bounded storage/migration StoreError that does
-                # not claim lock contention; include no invented exception type.
                 if connection.in_transaction:
-
                     connection.execute("ROLLBACK")
-
                 raise StoreError("idempotent request failed with an operational storage error") from exc
-
 ```
 
+**Replay validation helper (R3-A)** — `validate_and_resolve_existing(...)` runs inside the already-open write transaction and never reconstructs current source data:
 
+```python
+def validate_and_resolve_existing(connection, existing, key_sha256, request_payload_sha256, actor, now):
+    # 1. Rebuild RequestIdempotencyRecord from persisted columns (Pydantic-validated scope).
+    record = RequestIdempotencyRecord(
+        idempotency_key_sha256=existing.idempotency_key_sha256,
+        scope=RequestIdempotencyScope.model_validate_json(existing.scope_json),
+        request_payload_sha256=existing.request_payload_sha256,
+        linked_resource_type=existing.linked_resource_type,
+        linked_resource_id=existing.linked_resource_id,
+        response_reference=existing.response_reference,
+        created_at=existing.created_at,
+        status=existing.status,
+        tombstoned_at=existing.tombstoned_at,
+    )
+    # The raw key is intentionally not persisted, so the fingerprint cannot be re-derived from
+    # input; it must equal the exact primary-key value used for lookup.
+    if record.idempotency_key_sha256 != key_sha256:
+        raise StoreError("idempotency record key fingerprint mismatch")
 
-Every used name (`key_sha256`, `request_payload_sha256`, `retry_count` [unused by design — no DDL retry], `existing`, `source_bundle`, `snapshot_id`, `proposal_id`, `proposal`, `response_reference`) is a parameter, local assignment, or explicit result before use. `append_audit` builds the event via `seal_audit_event(...)` and inserts body+projections in the caller's transaction (Section 5.4).
+    # TOMBSTONE collision is a conflict, never a replay.
+    if record.status == "TOMBSTONE":
+        append_audit(connection, "request_idempotency_conflict", actor, now, key_sha256)
+        return IdempotencyConflictResult()
 
+    # Different payload is a conflict (never return an existing proposal id in a success shape).
+    if record.request_payload_sha256 != request_payload_sha256:
+        append_audit(connection, "request_idempotency_conflict", actor, now, key_sha256)
+        return IdempotencyConflictResult()
 
+    # 2. Require linked_resource_type == "proposal".
+    if record.linked_resource_type != "proposal":
+        raise StoreError("idempotency record linked_resource_type is not proposal")
+
+    # 3. Load the persisted proposal row. Missing row is an integrity failure.
+    prow = connection.execute(
+        "SELECT proposal_id, incident_id, proposal_sha256, proposal_body, "
+        "source_snapshot_id, created_at FROM operation_proposals WHERE proposal_id = :pid",
+        {"pid": record.linked_resource_id},
+    ).fetchone()
+    if prow is None:
+        raise StoreError("persisted proposal row missing for ACTIVE idempotency record")
+
+    # 4. Re-validate the proposal; model validator recomputes proposal_sha256 (self-excluded).
+    proposal = OperationProposal.model_validate_json(prow[3])
+
+    # 5. Canonical serialized body equality is UNCONDITIONAL.
+    if canonical_json_body(proposal.model_dump(mode="python")) != prow[3]:
+        raise StoreError("proposal body is not in canonical stored representation")
+
+    # 6. Compare every SQL projection against the validated model, without coercion.
+    if proposal.proposal_id != prow[0]:
+        raise StoreError("proposal_id projection mismatch")
+    if proposal.incident_id != prow[1]:
+        raise StoreError("incident_id projection mismatch")
+    if proposal.proposal_sha256 != prow[2]:
+        raise StoreError("proposal_sha256 projection mismatch")
+    if proposal.source_snapshot.snapshot_id != prow[4]:
+        raise StoreError("source_snapshot_id projection mismatch")
+    if format_canonical_timestamp(proposal.created_at) != prow[5]:
+        raise StoreError("created_at projection mismatch")
+
+    # 7. Load the exact source_snapshots row referenced by the validated proposal.
+    srow = connection.execute(
+        "SELECT snapshot_id, incident_id, incident_version, incident_status, "
+        "evidence_body, investigation_body, remediation_plan_body, "
+        "evidence_sha256, investigation_sha256, remediation_plan_sha256, "
+        "source_snapshot_sha256, captured_at, hashes_computed_by "
+        "FROM source_snapshots WHERE snapshot_id = :sid",
+        {"sid": proposal.source_snapshot.snapshot_id},
+    ).fetchone()
+    if srow is None:
+        raise StoreError("persisted source snapshot row missing for validated proposal")
+
+    # 8. Recompute the three stored-body hashes over the exact TEXT values from SQLite (UTF-8).
+    ev_body_hash = hashlib.sha256(srow[4].encode("utf-8")).hexdigest()
+    inv_body_hash = hashlib.sha256(srow[5].encode("utf-8")).hexdigest()
+    rem_body_hash = hashlib.sha256(srow[6].encode("utf-8")).hexdigest()
+
+    # 9. Rebuild the Section 4.2 canonical envelope and recompute source_snapshot_sha256.
+    envelope = build_source_snapshot_envelope(
+        snapshot_id=srow[0], incident_id=srow[1], incident_version=srow[2],
+        incident_status=srow[3],
+        evidence_format_version=1, investigation_format_version=1, remediation_plan_format_version=1,
+        evidence_sha256=srow[7], investigation_sha256=srow[8], remediation_plan_sha256=srow[9],
+        evidence_body_sha256=ev_body_hash, investigation_body_sha256=inv_body_hash,
+        remediation_plan_body_sha256=rem_body_hash,
+        captured_at=srow[11], hashes_computed_by=srow[12],
+    )
+    recomputed_snapshot_sha256 = canonical_sha256(
+        envelope, record_type="source-snapshot-reference", contract_version=1
+    )
+    if recomputed_snapshot_sha256 != srow[10]:
+        raise StoreError("source_snapshot_sha256 aggregate envelope mismatch")
+
+    # 10. Compare every SourceSnapshotReference field against the source-row projections.
+    ref = proposal.source_snapshot
+    if (ref.snapshot_id != srow[0] or ref.incident_id != srow[1]
+            or ref.incident_version != srow[2] or str(ref.incident_status) != srow[3]
+            or ref.digests.evidence_sha256 != srow[7]
+            or ref.digests.investigation_sha256 != srow[8]
+            or ref.digests.remediation_plan_sha256 != srow[9]
+            or ref.source_snapshot_sha256 != srow[10]
+            or format_canonical_timestamp(ref.captured_at) != srow[11]
+            or ref.hashes_computed_by != srow[12]):
+        raise StoreError("source snapshot reference projection mismatch")
+
+    # 11. Enforce cross-record identity.
+    if record.linked_resource_id != proposal.proposal_id:
+        raise StoreError("idempotency linked id != proposal id")
+    if proposal.incident_id != srow[1]:
+        raise StoreError("proposal incident id != snapshot incident id")
+    if proposal.source_snapshot.snapshot_id != srow[0]:
+        raise StoreError("embedded proposal snapshot id != source row snapshot id")
+
+    # 12. Do NOT compare the historical snapshot's incident version/status to the incident's
+    # current version/status. That is a creation-time freshness check only and must not
+    # invalidate a historically sound stored proposal.
+
+    # 13. Validation passed: append exactly one replay event (FK parent now exists) and return.
+    append_audit(connection, "request_idempotency_replay", actor, now, key_sha256)
+    return ProposalReplayResult(record.linked_resource_id, record.response_reference)
+```
+
+**Rollback confirmation helper (R3-F)** — returns `True` only when the connection has no active transaction and any required rollback already succeeded:
+
+```python
+def _rollback_confirmed(connection) -> bool:
+    # Attempt rollback only when a transaction is actually active.
+    if connection.in_transaction:
+        try:
+            connection.execute("ROLLBACK")
+        except sqlite3.OperationalError:
+            # Rollback itself failed: transaction outcome is uncertain. Do NOT reuse the
+            # connection and do NOT claim success. The primary failure stays identifiable
+            # (chained via `from` at the raise site); this rollback failure is retained as the
+            # active exception while returning False.
+            return False
+    return not connection.in_transaction
+```
+
+The future implementation requirement is explicit: the pinned `_write()` (`store.py:311`) issues `ROLLBACK` inside its body-exception handler and does **not** guard against a rollback that itself raises, so a rollback failure can mask the primary exception; it also does not catch a failed `COMMIT`, leaving the caller to inspect `connection.in_transaction`. Because the existing helper cannot guarantee both failures are retained on Python 3.10 (no `ExceptionGroup`, no `BaseException.add_note`), the transaction owner — or a narrowly revised `_write()` — must be responsible for: (a) attempting rollback only when `in_transaction` is true; (b) preserving both the primary and rollback exceptions for internal diagnosis; (c) never claiming a rollback that was not confirmed; and (d) after a failed `COMMIT`, checking `in_transaction` and rolling back only if still active. This is a **pre-implementation requirement**, not permission to modify `store.py` in this documentation task.
 
 ### 6.4 Audit-transaction semantics (one rule everywhere)
 
 
 
-- Fast pre-check hit → re-enter a bounded write transaction, re-read/revalidate under `BEGIN IMMEDIATE`, append replay/conflict event before commit.
+- Fast pre-check hit → re-enter a bounded write transaction, re-read/revalidate under `BEGIN IMMEDIATE`, validate the persisted idempotency → proposal → snapshot chain, append replay/conflict event before commit. No source reconstruction occurs on a known replay.
 
 - Race path (another request won) → append matching replay/conflict event inside the already-open transaction; never a nested `_write()`.
 
 - Fresh request → snapshot, proposal, idempotency record, and `proposal_created` event atomically.
+
+- Freshness mismatch → creation transaction rolls back; a **separate** `proposal_blocked` write transaction runs only after rollback is confirmed (`connection.in_transaction` is false). If rollback fails or its state is uncertain, the connection is discarded and no blocked event or blocked result is claimed (R3-C/R3-F).
 
 - If audit append/commit fails → roll back, fail the operation; never claim an event was recorded.
 
@@ -1344,6 +1514,8 @@ After applying DDL, the runner must validate:
 
 - Incompatible DDL raises a clear error; the migration does not silently proceed (inside the transaction, before COMMIT)
 
+**Integrity-check policy (R3-E, explicit)**: `PRAGMA integrity_check` is **not** a routine Phase 0.28.2 migration/schema-verification gate. The mandatory migration gates are: exact schema-shape verification (see §7.5 schema-inspection method), `PRAGMA foreign_key_check` returning zero rows, and `PRAGMA user_version == 2` — all before COMMIT. `PRAGMA integrity_check` is a low-level, database-wide consistency check (index/page/UNIQUE/CHECK/NOT NULL structure); it does **not** report foreign-key violations and may scan the full database. It is documented here as a **separate operator/diagnostic operation**, not a condition this migration pseudocode enforces. Do not conflate it with `PRAGMA foreign_key_check`, which is the FK-violation gate.
+
 
 
 ### 7.5 Migration helper contracts (Remediation E.2)
@@ -1379,7 +1551,7 @@ The following five design contracts are referenced from §3.8 and §7.4. They ar
 - Does **not** mutate and does **not** "repair" the old database. Any exception while inspecting schema is **not** converted to **True**; fail closed with a migration error.
 
 **Expected Phase 0.27 schema inventory:**
-- Tables and column order/declared type/nullability/default/PK: `telemetry_observations` (observation_id TEXT PRIMARY KEY, observed_at TEXT NOT NULL, service_name TEXT NOT NULL, window_seconds REAL NOT NULL, request_count INTEGER NOT NULL, error_count INTEGER NOT NULL, error_rate_pct REAL NOT NULL, avg_latency_ms REAL NOT NULL, avg_success_latency_ms REAL NULL, avg_error_latency_ms REAL NULL, source_run TEXT NULL, received_at TEXT NOT NULL), `incidents` (incident_id TEXT PRIMARY KEY, service_name TEXT NOT NULL, severity TEXT NOT NULL CHECK IN ('low','medium','high','critical'), status TEXT NOT NULL CHECK IN ('OPEN','INVESTIGATING','ESCALATED','RESOLVED'), trigger_alert_id TEXT NOT NULL, trigger_condition TEXT NOT NULL, trigger_summary TEXT NOT NULL, trigger_observation_id TEXT NULL, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL CHECK (version >= 1)), `alerts` (alert_id TEXT PRIMARY KEY, status TEXT NOT NULL CHECK IN ('firing','resolved'), service_name TEXT NOT NULL, severity TEXT NOT NULL CHECK IN ('low','medium','high','critical'), condition TEXT NOT NULL, summary TEXT NOT NULL, fired_at TEXT NOT NULL, observation_id TEXT NULL, labels TEXT NOT NULL, incident_id TEXT NULL REFERENCES incidents(incident_id) with default NO ACTION, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL), `incident_events` (event_id INTEGER PRIMARY KEY AUTOINCREMENT, incident_id TEXT NOT NULL REFERENCES incidents(incident_id) with default NO ACTION, sequence INTEGER NOT NULL CHECK (sequence >= 1), event_type TEXT NOT NULL, status_before TEXT NULL, status_after TEXT NULL, actor TEXT NOT NULL CHECK IN ('system','operator'), reason TEXT NULL, created_at TEXT NOT NULL, metadata TEXT NOT NULL). Table UNIQUE constraint (incident_id, sequence).
+- Tables and column order/declared type/nullability/default/PK: `telemetry_observations` (observation_id TEXT PRIMARY KEY, observed_at TEXT NOT NULL, service_name TEXT NOT NULL, window_seconds REAL NOT NULL, request_count INTEGER NOT NULL, error_count INTEGER NOT NULL, error_rate_pct REAL NOT NULL, avg_latency_ms REAL NOT NULL, avg_success_latency_ms REAL NULL, avg_error_latency_ms REAL NULL, source_run TEXT NULL, received_at TEXT NOT NULL), `incidents` (incident_id TEXT PRIMARY KEY, service_name TEXT NOT NULL, severity TEXT NOT NULL CHECK IN ('low','medium','high','critical'), status TEXT NOT NULL CHECK IN ('OPEN','INVESTIGATING','ESCALATED','RESOLVED'), trigger_alert_id TEXT NOT NULL, trigger_condition TEXT NOT NULL, trigger_summary TEXT NOT NULL, trigger_observation_id TEXT NULL, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL CHECK (version >= 1)), `alerts` (alert_id TEXT PRIMARY KEY, status TEXT NOT NULL CHECK IN ('firing','resolved'), service_name TEXT NOT NULL, severity TEXT NOT NULL CHECK IN ('low','medium','high','critical'), condition TEXT NOT NULL, summary TEXT NOT NULL, fired_at TEXT NOT NULL, observation_id TEXT NULL, labels TEXT NOT NULL, incident_id TEXT NULL REFERENCES incidents(incident_id) with default NO ACTION, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL), `incident_events` (event_id INTEGER PRIMARY KEY AUTOINCREMENT, incident_id TEXT NOT NULL REFERENCES incidents(incident_id) with default NO ACTION, sequence INTEGER NOT NULL CHECK (sequence >= 1), event_type TEXT NOT NULL, status_before TEXT NULL, status_after TEXT NOT NULL, actor TEXT NOT NULL CHECK IN ('system','operator'), reason TEXT NULL, created_at TEXT NOT NULL, metadata TEXT NOT NULL). Table UNIQUE constraint (incident_id, sequence).
 - Indexes: `idx_telemetry_observed_at` on telemetry_observations(observed_at DESC, observation_id DESC), `idx_telemetry_service_observed_at` on telemetry_observations(service_name, observed_at DESC, observation_id DESC), `idx_incidents_updated_at` on incidents(updated_at DESC, incident_id DESC), `idx_incidents_service_updated_at` on incidents(service_name, updated_at DESC, incident_id DESC), `idx_incidents_status_updated_at` on incidents(status, updated_at DESC, incident_id DESC), `idx_alerts_incident` on alerts(incident_id), `idx_incident_events_sequence` on incident_events(incident_id, sequence).
 - FK: `alerts.incident_id → incidents.incident_id` with default NO ACTION; `incident_events.incident_id → incidents.incident_id` with default NO ACTION. No FK on `trigger_observation_id` or `observation_id`.
 - CHECK constraints as declared in the pinned SCHEMA_STATEMENTS.
@@ -1395,8 +1567,18 @@ The following five design contracts are referenced from §3.8 and §7.4. They ar
 
 - Read-only postcondition checker for the complete expected Phase 0.28.2 version-2 schema: the exact Phase 0.27 baseline plus all four additive tables, every named index, the two audit append-only triggers, and all declared column/check/unique/FK relationships.
 - Validates all required SQL object types/names, table layouts, indexes and their column/order/unique/partial properties, FKs/actions, and CHECK/trigger definitions. **No** additional unrecognized application objects are silently accepted.
-- Also require `PRAGMA integrity_check` to return **ok** if the design chooses it as a required schema/data integrity gate; **do not** confuse it with `PRAGMA foreign_key_check`. At minimum, `PRAGMA foreign_key_check` must return zero rows and `PRAGMA user_version` must equal 2 before commit.
+- The mandatory migration gates before COMMIT are: `verify_schema` shape checks, `PRAGMA foreign_key_check` returning zero rows, and `PRAGMA user_version == 2`. `PRAGMA integrity_check` is **not** a required gate here (see §7.4 policy); if an operator runs it, it is a separate diagnostic and must not be conflated with `PRAGMA foreign_key_check`.
 - Raises `StoreError` on a mismatch; **no** repair, **no** data transformation, **no** mutation.
+
+**Schema-inspection method (R3-E, implementable and read-only)**: The helpers prove shape without mutating the database, using only SQLite-supported mechanisms:
+
+- Enumerate `main.sqlite_schema` (`type`, `name`, `tbl_name`, `sql`) to inventory tables, indexes, views, and triggers, and to read the stored `CREATE TABLE` / `CREATE INDEX` / `CREATE TRIGGER` SQL for CHECK, UNIQUE, AUTOINCREMENT, and trigger semantics not fully exposed by PRAGMAs.
+- `PRAGMA table_info(table_name)` for ordered visible columns, declared type, not-null flag, default, and primary-key position.
+- `PRAGMA index_list(table_name)` and `PRAGMA index_xinfo(index_name)` for named-index uniqueness, partial flag, indexed columns, sort direction, and key-column ordering.
+- `PRAGMA foreign_key_list(table_name)` for FK targets and actions.
+- Do **not** depend on `PRAGMA table_list` or `table_xinfo` unless a minimum SQLite version is established and documented; the project does not currently pin a minimum SQLite runtime in `pyproject.toml`.
+
+`is_database_empty()` must not use `name NOT LIKE 'sqlite_%'` as the sole proof of emptiness. It distinguishes an actually empty application schema from internal SQLite objects legitimately produced by known ARES DDL (`sqlite_sequence` for the `AUTOINCREMENT` table, and autoindexes backing `UNIQUE`/`PRIMARY KEY` constraints). Ambiguous or unexpected internal schema state fails closed; an object is never treated as harmless merely because its name starts with `sqlite_`.
 
 ---
 
@@ -1501,6 +1683,96 @@ These are future acceptance-test specifications only. **No product tests were ru
 39. Audit failure rolls back and never claims persistence.
 
 40. Raw key never appears in persistence/log/audit/trace/error.
+
+### Round 3 final consistency and integrity (FUTURE SPECIFICATION — NOT RUN)
+
+**Historical replay integrity (R3-A)**
+
+41. ACTIVE same-key/same-payload replay skips source reconstruction.
+
+42. Replay returns only after validating the RequestIdempotencyRecord, proposal body/hash/projections, source snapshot row/body hashes/reference/envelope, and cross-record IDs.
+
+43. Replay succeeds after the current incident changes, while persisted-record tampering fails closed.
+
+44. Tampering each proposal SQL projection independently is rejected.
+
+45. Tampering each source-body hash, source body, snapshot envelope member, or source reference is rejected.
+
+46. Missing linked proposal/snapshot row is an integrity failure.
+
+47. Fast lookup miss + concurrent insertion takes locked validated replay/conflict.
+
+48. Fast lookup hit + missing locked re-read fails closed and never creates a new record.
+
+**Trusted scope (R3-B)**
+
+49. Actor mismatch rejected before hash computation and before any DB lookup/audit write.
+
+50. Scope operation/resource cannot be supplied or overridden by an external caller.
+
+51. Resolved server incident ID equals reconstructed bundle and persisted proposal/snapshot incident.
+
+52. Raw key is absent from persisted columns, audit body/details, logs, traces, returns, and exceptions.
+
+**Blocked creation and audit FKs (R3-C)**
+
+53. Freshness mismatch rolls back all proposed snapshot/proposal/idempotency creation changes.
+
+54. After confirmed rollback, a separate proposal_blocked event is inserted with only FK values whose parents exist.
+
+55. No idempotency row means request-key FK projection is NULL; optional hash detail is non-secret and valid.
+
+56. Missing incident means incident FK projection is NULL; no dangling reference.
+
+57. Existing changed incident may be referenced by FK.
+
+58. Event body and every SQL projection compare exactly.
+
+59. Failure of the second audit transaction does not claim a blocked event or a successful blocked result.
+
+60. Repeated blocked attempts produce at most one event per attempt; no global once-only semantics are claimed absent persistent idempotency state.
+
+61. Rollback failure blocks the second transaction and discards the connection.
+
+**Proposal canonicalization and result typing (R3-D)**
+
+62. Canonical serialized proposal body round-trips byte-for-byte as stored text.
+
+63. created_at projection matches format_canonical_timestamp() exactly.
+
+64. Blocked result is part of the result union; sentinel is defined; Markdown pseudocode fences are balanced.
+
+**Migration schema recognition (R3-E)**
+
+65. Fresh database reaches version 2 in one migration invocation.
+
+66. Existing valid unversioned Phase 0.27 database is recognized only if every source-grounded table/index/FK/constraint matches.
+
+67. incident_events.status_after NOT NULL is required; a nullable variant is rejected.
+
+68. Partial, extra, or ambiguous app/internal schema objects fail closed.
+
+69. Wrong column order/type/nullability/default/PK/CHECK/UNIQUE/FK/index direction/trigger definitions fail closed.
+
+70. All four Phase 0.28.2 additive tables, named indexes, and append-only triggers match exact DDL.
+
+71. foreign_key_check returns zero rows; user_version equals 2 before commit.
+
+72. integrity_check follows the explicit policy chosen in §7.4/§7.5 (not a migration gate).
+
+**SQLite error/rollback behavior (R3-F)**
+
+73. Python 3.10 missing error metadata follows generic branch.
+
+74. Python 3.11+ primary and extended BUSY/LOCKED values are classified correctly.
+
+75. SQLITE_LOCKED text does not claim another independent connection.
+
+76. Failed COMMIT with active transaction is rolled back only after checking in_transaction.
+
+77. Rollback failure retains primary and rollback exceptions internally and does not claim transaction rollback.
+
+78. No DDL retry occurs inside a partially completed transaction.
 
 
 
