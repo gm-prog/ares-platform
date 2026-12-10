@@ -1224,7 +1224,6 @@ def test_records_are_frozen() -> None:
 
 
 # ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
 # Correction B.1: valid version transition remains accepted
 # (intent and verification.target both carry version 1; after_observation reports 2)
 def test_valid_version_transition_accepted() -> None:
@@ -1300,19 +1299,14 @@ def test_verification_target_version_drift_rejected() -> None:
         classification="SUCCEEDED",
     )
 
-    # The verification's hash will be recomputed by seal_execution_verification,
-    # but we need to test the validator directly.
-    # We call validate_verification_binds_intent which will check target_version
-    try:
+    # The validator should reject verification target-version drift.
+    with pytest.raises(ValueError, match="target_version"):
         validate_verification_binds_intent(
             verification=verification_drift,
             intent=intent_drift,
             execution_id="execution-1",
             attempt_id="attempt-1",
         )
-        raise AssertionError("Expected ValueError was not raised")
-    except ValueError as e:
-        assert "target_version" in str(e).lower() or "Target version" in str(e),             f"Error message should mention target_version but got: {e}"
 
 
 # ---------------------------------------------------------------------------
@@ -1345,7 +1339,7 @@ def test_post_observation_version_independent() -> None:
         failed_postcondition_ids=(),
         classification="SUCCEEDED",
     )
-    # verification.target still has target_version=1 (matches intent)
+    # verification.target still has target_version=1 (matches intent),
     # after_observation.target_version=2 (legitimate post-op observation)
     validate_verification_binds_intent(
         verification=verification_v1_obs2,

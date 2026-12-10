@@ -1296,18 +1296,13 @@ def validate_verification_binds_intent(
     expected values, the actual observed values, the per-postcondition tri-state
     status, and the resulting classification. ``after_observation`` is the only
     source of actual values, so a correctly recomputed hash over a false claim is
-    still rejected. A target version that legitimately changes from the approved
-    pre-state is not itself a mismatch: only the approved pre-dispatch identity
-    and environment are compared unless the binding is enforced. The verification's
-    target must carry the same approved target_version as the intent. A legitimate
-    version change is represented by after_observation.target_version, which is
-    checked against the approved postcondition rather than against the approved
-    pre-dispatch version.
+    still rejected.
 
-    Specifically, verification.target.target_version must equal intent.target.target_version.
-    The approved postcondition's target_version expected value (in expected_postconditions)
-    may differ from intent.target.target_version, and it is after_observation.target_version
-    that is compared against that postcondition, not intent.target.target_version directly.
+    The verification's target_type, target_id, environment, and target_version
+    must exactly match the approved intent.target. A legitimate post-operation
+    target-version change belongs in after_observation.target_version. That
+    observed post-operation value is compared with the approved target-version
+    postcondition, not with the approved pre-dispatch version.
 
     Raises ``ValueError`` on any mismatch. The verification's own canonical hash
     is re-asserted here so callers cannot reach this path with a mutated body.
