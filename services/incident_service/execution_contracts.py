@@ -1330,6 +1330,16 @@ def validate_verification_binds_intent(
             f"verification target_version {verification.target.target_version!r} "
             f"does not match the approved intent target_version {intent.target.target_version!r}"
         )
+    # when a before_observation is supplied and its target version is readable,
+    # it must not contradict the approved pre-dispatch target version
+    if verification.before_observation is not None:
+        before = verification.before_observation
+        if before.target_version_readable and before.target_version is not None:
+            if before.target_version != intent.target.target_version:
+                raise ValueError(
+                    f"before_observation target_version {before.target_version!r} "
+                    f"does not match the approved intent target_version {intent.target.target_version!r}"
+                )
     if verification.verifier_strategy_id != intent.verifier_strategy_id:
         raise ValueError("verification verifier strategy ID does not match the intent")
     if verification.verifier_strategy_version != intent.verifier_strategy_version:
