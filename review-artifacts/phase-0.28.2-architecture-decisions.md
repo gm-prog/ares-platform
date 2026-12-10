@@ -1,801 +1,1655 @@
 # ARES Phase 0.28.2 — Architecture Decision Addendum (Revised)
 
-*Design-only documentation task. No product code, product tests, runtime migrations, or database DDL were implemented or executed. This document is a design deliverable only; implementation is gated by owner approval. A review branch, commits, and pushes were created as part of the documentation publication process.*
+
+
+*Design-only documentation task. No product code, product tests, runtime migrations, or database DDL were implemented or executed. This document is a design deliverable only. **No architecture approval and no implementation authorization has been granted.** The four owner decisions in the Owner Decision Register below are all **UNAPPROVED**; publication of this document does not approve them or authorize Phase 0.28.2 implementation. A review branch, commits, and pushes were created as part of the documentation publication process.*
+
+
 
 ---
+
+## Owner Decision Register — Decisions Required Before Architecture Approval
+
+
+
+This register is the single authoritative inventory of the four owner decisions. Recommendations below are the document author's recommendations only; they are **not** approved decisions and must not be treated as settled, accepted, or authorized. No approval is inferred from existing code, a published document, a review comment, a commit, or a prior recommendation. For each entry, approval requires an explicit owner decision recorded in the project review/decision process.
+
+
+
+| ID | Decision requiring owner approval | Recommendation (non-binding until approved) | Consequence of the alternative | Status |
+
+|---|---|---|---|---|
+
+| OD-1 | Use PRAGMA user_version as the sole schema-version authority; do not introduce a migration-ledger table. | Adopt `PRAGMA user_version` as the sole authority (Sections 3.8/7.2), with exact schema-shape validation as the guard against drift. | Alternative: introduce a migration-ledger table recording applied versions. That adds a second source of truth that can disagree with the schema actually present, and would require its own consistency/migration rules. | **UNAPPROVED** |
+
+| OD-2 | Use a trusted internal ActorContext; never trust client-supplied actor identity; do not include a production identity-provider implementation in this phase. | Accept `actor` only as a server-side trusted internal `ActorContext` (Section 6.0); no production IdP in Phase 0.28.2. | Alternative: trust client-supplied identity, or build a production IdP now. Trusting client identity would let a caller impersonate any actor and defeat idempotency scoping; building a production IdP expands Phase 0.28.2 well beyond its stated scope. | **UNAPPROVED** |
+
+| OD-3 | Do not add a public HTTP proposal-creation endpoint in Phase 0.28.2. | Keep proposal creation internal-only (no route) in this phase (Sections 6, 9.2). | Alternative: expose a public HTTP proposal-creation endpoint now. That would require authentication/transport/authorization design that this phase explicitly defers, and would widen the attack surface before OD-2 is approved. | **UNAPPROVED** |
+
+| OD-4 | Do not add a separate migration-ledger table. | Do not add a separate migration-ledger table; version authority is `PRAGMA user_version` per OD-1. | Alternative: add a migration-ledger table. It overlaps OD-1 but is a separately listed owner decision: a ledger table would need its own bootstrap, integrity, and reconciliation rules against `user_version` and actual schema shape. | **UNAPPROVED** |
+
+
+
+OD-1 and OD-4 are listed as separate rows because they are separately recorded owner decisions in this project, even though they overlap conceptually; neither row's status implies the other's. **All four decisions remain UNAPPROVED. No architecture approval and no implementation authorization has been granted.**
+
+
+
+---
+
 ## 1. Corrected Live Baseline and Publication State
 
+
+
 | Item | Value | Source |
+
 |------|-------|--------|
+
 | **Remote main SHA** (verified `git ls-remote origin refs/heads/main`) | `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` | Live GitHub fetch, December 2026 |
+
 | **PR #18 merged status** | **Merged** into main at `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` | GitHub PR #18 metadata; merge commit on main |
+
 | **PR #18 head SHA** | `aadb417b53cf64aebec011d8080ac5c6ea7e1ea1` | `git rev-parse HEAD` in original workspace; confirmed via GitHub PR #18 metadata |
+
 | **PR #18 merge commit SHA** | `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` | Merge commit on main; `git merge-base --is-ancestor adb417... main` confirms descent |
+
 | **Post-merge CI run 48530142474** | Conclusion: success; all jobs passed (lint-and-test, hook-governance-windows, build-containers) | GitHub Actions run metadata |
+
 | **Current main on original workspace** | `418b8c3783dba79c09b8ac7ceda850ad48743c93` (Phase 0.27 merge, stale local ref; live remote main is `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`) | `git rev-parse origin/main` in original workspace — stale local ref, not current remote main |
-| **Branch relationship** | Review branch `review/phase-0-28-2-architecture-decisions-20261210` (6 commits ahead of main `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` at preflight of this remediation; recompute live — do not copy). One changed path relative to main: `review-artifacts/phase-0.28.2-architecture-decisions.md`. Starting HEAD `55026a7dbe1ced5a6717430be5f4c2d91cbd7750`; published blob then was 773 lines. | `git ls-remote`, `git rev-list --left-right --count origin/main...HEAD`, GitHub compare |
+
+| **Branch relationship** | Review branch `review/phase-0-28-2-architecture-decisions-20261210` (7 commits ahead of main `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` at the start of the current remediation, HEAD `a884f80cd3ef41af8cdc5b20cae17f9d917e7480`; recompute live — do not copy). One changed path relative to main: `review-artifacts/phase-0.28.2-architecture-decisions.md`. Starting HEAD `55026a7dbe1ced5a6717430be5f4c2d91cbd7750`; published blob then was 773 lines. | `git ls-remote`, `git rev-list --left-right --count origin/main...HEAD`, GitHub compare |
+
 | **No PR created for review branch** | The branch itself is the review handoff; no pull request was opened | GitHub API verification |
+
+
 
 **Baseline correction from previous addendum**: The previous document claimed main was `fd8ad12ec1e46d7ae2ced437aeae44afc6760a73` and that PR #18 was unmerged. That claim is **false**: `fd8ad12...` returns "No commit found for SHA" from GitHub. The live remote main is `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`, which is the PR #18 merge commit. (Historical correction record; current publication state is Section 1.)
 
+
+
 ---
+
 ## 2. Repository Fact Table (Source-Grounded)
 
+
+
 | Fact | Source Path | Line Ranges | Verified Statement |
+
 |------|-------------|-------------|-------------------|
+
 | **Persistence implementation** | `services/incident_service/store.py` | Entire module | The persistence file is `services/incident_service/store.py`. No root-level `store.py`; the Python module `services.incident_service.store` is the sole persistence path. |
+
 | **Current operational tables** (`SCHEMA_STATEMENTS` in `store.py`) | `services/incident_service/store.py` | `SCHEMA_STATEMENTS` starts at line 49 | Tables: `telemetry_observations`, `incidents`, `alerts`, `incident_events`, with their indexes. No `execution_audit_events`, `operation_proposals`, or `request_idempotency` tables yet — those are additive Phase 0.28.2 tables. |
+
 | **`IncidentStore.initialize()`** (`store.py`) | `services/incident_service/store.py` | Lines 341-351 | Uses `SCHEMA_STATEMENTS` with `CREATE TABLE IF NOT EXISTS`; idempotent; does **not** assign an application schema version or run ordered migrations. `PRAGMA user_version` is not set. |
+
 | **Source reconstruction chain** | `services/incident_service/` | `get_incident_evidence()` → `build_evidence_snapshot()` → `investigate()` → `plan_remediation()` | Already implemented through one coherent bundle read inside a deferred read transaction. The chain is: `get_incident_evidence()` loads the incident + events + trigger observation + bounded telemetry window → `build_evidence_snapshot()` constructs the Phase 0.25 evidence body using original serialization → `investigate()` builds the Phase 0.26 investigation using deterministic helpers → `plan_remediation()` builds the Phase 0.27 remediation plan using the planner. All share a coherent captured evidence bundle. |
+
 | **Phase 0.28.1 contracts** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Entire module | Defines: `SourceSnapshotDigests`, `SourceSnapshotReference`, `OperationProposal`, `RequestIdempotencyScope`, `RequestIdempotencyRecord`, `AuditEvent`, `OperationProposal`, `ProposalLifecycleState`, `AuditEventType` vocabulary. No execution capability; shapes only. |
-| **`AuditEventType` literal vocabulary** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 264-308 | Exact literals at lines 264-308 (43 values, incl. `proposal_created`, `proposal_blocked`, `source_snapshot_reconstructed`, `source_snapshot_validated`, `request_idempotency_replay`, `request_idempotency_conflict`). **Does NOT** define `proposal_rejected` (it defines `approval_rejected`). Phase 0.28.2 emits only the six values listed in Section 5.4. Use exact existing values; do not invent event names. |
+
+| **`AuditEventType` literal vocabulary** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 264-308 | Exact literals at lines 264-308 (43 values, incl. `proposal_created`, `proposal_blocked`, `source_snapshot_reconstructed`, `source_snapshot_validated`, `request_idempotency_replay`, `request_idempotency_conflict`). **Does NOT** define `proposal_rejected` (it defines `approval_rejected`). Phase 0.28.2's `execution_audit_events` CHECK admits only the six values in Section 5.4, of which four are emitted by the specified flow (`proposal_created`, `proposal_blocked`, `request_idempotency_replay`, `request_idempotency_conflict`); `source_snapshot_reconstructed` and `source_snapshot_validated` are contract vocabulary deferred by this phase (Section 6.4). Use exact existing values; do not invent event names. |
+
 | **Controlling audit table name** | Task specification; verified against `execution_contracts.py` | — | `execution_audit_events`. Do not silently rename to `audit_events`; any proposed rename needs explicit rationale and a documented compatibility decision. Default to `execution_audit_events`. |
+
 | **`SourceSnapshotReference` fields** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 454-470 | `snapshot_id: Identifier`, `incident_id: Identifier`, `incident_version: StrictInt` (0 ≤ v ≤ 2^53), `incident_status: IncidentStatus`, `digests: SourceSnapshotDigests`, `source_snapshot_sha256: Sha256Hex`, `captured_at: AwareTimestamp`, `hashes_computed_by: Literal["server"] = "server"` |
+
 | **`SourceSnapshotDigests` fields** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 439-451 | `evidence_format_version: Literal[1]`, `investigation_format_version: Literal[1]`, `remediation_plan_format_version: Literal[1]`, `evidence_sha256: Sha256Hex`, `investigation_sha256: Sha256Hex`, `remediation_plan_sha256: Sha256Hex` |
+
 | **`OperationProposal` fields** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 748-758 | `proposal_id: Identifier`, `incident_id: Identifier`, `intent: OperationIntent`, `source_snapshot: SourceSnapshotReference`, `created_at: AwareTimestamp`, `proposal_sha256: Sha256Hex` |
+
+| **`OperationProposal._validate_proposal`** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 763-771 | Validator requires `source_snapshot.incident_id == incident_id`, then `_assert_contract_hash(hash_field="proposal_sha256", record_type="operation-proposal")`, which recomputes `canonical_contract_sha256(model, record_type=..., exclude=("proposal_sha256",))` — the hash **excludes `proposal_sha256` itself**. |
+
+| **`seal_operation_proposal()`** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 774-782 | Builds an `OperationProposal` and computes `proposal_sha256` via `_seal_contract` over all fields except `proposal_sha256`. |
+
+| **`RequestIdempotencyScope` class** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 1821-1827 | `actor_id: Identifier`, `request_operation: Identifier`, `resource_scope: Identifier`. The baseline contract test fixture (`test_execution_contracts.py`, `request_scope()` helper) uses `request_operation="proposal.create"` and `resource_scope="incident-1"` as illustrative values only. |
+
 | **`OperationIntent` fields** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 674-700 | `operation_id: OperationId`, `operation_version: StrictInt` (1 ≤ v ≤ 2^53), `execution_profile: ExecutionProfile = "simulation_only"`, `parameters: OperationParameters`, `parameters_sha256: Sha256Hex`, `target: OperationTarget`, `preconditions: tuple[OperationPrecondition, ...]`, `expected_postconditions: tuple[ExpectedPostcondition, ...]`, `verifier_strategy_id: Identifier`, `verifier_strategy_version: StrictInt`, `policy_version: PolicyVersion`, `max_attempts: Literal[1] = 1`, `material_incident_fields: tuple[MaterialIncidentField, ...]` |
-| **`RequestIdempotencyScope` fields** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 1821-1826 | `actor_id: Identifier`, `request_operation: Identifier`, `resource_scope: Identifier` |
+
+| **`RequestIdempotencyScope` fields** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 1821-1826 (class at 1821; fields at 1825-1827 in the extracted baseline text) | `actor_id: Identifier`, `request_operation: Identifier`, `resource_scope: Identifier` |
+
 | **`RequestIdempotencyRecord` fields** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 1829-1842 | `idempotency_key_sha256: Sha256Hex`, `scope: RequestIdempotencyScope`, `request_payload_sha256: Sha256Hex`, `linked_resource_type: OperationScope`, `linked_resource_id: Identifier`, `response_reference: BoundedText`, `created_at: AwareTimestamp`, `status: Literal["ACTIVE", "TOMBSTONE"] = "ACTIVE"`, `tombstoned_at: AwareTimestamp | None = None` |
+
 | **`request_idempotency_key_sha256()` helper** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 1862-1880 | `hash canonical({"key": raw_key, "scope": scope.model_dump(mode="python")}, record_type="request-idempotency-key", contract_version=1)`. **Hashes raw_key + scope only; does NOT hash the request payload.** |
+
 | **`seal_audit_event()` helper** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 1791-1805 | Builds an audit event and computes `event_sha256` over the canonical content; `details` is materialized into sorted tuple form before hashing. |
+
 | **`ActorContext` fields** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 524-550 | `actor_id: Identifier`, `actor_type: ActorType` (human_operator/service_principal/test_identity), `identity_provider: Identifier`, `identity_source: Literal["trusted_identity_provider"] = "trusted_identity_provider"`, `authenticated: Literal[True] = True`, `roles: tuple[Identifier, ...]`, `authenticated_at: AwareTimestamp`, `expires_at: AwareTimestamp | None` |
+
 | **`IncidentStatus` values** (`schemas.py`) | `services/incident_service/schemas.py` | — | `OPEN`, `INVESTIGATING`, `ESCALATED`, `RESOLVED` |
+
 | **`OperationScope` literal** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Line 224 | `proposal`, `approval`, `execution`, `reconciliation` |
+
 | **`PHASE_028_MINIMUM_MATERIAL_FIELDS`** (`execution_contracts.py`) | `services/incident_service/execution_contracts.py` | Lines 327-338 | frozenset: `incident_id`, `incident_version`, `incident_status`, `service_name`, `environment`, `target_id`, `target_version`, `target_current_marker` |
 
+
+
 ---
+
 ## 3. Review Findings From Previous Addendum and Explicit Resolutions
 
+
+
 ### 3.1 False baseline and contradictory task claims (Resolved)
+
 - **Claim**: main = `fd8ad12ec1e46d7ae2ced437aeae44afc6760a73`
+
 - **Resolution**: **false**. `fd8ad12...` returns "No commit found for SHA" from GitHub. Live remote main is `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` (PR #18 merge commit). The previous addendum's baseline section is fully corrected.
+
 - **Claim**: PR #18 was unmerged and its commits are not on main
+
 - **Resolution**: **false**. PR #18 IS merged; merge commit `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` is on main. The previous addendum claimed `git log --oneline main..HEAD` shows PR #18 commits not on main, but this was checked against a stale local main, not the live remote.
+
 - **Claim**: Publication created "no branch, commit, or push"
+
 - **Resolution**: **false**. This publication created exactly one review branch (`review/phase-0-28-2-architecture-decisions-20261210`) and one commit (`docs(review): publish phase 0.28.2 architecture addendum`) as specified by the task. The review branch head SHA is `b530795` (or the revised commit SHA after this revision).
 
+
+
 ### 3.2 Source snapshots must retain actual source bodies (Resolved)
+
 - **Previous defect**: The existing source_snapshots proposal stored digests and reference metadata but omitted the actual Phase 0.25 evidence body, Phase 0.26 investigation body, and Phase 0.27 remediation-plan body.
+
 - **Resolution**: The revised addendum defines the exact storage representation that durably preserves the immutable bodies needed for round-trip, auditability, and recomputation. Each body is stored with its original serialization format and per-phase digest. The aggregate `source_snapshot_sha256` envelope binds the snapshot reference and the exact persisted bodies (or byte-level hashes computed over the exact persisted bytes) as well as the three legacy source digests and format versions. On read, the server reconstructs each body using its original format/serializer/hash function and recomputes the aggregate snapshot digest. If stored content is malformed, has a format version mismatch, or a digest mismatch, the record is rejected.
 
+
+
   **Exact storage representation**:
+
   - `evidence_body: TEXT` — Phase 0.25 evidence snapshot, serialized using Phase 0.25 serializer/hash helper, original format preserved (NOT re-hashed with ARES-CANONICAL-JSON-V1)
+
   - `investigation_body: TEXT` — Phase 0.26 investigation report, serialized using Phase 0.26 deterministic helper, original format preserved
+
   - `remediation_plan_body: TEXT` — Phase 0.27 remediation plan, serialized using Phase 0.27 planner, original format preserved
 
+
+
   **Source format version and original per-phase digest**:
+
   - `evidence_format_version = 1` with `evidence_sha256` computed over the exact Phase 0.25 serialized bytes using Phase 0.25 hash function
+
   - `investigation_format_version = 1` with `investigation_sha256` computed over the exact Phase 0.26 serialized bytes using Phase 0.26 hash function
+
   - `remediation_plan_format_version = 1` with `remediation_plan_sha256` computed over the exact Phase 0.27 serialized bytes using Phase 0.27 hash function
+
+
 
   **Persisted-body hash of exact stored representation**: Each new body hash is `hashlib.sha256(body.encode("utf-8")).hexdigest()` over the exact Python `str` bound to the SQLite TEXT column (`evidence_body`, `investigation_body`, `remediation_plan_body`). On read, the returned `str` is encoded as UTF-8 again and re-hashed. The legacy body is not parsed/reserialized before this check, and this is not described as physical page bytes.
 
+
+
   **Aggregate `source_snapshot_sha256` envelope**: Computed only via `canonical_sha256(snapshot_hash_envelope, record_type="source-snapshot-reference", contract_version=1)` (see exact envelope in Section 4.2). The envelope contains every `SourceSnapshotReference` field except the self-hash `source_snapshot_sha256` — including `hashes_computed_by="server"` — plus a nested `body_sha256` object with `evidence_body_sha256`, `investigation_body_sha256`, `remediation_plan_body_sha256`. Section 4.2, Section 5.1 DDL, insertion, and retrieval use this identical shape.
+
+
 
   **Client `SourceHashClaim`**: Never authoritative. Carries at least one of `evidence_sha256`, `investigation_sha256`, `remediation_plan_sha256`. Compared with server values only via `hash_claim_conflicts()` after server reconstruction. A non-empty conflict result is treated as a fail-closed conflict.
 
+
+
   **Phase 0.25–0.27 serialization/hash semantics preserved**: The Phase 0.28 canonicalizer (ARES-CANONICAL-JSON-V1) is used **only** for the new aggregate snapshot/proposal/idempotency/audit contracts as specified by their record type and contract version. Phase 0.25–0.27 bodies are NOT re-hashed or reinterpreted with ARES-CANONICAL-JSON-V1. Each phase's own serialization and digest semantics are preserved exactly.
 
+
+
 ### 3.3 Proposals must persist the complete immutable contract (Resolved)
+
 - **Previous defect**: The `operation_proposals` table stored a proposal hash and source pointer but not the complete `OperationProposal` body with its nested `OperationIntent`.
+
 - **Resolution**: The `operation_proposals` table now persists the full `OperationProposal`, including its complete nested `OperationIntent`, `source_snapshot` reference, timestamps, identifiers, and `proposal_sha256`. A canonical serialized full proposal body is stored (or an equivalently explicit column set) and a read path reconstructs and validates the Pydantic contract and recomputes `proposal_sha256`. The exact contract field name `proposal_sha256` is used, not `intent_proposal_sha256`. Operation-defining fields are immutable after creation; update prevention and tamper detection are described. The proposal's embedded `source_snapshot` and `incident_id` agree with the exact stored snapshot row. The database representation and the Python contract representation are kept in agreement; SQL CHECK constraints cannot recompute a Pydantic canonical hash, so the Python contract remains the authoritative format validator.
+
+
 
   **Choice point for lifecycle state**: The revised addendum explicitly defers lifecycle-state persistence beyond the creation fact. `ProposalLifecycleState` is kept separate from the immutable `OperationProposal`. (Alternative: a separately named lifecycle-state table could be designed, but this expands the four-table starting design and requires owner approval.)
 
+
+
   **Full `OperationProposal` persistence columns**:
+
   - `proposal_id: TEXT PRIMARY KEY` — unique identifier (e.g., `"proposal-1"`)
+
   - `incident_id: TEXT NOT NULL` FK → `incidents(incident_id)`
+
   - `proposal_sha256: TEXT NOT NULL CHECK (length(proposal_sha256) = 64 AND proposal_sha256 NOT GLOB '*[^0-9a-f]*')` — canonical hash of the `OperationProposal` record
+
   - `proposal_body: TEXT NOT NULL` — complete canonical serialized `OperationProposal`, including: `proposal_id`, `incident_id`, the complete nested `OperationIntent` and every `OperationIntent` field, the complete `source_snapshot` reference, `created_at`, `proposal_sha256`
+
   - `source_snapshot_id: TEXT NOT NULL` FK → `source_snapshots(snapshot_id)`
+
+
 
   **Foreign keys**: `incident_id` references `incidents(incident_id)` with `ON DELETE RESTRICT`; `source_snapshot_id` references `source_snapshots(snapshot_id)` with `ON DELETE RESTRICT`.
 
-  **Immutability and tamper detection**: The `proposal_sha256` is computed from the canonical content of the full `OperationProposal` (including nested `OperationIntent`, `source_snapshot` reference, and all fields). Any modification to any proposal field causes the hash to mismatch on recomputation, which is detected on read. The database column `proposal_sha256` is the exact contract field name. No UPDATE is permitted on the proposal row after creation (enforced by application boundary and, optionally, a DB trigger that rejects UPDATE on `operation_proposals`; if a trigger is used, it uses RESTRICT action, never CASCADE or SET NULL).
 
-  **Source snapshot agreement**: The proposal's embedded `source_snapshot_id` must match the exact stored `source_snapshots.snapshot_id` row. A read path validates this agreement: `proposal.source_snapshot.incident_id` must equal `proposal.incident_id`, and the source snapshot's `incident_id` and `incident_version` must match the incident's current state. If they differ, the proposal is rejected as stale.
+
+  **Immutability and tamper detection**: The `proposal_sha256` is computed from the canonical content of the full `OperationProposal` (including nested `OperationIntent`, `source_snapshot` reference, and all fields) **excluding `proposal_sha256` itself** (the `_assert_contract_hash`/`seal_operation_proposal` semantics at `execution_contracts.py:763-782`). Any modification to any hashed field causes the hash to mismatch on recomputation, which is detected on read. The database column `proposal_sha256` is the exact contract field name. No UPDATE is permitted on the proposal row after creation (enforced by application boundary and, optionally, a DB trigger that rejects UPDATE on `operation_proposals`; if a trigger is used, it uses RESTRICT action, never CASCADE or SET NULL).
+
+
+
+  **Source snapshot agreement and the two validation modes (Remediation B)**: The proposal's embedded `source_snapshot_id` must match the exact stored `source_snapshots.snapshot_id` row. Two distinct validation modes apply and must never be conflated (full specification in Section 6.0/6.3): **creation freshness** (new proposal only — the captured snapshot's `incident_id`/`incident_version`/`incident_status` must still equal the incident's current state re-read inside the final write transaction; mismatch prevents creation) versus **historical proposal binding + snapshot integrity** (retrieval/replay only — the persisted proposal is validated against the snapshot it originally captured; the incident's later current version is *not* compared, so an intact historical proposal remains replayable after the incident changes). The word **stale** is used in this document only qualified as *creation-freshness failure* or *persisted-record integrity failure*; never bare.
+
+
+
+  **Proposal body/SQL-projection integrity (Remediation E)**: `proposal_body` is the authoritative complete canonical serialized `OperationProposal`. `proposal_sha256` is verified by the existing model validator, which recomputes the canonical hash **excluding `proposal_sha256` itself** (`execution_contracts.py:763-771`, via `_assert_contract_hash`). The exact projection inventory is in Section 5.2. On read, any parse, validator, hash, or projection mismatch rejects the row deterministically — never silently repair, prefer one representation, or return a partially trusted proposal.
+
+**Proposal-sha256 self-exclusion (Remediation E)**: The `proposal_sha256` is verified by the existing model validator, which recomputes the canonical hash **excluding `proposal_sha256` itself** (`execution_contracts.py:763-771`, via `_assert_contract_hash`). The hash comparison explicitly strips `proposal_sha256` from the canonical body before computing the expected value; any description of `proposal_sha256` as a hash over every field without this exception is inaccurate. The database column `proposal_sha256` is the exact contract field name, not a hash over every field including itself.
+
+
 
 ### 3.4 Audit table must match the full AuditEvent contract (Resolved)
+
 - **Previous defect**: The current draft's `execution_audit_events` schema had an integer event ID, a "system" | "operator" actor, no `event_sha256`, and destructive foreign-key actions (`ON DELETE CASCADE`/`SET NULL`).
+
 - **Resolution**: Redesigned around the actual `AuditEvent` contract:
+
+
 
   **`event_id`**: Exact string `Identifier` (e.g., `"event-1"`), not an integer-only surrogate. `PRIMARY KEY` is the application-assigned identifier `event_id: Identifier`.
 
-  **`event_type`**: Exact existing `AuditEventType` literal values only: `proposal_created`, `proposal_blocked`, `source_snapshot_reconstructed`, `source_snapshot_validated`, `request_idempotency_replay`, `request_idempotency_conflict`. **No** `proposal_rejected` or other invented values.
+
+
+  **`event_type`**: Exact existing `AuditEventType` literal values only. The four values emitted by Phase 0.28.2 are `proposal_created`, `proposal_blocked`, `request_idempotency_replay`, `request_idempotency_conflict`; `source_snapshot_reconstructed` and `source_snapshot_validated` are admitted by the CHECK as deferred contract vocabulary and are **not emitted** in this phase (Section 6.4). **No** `proposal_rejected` or other invented values.
+
+
 
   **`occurred_at`**: ISO 8601 UTC timestamp (TEXT).
 
+
+
   **`actor`**: Complete optional `ActorContext` value, NOT flattened to "system" \| "operator" enum. Stores the full `ActorContext` as a JSON string (canonical serialized form) or `NULL` if not applicable. The `ActorContext` includes `actor_id`, `actor_type`, `identity_provider`, `identity_source`, `authenticated`, `roles`, `authenticated_at`, `expires_at`.
+
+
 
   **Authoritative body vs. SQL projections**: `event_body` (TEXT NOT NULL) is the authoritative complete canonical serialized `AuditEvent` and preserves every contract field, including all optional provenance fields (`approval_id`, `execution_id`, `attempt_id`, `lease_id`, `fencing_token`, `operation_id`, `operation_version`, `verifier_strategy_id`, `verifier_strategy_version`, `source_snapshot_sha256`, `source_digests`, `execution_idempotency_key_sha256`, `policy_version`, `state_before`, `state_after`, `reason_code`). Only the minimal explicit projections in Section 5.4 are separate SQL columns; the remaining fields live only in `event_body`. **The other provenance fields are NOT separate SQL columns in this design.** The projection inventory (Section 5.4) maps every SQL column to its `AuditEvent` field and exact read-time comparison rule.
 
+
+
   **Bounded, sorted, immutable `details`**: A JSON string of sorted `(key, value)` pairs, bounded keys and values, no sensitive detail keys (no `token`, `secret`, `password`, `credential`, `apikey`, `api_key`, `private_key`, `authorization`, `cookie`, `session`), no nested structures, no arrays. This matches the `AuditEvent` contract's `details` field. Keys must be bounded lowercase ASCII tokens (`AuditDetailKey`). Values are `AuditDetailValue` (StrictInt, StrictBool, or bounded string). Details must be sorted by key without duplicates.
+
+
 
   **`event_sha256`**: Integrity checksum, computed by `seal_audit_event()` using the canonical contract helper. **NOT** a signature or tamper-proof evidence against a privileged actor who can rewrite the database. The event is append-only by application and storage discipline.
 
+
+
   **No destructive FK actions**:
+
   - `FOREIGN KEY (incident_id) REFERENCES incidents(incident_id) ON DELETE RESTRICT` — prevents deleting an incident that has existing audit events; audit history must remain interpretable.
+
   - `FOREIGN KEY (proposal_id) REFERENCES operation_proposals(proposal_id) ON DELETE RESTRICT` — prevents deleting a proposal that has existing audit events; audit history must remain interpretable.
+
   - `FOREIGN KEY (source_snapshot_id) REFERENCES source_snapshots(snapshot_id) ON DELETE RESTRICT` — prevents deleting a source snapshot that has existing audit events; audit history must remain interpretable.
+
   - `FOREIGN KEY (request_idempotency_key_sha256) REFERENCES request_idempotency(idempotency_key_sha256) ON DELETE RESTRICT` — prevents deleting an idempotency record that has existing audit events; audit history must remain interpretable. The projection name is the exact contract field `request_idempotency_key_sha256`; its FK references the request table PK `idempotency_key_sha256`.
+
+
 
   **No ON DELETE CASCADE or ON DELETE SET NULL** that destroys or rewrites audit history. Prefer RESTRICT for all relational references so a referenced object cannot be deleted while audit history needs it. The table must preserve an interpretable event if the referenced proposal/snapshot/idempotency record is retained for the audit retention period.
 
-  **Emit Phase 0.28.2 event types only**: The following `AuditEventType` values are actually emitted in 0.28.2 behavior (no others):
-  - `proposal_created` — when a new proposal is atomically created
-  - `proposal_blocked` — when a proposal is blocked (e.g., identity invalid, scope mismatch)
-  - `source_snapshot_reconstructed` — when the source chain is rebuilt
-  - `source_snapshot_validated` — when the source snapshot hash is validated
-  - `request_idempotency_replay` — when an idempotent replay returns the original proposal
-  - `request_idempotency_conflict` — when the same scope/key has a different payload
 
-  **Transaction relationship**: Each event type is emitted within the same `BEGIN IMMEDIATE`/`COMMIT` transaction as the record it describes. The event is always appended after the associated record is persisted; if the transaction rolls back, no event is written.
+
+  **Emitted event types in Phase 0.28.2 (Remediation D, Option 2 — narrowed claim)**: Phase 0.28.2 **emits exactly four** `AuditEventType` values, each with a specified call path and transaction semantics in Section 6.4:
+
+  - `proposal_created` — appended inside the creation write transaction when a new proposal is atomically created.
+
+  - `proposal_blocked` — appended inside its own short write transaction recording a creation-freshness rejection (Section 6.3, step B1-5). It is deliberately **not** written inside the failed creation transaction: no snapshot/proposal/idempotency row is persisted for a blocked creation, so the rejection event commits alone in a separate transaction after the creation transaction has rolled back. An event is never claimed to survive a rollback of the transaction that wrote it.
+
+  - `request_idempotency_replay` — appended inside the re-read write transaction on the historical-replay path (Section 6.3, B2).
+
+  - `request_idempotency_conflict` — appended inside the write transaction on the payload-conflict path (and for a tombstone collision, Section 6.3).
+
+
+
+  `source_snapshot_reconstructed` and `source_snapshot_validated` remain **contract vocabulary only** in Phase 0.28.2: reconstruction/validation work occurs in memory (and is verified again on read), but **no durable audit record is emitted for them in this phase**. They are deferred; the `execution_audit_events` CHECK still admits the literal values, but deferred literals must not be described anywhere as emitted. No new enum literals are added.
+
+
+
+  **Transaction relationship**: `proposal_created`, `request_idempotency_replay`, and `request_idempotency_conflict` each commit atomically with the decision they describe (creation transaction, or the bounded re-read transaction) — the event is appended after the associated records are persisted within that same transaction; if the transaction rolls back, no event is written and the operation fails. `proposal_blocked` is the documented exception: it is appended in a **separate** bounded write transaction after the failed creation attempt has rolled back, and commits incrementally — it never carries partial proposal/idempotency data and never claims survival across a rollback.
+
+
 
 ### 3.5 Separate request-key fingerprint from request-payload fingerprint (Resolved)
+
 - **Previous defect**: The pseudocode used `compute_request_payload_sha256(raw_key, scope)`, which is invalid. The contract helper `request_idempotency_key_sha256(raw_key, scope)` hashes raw key + scope only; it does not hash the request payload. The `RequestIdempotencyRecord` separately stores `request_payload_sha256`.
+
 - **Resolution**: Two independent values are defined:
+
+
 
   1. **`idempotency_key_sha256`**: Uses the existing `request_idempotency_key_sha256(raw_key, scope)` exactly. Derived from raw key + scope (`actor_id`, `request_operation`, `resource_scope`). **Must never be logged, persisted, traced, returned, or placed in an audit detail as the raw key**. Only the SHA-256 hex fingerprint is persisted.
 
+
+
   2. **`request_payload_sha256`**: Computed from the existing typed, immutable, versioned `OperationIntent` — the normalized request intent. No undefined `normalized_request_intent` variable or partial dict is used. `OperationIntent` contains every operation-defining field: `contract_version` (versioned base), `operation_id`, `operation_version`, `execution_profile`, `parameters` and `parameters_sha256`, complete `target`, `preconditions`, `expected_postconditions`, `verifier_strategy_id`, `verifier_strategy_version`, `policy_version`, `max_attempts`, `material_incident_fields`. Compute exactly:
+
      ```python
+
 request_payload_sha256 = canonical_contract_sha256(intent, record_type="request-payload")
+
 ```
+
      Do NOT pass `contract_version=` — `canonical_contract_sha256(model, *, record_type, exclude=())` derives it from `model.contract_version`. Do not combine key and payload into one hash. Excluded: raw key, scope (already in key hash), mutable server-reconstructed source data, capture timestamps, random proposal/snapshot IDs.
+
+
 
   **Invalid pseudocode removed**: The previous `compute_request_payload_sha256(raw_key, scope)` is removed. `idempotency_key_sha256` is NOT a hash of both the raw key and payload; that would deviate from the existing contract and prevent correct different-payload conflict detection under a stable key fingerprint.
 
+
+
   **No `expires_at`**: The `RequestIdempotencyRecord` has no `expires_at` field. Phase 0.28 has no request-idempotency garbage collection. Records are retained for the lifetime of the linked resource. If a future phase compacts it, a tombstone (see Section 3.6) retains enough identity to prohibit silent key reuse.
 
+
+
 ### 3.6 Remove fields not present in the contracts; correct retention (Resolved)
+
 - **Removed**: `expires_at` from `request_idempotency` — the current `RequestIdempotencyRecord` has no such field.
+
 - **Retention**: Request-idempotency records are retained for at least the lifetime of the linked resource. A future compaction must retain a tombstone with `key_fingerprint`, `scope`, `request_payload_hash`, `linked_resource_identity`, `response_reference/creation details` required by the contract, and `tombstoned_at`. Never silently treat an old key as new.
+
 - **`linked_resource_type`**: Must align with the actual `OperationScope` contract. Phase 0.28.2 persists proposal requests only; the authorized phase invariant is `linked_resource_type = 'proposal'`. The full OperationScope literal set is `{proposal, approval, execution, reconciliation}`, but this creation path writes only `proposal`‑typed records with an explicit phase‑scope rationale.
+
 - **Tombstone semantics**: A tombstone is NOT an arbitrary time-based expiry. Do not invent an expiry window or permit purge while the linked resource is still retained. Phase 0.28.2 performs no idempotency garbage collection and does not delete proposals, so no tombstone is created in this phase; the `ON DELETE RESTRICT` FK means a referenced proposal cannot be deleted while referenced. A future tombstone/compaction model that conflicts with these FKs or the contract is a deferred owner decision, not an invented workflow.
 
+
+
 ### 3.7 Fix the request-idempotency event and replay semantics (Resolved)
+
 - **Revised algorithm paths** (detailed in Section 6):
+
+
 
   1. **First request**: No existing row → source chain reconstruction → begin exclusive write transaction (`BEGIN IMMEDIATE`) → re-check within transaction → atomically persist snapshot bodies, exact proposal body, request-idempotency record, and `proposal_created` audit event → commit. All-or-nothing: if any insert fails, roll back the entire transaction.
 
-  2. **Same scope + same key + same payload**: Return the original linked proposal and semantically equivalent original response; do not rebuild the source chain if the fast lookup finds it; do not create a second snapshot, proposal, or `proposal_created` event.
+
+
+  2. **Same scope + same key + same payload (historical replay, Remediation B2)**: Return the original linked proposal and semantically equivalent original response after persisted-integrity checks pass (proposal body/hash/projections, snapshot link and body hashes validated against persisted records — never against the incident's current version); do not rebuild the source chain if the fast lookup finds it; do not create a second snapshot, proposal, or `proposal_created` event.
+
+
 
   3. **Same scope + same key + different payload**: Stable 409-style conflict result (`IdempotencyConflictResult`, code `IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST`); do not modify the original resource or idempotency record; do NOT return the existing proposal ID as if it were a successful replay/creation. Append `request_idempotency_conflict` inside the same bounded write transaction (fast pre-check re-enters a write transaction and re-reads under `BEGIN IMMEDIATE`; race path appends inside the already-open transaction — never a nested write transaction).
 
+
+
   4. **Concurrent identical requests**: One winner creates exactly one snapshot, proposal, idempotency record, and creation event; the loser rechecks and replays the winner (returns the existing linked proposal).
+
+
 
   5. **Concurrent different-payload requests sharing the same scoped key**: One winner; the other conflicts; no duplicate proposal/resource.
 
+
+
   6. **Failure before commit**: No partial snapshot/proposal/idempotency/creation-audit records. Transaction rolls back entirely.
+
+
 
   7. **Commit succeeded but response was lost**: Retry returns the original resource/response (fast lookup by key sha256, then recheck within transaction).
 
+
+
   8. **Different actor, operation, or resource scope**: No collision. `request_idempotency_key_sha256(raw_key, scope=s1)` differs from `request_idempotency_key_sha256(raw_key, scope=s2)` because scope is included in the hash.
+
+
 
   9. **Tombstone replay**: Status `TOMBSTONE` (future compaction only; none in Phase 0.28.2) prevents silent key reuse; a new request with the same raw key is rejected as a stable conflict.
 
+
+
   **Replay vs. conflict audit events**: `request_idempotency_replay` is emitted when the same scope/key/payload replays the original proposal (no new resource created). `request_idempotency_conflict` is emitted when the same scope/key has a different payload (conflict result returned — never the existing proposal ID in a success-shaped result). Both events are appended transactionally on EVERY replay/conflict path (fast pre-check re-read under write transaction, and race path inside the already-open transaction), without creating a new proposal/snapshot or changing the original idempotency row. If audit append/commit fails, the transaction rolls back and the operation fails; no event is claimed recorded.
 
+
+
 ### 3.8 Fix the migration state machine and transaction algorithm (Resolved)
+
 - **Previous defects**:
+
   1. Empty database bootstrap sets `user_version=1` and stops, even though 1 is the Phase 0.27 baseline and 2 is Phase 0.28.2.
+
   2. No explicit `BEGIN IMMEDIATE` transaction around the full migration sequence.
+
   3. Catches `sqlite3.OperationalError`, which is the standard Python sqlite3 exception type for database operations. SQLite busy conditions are inspected via `sqlite_errorcode`/`sqlite_errorname` on Python 3.11+.
+
+
 
 - **Resolution**: Exact state machine and pseudocode defined below.
 
+
+
   **Version map** (authoritative application schema version via `PRAGMA user_version`):
+
   - `0`: Truly empty app schema; must be classified by schema shape, not blindly accepted.
+
   - `1`: Validated existing Phase 0.27 operational baseline.
+
   - `2`: Phase 0.28.2 schema after the additive execution-domain migration.
+
+
 
     **State machine**:
 
+
+
   ```python
+
 def _migrate(self) -> int:
+
     """IncidentStore method; sole migration algorithm (Section 7.2 only refers here)."""
+
     with self._connect() as connection:
+
         # _connect enables foreign_keys/busy_timeout BEFORE any transaction (actual store.py:288).
+
         foreign_keys_enabled = connection.execute("PRAGMA foreign_keys").fetchone()[0]
+
         if foreign_keys_enabled != 1:
+
             raise StoreError("SQLite foreign-key enforcement is unavailable")
+
         # DDL uses json_valid(): probe before any DDL, fail closed if unavailable.
+
         if connection.execute("SELECT json_valid('{}')").fetchone()[0] != 1:
+
             raise StoreError("SQLite JSON functions are unavailable (required by Phase 0.28.2 DDL)")
+
         try:
+
             with self._write(connection):  # sole BEGIN IMMEDIATE owner (store.py:311); no nesting
+
                 current_version = connection.execute("PRAGMA user_version").fetchone()[0]
+
                 if current_version == 0:
+
                     if is_database_empty(connection):
+
                         for stmt in SCHEMA_STATEMENTS:
+
                             connection.execute(stmt)
+
                         validate_baseline_schema(connection)
+
                     elif not validate_phase_0_27_schema_shape(connection):
+
                         raise StoreError("partial/corrupt unversioned database; cannot auto-upgrade")
+
                     connection.execute("PRAGMA user_version = 1")
+
                     current_version = 1
+
                 if current_version == 1:  # separate if, not elif: fresh v0 reaches v2 in one invocation
+
                     apply_0_28_2_additive_migration(connection)
+
                     connection.execute("PRAGMA user_version = 2")
+
                     current_version = 2
+
                 elif current_version != 2:
+
                     raise StoreError(f"unsupported schema version {current_version}; migration aborted")
+
                 # All verification INSIDE the transaction, before COMMIT (context exit):
+
                 verify_schema(connection)
+
                 if connection.execute("PRAGMA foreign_key_check").fetchall():
+
                     raise StoreError("foreign_key_check failed; migration aborted")
+
                 if connection.execute("PRAGMA user_version").fetchone()[0] != 2:
+
                     raise StoreError("schema version is not 2; migration aborted")
+
                 return 2
+
         except sqlite3.OperationalError as exc:
+
             # _write() does not retry COMMIT. If COMMIT failed while a reader held
+
             # the DB, the transaction may still be active: roll back, bounded StoreError.
+
             if connection.in_transaction:
+
                 connection.execute("ROLLBACK")
+
             raise StoreError("could not complete schema migration within bounded busy timeout") from exc
+
     # _connect finally closes the connection on every path.
+
 ```
 
+
+
   **Rollback specification**: If a migration fails partway through:
+
   1. Roll back DDL changes: All DDL statements within the transaction can be rolled back by SQLite `ROLLBACK`.
+
   2. After `ROLLBACK`, `user_version` is automatically restored to its pre-migration value as part of the atomic transaction rollback. No manual reset is needed or permitted.
+
   3. Test requirement: A test verifies "failed migration rollback of DDL and version value" — after a deliberate DDL failure, `user_version` is correctly restored and the database is in a consistent pre-migration state.
 
+
+
   **Transaction boundaries**: Given the existing `isolation_level=None` in `IncidentStore._connect(self)` (`store.py:288`, a context manager yielding the connection and closing it in `finally`):
+
   - `BEGIN IMMEDIATE` starts a write transaction immediately and can return `SQLITE_BUSY`.
+
   - `BEGIN DEFERRED` is the read transaction boundary.
+
   - SQLite does not provide multiple simultaneous writers or distributed/multi-node guarantees. Only one writer can hold the lock at a time.
+
   - Transactions do not nest. A migration runner must not call a method that starts its own `BEGIN IMMEDIATE` inside an already-open transaction. Use `SAVEPOINT` only when actual nested units are required and justified.
+
   - `PRAGMA foreign_keys` is verified `== 1` before entering the write transaction (SQLite: changing it inside a transaction is a no-op); `_connect` enables it before yield.
+
+
 
   **Busy handling (no COMMIT retry claim)**: Use the source baseline `BUSY_TIMEOUT_SECONDS = 5.0` (`store.py:47`), connection `timeout`, and `PRAGMA busy_timeout`. `BEGIN IMMEDIATE` may return `SQLITE_BUSY` if another writer is active; `COMMIT` may return `SQLITE_BUSY` while a reader remains open and the transaction stays active. The chosen bounded policy: never retry DDL inside a partially completed transaction; if the timeout is exhausted, roll back any active transaction (`connection.in_transaction`) and raise a bounded `StoreError` — a later complete `initialize()` may retry from the prior version. Errors surface as `sqlite3.OperationalError`; inspect `sqlite_errorcode`/`sqlite_errorname` (Python 3.11+) where relevant. There is no `sqlite3.BusyError`; do not invent one. `_write()` rolls back if its body raises; it does NOT retry a failed COMMIT (see outer handler above).
 
+
+
   **Unknown/corrupt/partial schema must fail closed**: If the declared version does not match the actual schema shape, reject without mutation. Do not silently repair. The migration runner's schema validation step (T9 in the acceptance matrix) detects missing columns, indexes, foreign keys, unique constraints, incompatible DDL, and partial 0.28.2 table set.
+
+
 
   **Two independent connections/processes racing initialization**: Multiple processes can run migration; no corruption; `SQLITE_BUSY` handled by the bounded 5-second busy timeout; on exhaustion the active transaction rolls back with a bounded `StoreError` and a later complete `initialize()` may retry. One valid schema results.
 
+
+
 ### 3.9 Use executable SQLite syntax, not pseudocode SQL masquerading as DDL (Resolved)
+
 - **Previous defect**: The document used pseudo-regex syntax such as `match '^[0-9a-f]{64}$'` as though SQLite directly understands it. It does not define this as built-in CHECK syntax.
+
 - **Resolution**: Valid SQLite-native pattern for SHA-256 text CHECK:
+
 ```sql
+
 CHECK (length(column_name) = 64 AND column_name NOT GLOB '*[^0-9a-f]*')
+
 ```
+
+
 
   Use the actual column name and NOT NULL separately. Explain that the Pydantic contract remains the authoritative format validator as well. Do not use `REGEXP` or regex `MATCH` unless explicitly defining/registering the required SQL function on every connection and justifying that dependency; do not imply SQLite has a built-in regex function.
 
+
+
   **Valid CHECK constraint examples** from the revised DDL:
+
   - `evidence_sha256 TEXT NOT NULL CHECK (length(evidence_sha256) = 64 AND evidence_sha256 NOT GLOB '*[^0-9a-f]*')`
+
   - `proposal_sha256 TEXT NOT NULL CHECK (length(proposal_sha256) = 64 AND proposal_sha256 NOT GLOB '*[^0-9a-f]*')`
+
   - `idempotency_key_sha256 TEXT PRIMARY KEY CHECK (length(idempotency_key_sha256) = 64 AND idempotency_key_sha256 NOT GLOB '*[^0-9a-f]*')`
+
+
 
   **Application-side validation**: The Pydantic contract (`Sha256Hex` with `pattern=r"^[0-9a-f]{64}$"`) remains the authoritative format validator. SQLite CHECK constraints validate the stored format; they do not and cannot call a general Pydantic model validator.
 
+
+
 ### 3.10 Reconsider unsupported unique and FK assumptions (Resolved)
+
 - **`UNIQUE(incident_id, incident_version)` on `source_snapshots`**: Removed. A source snapshot is time-captured and may legitimately differ while `incident_version` stays unchanged (e.g., new telemetry appended). Prefer `UNIQUE(snapshot_id)` unless a stronger invariant is established by source materials.
+
 - **No destructive FK actions on audit**: No `ON DELETE CASCADE` or `ON DELETE SET NULL` that deletes or rewrites audit history. Choices:
+
   - `FOREIGN KEY (incident_id) REFERENCES incidents(incident_id) ON DELETE RESTRICT` — prevents deleting an incident with existing audit events.
+
   - `FOREIGN KEY (proposal_id) REFERENCES operation_proposals(proposal_id) ON DELETE RESTRICT` — prevents deleting a proposal that has existing audit events; audit history must remain interpretable.
+
   - `FOREIGN KEY (source_snapshot_id) REFERENCES source_snapshots(snapshot_id) ON DELETE RESTRICT` — prevents deleting a source snapshot that has existing audit events; audit history must remain interpretable.
+
   - `FOREIGN KEY (request_idempotency_key_sha256) REFERENCES request_idempotency(idempotency_key_sha256) ON DELETE RESTRICT` — prevents deleting an idempotency record that has existing audit events; audit history must remain interpretable.
 
+
+
 ---
+
 ## 4. Detailed Source Snapshot Storage Format and Hash Derivation
 
+
+
 ### 4.1 Contract shapes (from `execution_contracts.py`)
+
 - `SourceSnapshotDigests` (immutable, versioned digest set): `evidence_format_version`, `investigation_format_version`, `remediation_plan_format_version`, `evidence_sha256`, `investigation_sha256`, `remediation_plan_sha256`.
+
 - `SourceSnapshotReference` (immutable, server-computed reference): `snapshot_id`, `incident_id`, `incident_version`, `incident_status`, `digests`, `source_snapshot_sha256`, `captured_at`, `hashes_computed_by = "server"`.
 
+
+
 ### 4.2 How `source_snapshot_sha256` is computed
+
 The one exact envelope (identical in DDL, insertion, and retrieval):
 
+
+
 ```python
+
 snapshot_hash_envelope = {
+
     "snapshot_id": snapshot_id,
+
     "incident_id": incident_id,
+
     "incident_version": incident_version,
+
     "incident_status": incident_status,
+
     "digests": source_snapshot_digests.model_dump(mode="python"),
+
     "captured_at": captured_at,
+
     "hashes_computed_by": "server",
+
     "body_sha256": {
+
         "evidence_body_sha256": evidence_body_sha256,
+
         "investigation_body_sha256": investigation_body_sha256,
+
         "remediation_plan_body_sha256": remediation_plan_body_sha256,
+
     },
+
 }
+
 source_snapshot_sha256 = canonical_sha256(
+
     snapshot_hash_envelope,
+
     record_type="source-snapshot-reference",
+
     contract_version=1,
+
 )
+
 ```
+
+
 
 Requirements: `digests` is the complete `SourceSnapshotDigests` (all three format versions and the three original legacy digest fields). `hashes_computed_by` is explicitly `"server"`. The three body hashes use exactly the field names shown. `source_snapshot_sha256` is omitted (self-hash). Do not hand-build the domain prefix or reimplement canonical serialization — use `canonical_sha256()` from `execution_canonical.py`.
 
+
+
 Body-hash encoding: `hashlib.sha256(evidence_body.encode("utf-8")).hexdigest()` (likewise for the other two bodies) over the exact Python `str` bound to SQLite TEXT. Legacy Phase 0.25/0.26/0.27 digest calculations are preserved exactly; these body hashes are additive and this is not the physical page bytes.
 
+
+
 ### 4.3 Retrieval recomputation
+
 1. Read the stored body TEXT values and their three body-hash columns.
+
 2. Recompute each body hash from the exact retrieved `str` encoded UTF-8; reject any mismatch. Do not parse/reserialize the legacy body first.
+
 3. Reconstruct complete `SourceSnapshotDigests` and the `SourceSnapshotReference` fields except its aggregate hash.
+
 4. Build the exact envelope above; recompute with `canonical_sha256(..., record_type="source-snapshot-reference", contract_version=1)`.
+
 5. Compare with stored `source_snapshot_sha256`; reject mismatch.
+
 6. Preserve all original Phase 0.25–0.27 digest checks (legacy semantics unchanged).
 
+
+
 ### 4.4 `SourceHashClaim` (client-supplied, never authoritative)
+
 - `incident_id: Identifier`
+
 - `evidence_sha256: Sha256Hex \| None = None`
+
 - `investigation_sha256: Sha256Hex \| None = None`
+
 - `remediation_plan_sha256: Sha256Hex \| None = None`
+
 - `claim_source: Literal["client"] = "client"`
+
 - Must carry at least one digest field.
+
 - Compared with server values only via `hash_claim_conflicts()` after server reconstruction. A non-empty conflict result is treated as a fail-closed conflict.
 
+
+
 ---
+
 ## 5. Authoritative SQLite DDL for the Four Additive Tables
+
+
 
 All four tables are **additive**; they do not replace `telemetry_observations`, `incidents`, `alerts`, `incident_events`. The statements below are the authoritative DDL. Column tables that follow each block are subordinate to it and identical to it. Static review only in this task: **no DDL was executed and no database was opened.**
 
+
+
 Shared rules: SQLite-native SQL only; every SHA-256 TEXT column carries its own column-specific `CHECK (length(col) = 64 AND col NOT GLOB '*[^0-9a-f]*')` plus `NOT NULL` separately; no `REGEXP`/`MATCH`; all audit FKs `ON DELETE RESTRICT` (no `SET NULL`/`CASCADE`); no polymorphic FK; an index on every FK child column; no invented body-size caps (bounds, where they exist, are the `execution_contracts.py` limits); no redundant `UNIQUE` beyond the primary key. The DDL uses `json_valid()`: SQLite includes JSON functions by default from 3.38.0 but builds may omit them via `SQLITE_OMIT_JSON`, so the migration probes `SELECT json_valid('{}')` before any DDL and fails closed if unavailable (Section 3.8). This task does not authorize running that probe against a project database.
+
+
 
 ### 5.1 `source_snapshots`
 
+
+
 ```sql
+
 CREATE TABLE IF NOT EXISTS source_snapshots (
+
     snapshot_id TEXT PRIMARY KEY NOT NULL,
+
     incident_id TEXT NOT NULL REFERENCES incidents(incident_id) ON DELETE RESTRICT,
+
     incident_version INTEGER NOT NULL CHECK (incident_version >= 0 AND incident_version <= 9007199254740992),
+
     incident_status TEXT NOT NULL CHECK (incident_status IN ('OPEN', 'INVESTIGATING', 'ESCALATED', 'RESOLVED')),
+
     evidence_format_version INTEGER NOT NULL CHECK (evidence_format_version = 1),
+
     investigation_format_version INTEGER NOT NULL CHECK (investigation_format_version = 1),
+
     remediation_plan_format_version INTEGER NOT NULL CHECK (remediation_plan_format_version = 1),
+
     evidence_body TEXT NOT NULL,
+
     investigation_body TEXT NOT NULL,
+
     remediation_plan_body TEXT NOT NULL,
+
     evidence_sha256 TEXT NOT NULL CHECK (length(evidence_sha256) = 64 AND evidence_sha256 NOT GLOB '*[^0-9a-f]*'),
+
     investigation_sha256 TEXT NOT NULL CHECK (length(investigation_sha256) = 64 AND investigation_sha256 NOT GLOB '*[^0-9a-f]*'),
+
     remediation_plan_sha256 TEXT NOT NULL CHECK (length(remediation_plan_sha256) = 64 AND remediation_plan_sha256 NOT GLOB '*[^0-9a-f]*'),
+
     evidence_body_sha256 TEXT NOT NULL CHECK (length(evidence_body_sha256) = 64 AND evidence_body_sha256 NOT GLOB '*[^0-9a-f]*'),
+
     investigation_body_sha256 TEXT NOT NULL CHECK (length(investigation_body_sha256) = 64 AND investigation_body_sha256 NOT GLOB '*[^0-9a-f]*'),
+
     remediation_plan_body_sha256 TEXT NOT NULL CHECK (length(remediation_plan_body_sha256) = 64 AND remediation_plan_body_sha256 NOT GLOB '*[^0-9a-f]*'),
+
     source_snapshot_sha256 TEXT NOT NULL CHECK (length(source_snapshot_sha256) = 64 AND source_snapshot_sha256 NOT GLOB '*[^0-9a-f]*'),
+
     captured_at TEXT NOT NULL,
+
     hashes_computed_by TEXT NOT NULL DEFAULT 'server' CHECK (hashes_computed_by = 'server')
+
 );
+
 CREATE INDEX IF NOT EXISTS idx_source_snapshots_incident ON source_snapshots (incident_id);
+
 ```
+
+
 
 `incident_id` is required in `SourceSnapshotReference` and is NOT NULL here; it is never nullable. No `UNIQUE(incident_id, incident_version)` (snapshots may differ while version is unchanged); identity is `snapshot_id` only (the PK already ensures uniqueness — no redundant `UNIQUE(snapshot_id)`). The three `*_body_sha256` columns are exactly the `body_sha256` members of the Section 4.2 envelope.
 
+
+
 ### 5.2 `operation_proposals`
 
+
+
+**Proposal-sha256 self-exclusion (Remediation E)**: The `proposal_sha256` is verified by the existing model validator, which recomputes the canonical hash **excluding `proposal_sha256` itself**; do not describe it as a hash over every field without this exception. The database column `proposal_sha256` is the exact contract field name, not a hash over every field including itself. This ensures `proposal_sha256 does not match` a hash computed without the self-exclusion strip, and `excluding proposal_sha256` is the explicit design choice.
+
 ```sql
+
 CREATE TABLE IF NOT EXISTS operation_proposals (
+
     proposal_id TEXT PRIMARY KEY NOT NULL,
+
     incident_id TEXT NOT NULL REFERENCES incidents(incident_id) ON DELETE RESTRICT,
+
     proposal_sha256 TEXT NOT NULL CHECK (length(proposal_sha256) = 64 AND proposal_sha256 NOT GLOB '*[^0-9a-f]*'),
+
     proposal_body TEXT NOT NULL,
+
     source_snapshot_id TEXT NOT NULL REFERENCES source_snapshots(snapshot_id) ON DELETE RESTRICT,
+
     created_at TEXT NOT NULL
+
 );
+
 CREATE INDEX IF NOT EXISTS idx_operation_proposals_incident ON operation_proposals (incident_id);
+
 CREATE INDEX IF NOT EXISTS idx_operation_proposals_snapshot ON operation_proposals (source_snapshot_id);
+
 ```
+
+
 
 `proposal_body` is the complete canonical `OperationProposal` (full nested `OperationIntent`, source reference, timestamp, `proposal_sha256`). No lifecycle fields: `ProposalLifecycleState` stays a separate contract and its persistence is deferred. On read: reconstruct/Pydantic-validate the full proposal, recompute `proposal_sha256`, verify `proposal.incident_id == proposal.source_snapshot.incident_id`, and verify source-row identity/agreement.
 
+
+
 ### 5.3 `request_idempotency`
 
+
+
 ```sql
+
 CREATE TABLE IF NOT EXISTS request_idempotency (
+
     idempotency_key_sha256 TEXT PRIMARY KEY NOT NULL CHECK (length(idempotency_key_sha256) = 64 AND idempotency_key_sha256 NOT GLOB '*[^0-9a-f]*'),
+
     scope TEXT NOT NULL,
+
     request_payload_sha256 TEXT NOT NULL CHECK (length(request_payload_sha256) = 64 AND request_payload_sha256 NOT GLOB '*[^0-9a-f]*'),
+
     linked_resource_type TEXT NOT NULL CHECK (linked_resource_type = 'proposal'),
+
     linked_resource_id TEXT NOT NULL REFERENCES operation_proposals(proposal_id) ON DELETE RESTRICT,
+
     response_reference TEXT NOT NULL,
+
     created_at TEXT NOT NULL,
+
     status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'TOMBSTONE')),
+
     tombstoned_at TEXT,
+
     CHECK ((status = 'ACTIVE' AND tombstoned_at IS NULL) OR (status = 'TOMBSTONE' AND tombstoned_at IS NOT NULL))
+
 );
+
 CREATE INDEX IF NOT EXISTS idx_request_idempotency_linked ON request_idempotency (linked_resource_id);
+
 ```
+
+
 
 `scope` is the serialized `RequestIdempotencyScope`, Pydantic-validated on read (`RequestIdempotencyRecord`). Phase 0.28.2 creates proposal links only, so `linked_resource_type` is constrained to `'proposal'` and the concrete proposal FK is valid (not polymorphic). Retention consistency: Phase 0.28.2 performs no idempotency GC and does not delete proposals; the `ON DELETE RESTRICT` FK means a referenced proposal cannot be deleted while referenced. This phase does not simultaneously delete a proposal and leave a tombstone; future compaction/deletion is a deferred owner decision. Note: a `CHECK` that evaluates to NULL is not a violation in SQLite, so `NOT NULL` is stated separately where required; CHECKs are not a substitute for Pydantic validation on read. No `expires_at` column (the contract has none).
 
+
+
 ### 5.4 `execution_audit_events`
+
+
 
 `event_body` is the authoritative complete canonical serialized `AuditEvent`. The remaining optional provenance fields live only in `event_body`; they are **not** separate SQL columns in this projection design (Section 3.4 is corrected to match).
 
+
+
 ```sql
+
 CREATE TABLE IF NOT EXISTS execution_audit_events (
+
     event_id TEXT PRIMARY KEY NOT NULL,
+
     event_type TEXT NOT NULL CHECK (event_type IN ('proposal_created', 'proposal_blocked', 'source_snapshot_reconstructed', 'source_snapshot_validated', 'request_idempotency_replay', 'request_idempotency_conflict')),
+
     occurred_at TEXT NOT NULL,
+
     actor TEXT CHECK (actor IS NULL OR json_valid(actor)),
+
     incident_id TEXT REFERENCES incidents(incident_id) ON DELETE RESTRICT,
+
     proposal_id TEXT REFERENCES operation_proposals(proposal_id) ON DELETE RESTRICT,
+
     source_snapshot_id TEXT REFERENCES source_snapshots(snapshot_id) ON DELETE RESTRICT,
+
     request_idempotency_key_sha256 TEXT REFERENCES request_idempotency(idempotency_key_sha256) ON DELETE RESTRICT,
+
     details TEXT NOT NULL,
+
     event_sha256 TEXT NOT NULL CHECK (length(event_sha256) = 64 AND event_sha256 NOT GLOB '*[^0-9a-f]*'),
+
     event_body TEXT NOT NULL
+
 );
+
 CREATE INDEX IF NOT EXISTS idx_execution_audit_events_incident ON execution_audit_events (incident_id);
+
 CREATE INDEX IF NOT EXISTS idx_execution_audit_events_proposal ON execution_audit_events (proposal_id);
+
 CREATE INDEX IF NOT EXISTS idx_execution_audit_events_snapshot ON execution_audit_events (source_snapshot_id);
+
 CREATE INDEX IF NOT EXISTS idx_execution_audit_events_request_key ON execution_audit_events (request_idempotency_key_sha256);
+
 CREATE TRIGGER execution_audit_events_no_update
+
 BEFORE UPDATE ON execution_audit_events
+
 BEGIN
+
     SELECT RAISE(ABORT, 'execution_audit_events is append-only');
+
 END;
+
 CREATE TRIGGER execution_audit_events_no_delete
+
 BEFORE DELETE ON execution_audit_events
+
 BEGIN
+
     SELECT RAISE(ABORT, 'execution_audit_events is append-only');
+
 END;
+
 ```
+
+
 
 `actor` and `incident_id` are nullable per `AuditEvent`. `event_type` uses the exact existing literals emitted in Phase 0.28.2 only (the full 43-value `AuditEventType` is at `execution_contracts.py:264`; approval/dispatch/recovery events are not invented here). `details` is the canonical JSON projection of the sorted model `details` tuple: bounded lowercase keys (`AuditDetailKey`, no sensitive tokens), scalar `AuditDetailValue`s, sorted without duplicates. `request_idempotency_key_sha256` is the exact contract projection name; it FK-references the request table PK `idempotency_key_sha256`. **ON DELETE RESTRICT only** on every audit FK — no `SET NULL`, no `CASCADE`. The triggers enforce application/storage append-only intent only; they are not protection against a privileged actor rewriting the DB file/schema, and `event_sha256` is an integrity checksum, not tamper-proof evidence.
 
+
+
 **Write path:** build the event with `seal_audit_event(...)` (existing `AuditEventType` values only; helper sorts/materializes `details`, computes `event_sha256` with record type `execution-audit-event`); serialize the complete sealed model with the canonical JSON helper into `event_body`; populate projections from the same sealed model (exact canonical serialization for nested `actor`/`details`); insert within the same transaction as the associated record.
+
+
 
 **Read path:** read `event_body` and all projections; parse with `AuditEvent.model_validate_json(...)` (model validator recomputes/checks `event_sha256` and provenance pairs); derive expected values for every projection from the validated body and compare exact equality (including `None` vs non-`None`); compare `actor`/`details` using the exact canonical serialization, not lossy/dict equality; reject parse errors, Pydantic errors, hash mismatch, or any projection/body mismatch — never prefer one side or repair on read.
 
+
+
 **Projection inventory** (matches the DDL exactly; every other `AuditEvent` field is stored only in `event_body`):
 
+
+
 | SQL projection | Authoritative `AuditEvent` field | Exact comparison rule |
+
 |---|---|---|
+
 | `event_id` | `event_id` | Exact string equality |
+
 | `event_type` | `event_type` | Exact string equality |
+
 | `occurred_at` | `occurred_at` | Exact canonical timestamp string equality |
+
 | `actor` | `actor` | Exact canonical JSON serialization, or both NULL |
+
 | `incident_id` | `incident_id` | Exact equality incl. NULL |
+
 | `proposal_id` | `proposal_id` | Exact equality incl. NULL |
+
 | `source_snapshot_id` | `source_snapshot_id` | Exact equality incl. NULL |
+
 | `request_idempotency_key_sha256` | `request_idempotency_key_sha256` | Exact equality incl. NULL |
+
 | `details` | `details` | Exact canonical serialization of sorted tuple |
+
 | `event_sha256` | `event_sha256` | Exact equality + model-validator recomputation |
+
 | `event_body` | whole model | `model_validate_json` round-trip (authoritative) |
 
+
+
 ---
+
 ## 6. Precise Request-Idempotency Flow
+
+
 
 Derived from `request_idempotency_key_sha256()` and `canonical_contract_sha256()` in `execution_contracts.py` / `execution_canonical.py` at baseline `37e4dbd…`. The normalized request intent is the existing typed `OperationIntent` (Section 3.5); there is no undefined `normalized_request_intent` variable and no partial dict. The actor is a trusted internal `ActorContext` parameter — client-supplied identity is never trusted (owner decision 2, unapproved).
 
+
+
 ### 6.1 Exact hash calls
 
+
+
 ```python
+
 key_sha256 = request_idempotency_key_sha256(raw_key=raw_key, scope=scope)
+
 request_payload_sha256 = canonical_contract_sha256(intent, record_type="request-payload")
+
 ```
+
+
 
 `request_idempotency_key_sha256(*, raw_key, scope)` is keyword-only and hashes raw key + `RequestIdempotencyScope` (`actor_id`, `request_operation`, `resource_scope`) only — never the payload. The raw key must never be persisted, logged, traced, returned, or copied into audit details. `canonical_contract_sha256(model, *, record_type, exclude=())` derives `contract_version` from the validated model; do not pass `contract_version=`. Key and payload hashes are independent; never combine them.
 
+
+
 ### 6.2 Result types (replay ≠ conflict ≠ creation)
 
+
+
 ```python
+
 class ProposalCreatedResult:   proposal_id: str; response_reference: str
+
 class ProposalReplayResult:    proposal_id: str; response_reference: str
+
 class IdempotencyConflictResult: code: str = "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST"; status: int = 409
+
 ProposalRequestResult = ProposalCreatedResult | ProposalReplayResult | IdempotencyConflictResult
+
 ```
+
+
 
 Same scope/key/same payload → `ProposalReplayResult` (original proposal). Same scope/key/different payload → `IdempotencyConflictResult`. A conflict never returns the existing proposal ID in a success-shaped result.
 
+
+
+**Scope-actor binding enforcement (Remediation C)**: `scope.actor_id` must exactly equal `actor.actor_id`; mismatch is rejected before looking up or mutating an idempotency record. The coordinator validates actor/scope agreement before either lookup path. A mismatch is rejected with a deterministic error and may warrant an audit event; if the addendum does not include a suitable event type, it is called out as a separate owner/design question. Do not accept a mismatch and "fix it" silently by overwriting either field.
+
 ### 6.3 Algorithm (every variable defined; one transaction owner per path)
 
+
+
 ```python
+
 def handle_idempotent_request(
+
     *, raw_key: str, scope: RequestIdempotencyScope, intent: OperationIntent,
+
     actor: ActorContext, now: datetime,
+
 ) -> ProposalRequestResult:
+
     key_sha256 = request_idempotency_key_sha256(raw_key=raw_key, scope=scope)
+
     request_payload_sha256 = canonical_contract_sha256(intent, record_type="request-payload")
+
     retry_count = 0  # bounded only if a future StoreError policy is approved; DDL is not retried here
 
+
+
     # Fast pre-check (read-only). A hit never returns yet: re-read under a write transaction.
+
     existing = query_idempotency_record(key_sha256)
+
     if existing is None:
+
         source_bundle = reconstruct_source_chain(intent)  # outside the write lock
+
     else:
+
         source_bundle = None
 
+
+
     with self._connect() as connection:
+
         try:
+
             with self._write(connection):  # single BEGIN IMMEDIATE owner; never nested
+
                 existing = query_idempotency_record(key_sha256)  # re-read/revalidate under lock
+
                 if existing is not None:
+
                     if existing.status == "TOMBSTONE":
+
                         append_audit(connection, "request_idempotency_conflict", actor, now, key_sha256)
+
                         return IdempotencyConflictResult()
+
                     if existing.request_payload_sha256 != request_payload_sha256:
+
                         append_audit(connection, "request_idempotency_conflict", actor, now, key_sha256)
+
                         return IdempotencyConflictResult()
+
                     append_audit(connection, "request_idempotency_replay", actor, now, key_sha256)
+
                     return ProposalReplayResult(existing.linked_resource_id, existing.response_reference)
+
                 # Still absent: atomically persist snapshot + proposal + record + proposal_created event.
+
                 snapshot_id, proposal_id, proposal, response_reference = persist_new_proposal(
+
                     connection, source_bundle, intent, actor, now)
+
                 insert_idempotency_record(connection, key_sha256, scope, request_payload_sha256,
+
                                          proposal_id, response_reference, now)
+
                 append_audit(connection, "proposal_created", actor, now, key_sha256, proposal)
+
                 return ProposalCreatedResult(proposal_id, response_reference)
+
         except sqlite3.OperationalError as exc:
+
             if connection.in_transaction:
+
                 connection.execute("ROLLBACK")
+
             raise StoreError("idempotent request could not be completed within bounded busy timeout") from exc
+
 ```
+
+
 
 Every used name (`key_sha256`, `request_payload_sha256`, `retry_count` [unused by design — no DDL retry], `existing`, `source_bundle`, `snapshot_id`, `proposal_id`, `proposal`, `response_reference`) is a parameter, local assignment, or explicit result before use. `append_audit` builds the event via `seal_audit_event(...)` and inserts body+projections in the caller's transaction (Section 5.4).
 
+
+
 ### 6.4 Audit-transaction semantics (one rule everywhere)
 
+
+
 - Fast pre-check hit → re-enter a bounded write transaction, re-read/revalidate under `BEGIN IMMEDIATE`, append replay/conflict event before commit.
+
 - Race path (another request won) → append matching replay/conflict event inside the already-open transaction; never a nested `_write()`.
+
 - Fresh request → snapshot, proposal, idempotency record, and `proposal_created` event atomically.
+
 - If audit append/commit fails → roll back, fail the operation; never claim an event was recorded.
+
 - Prose (Sections 3.5/3.7), this pseudocode, the Section 5.4 event inventory, and Section 8 agree: replay and conflict events ARE emitted on every such path. There is no "no replay event" path.
+
+
 
 ### 6.5 Invariants
 
+
+
 - Same scope/key/payload replays the original proposal even if source state changed; no duplicate snapshot/proposal/row.
+
 - Same scope/key/different payload → stable conflict; no existing proposal ID in a success-shaped return.
+
 - Different scope → different key hash (`s1` ≠ `s2`); key hash independent of payload hash.
+
 - Every `OperationIntent` semantic-field change changes `request_payload_sha256`.
+
 - No raw key in any DB column, audit detail, log, trace, return value, or raised error.
+
 - **Tombstone/retention:** Phase 0.28.2 performs no idempotency GC and does not delete proposals (Section 5.3); a referenced proposal cannot be deleted (`ON DELETE RESTRICT`), so this phase never tombstones by deletion. Future compaction semantics are a deferred owner decision. A `TOMBSTONE` row, if one ever exists, rejects key reuse (handled above).
+
 ---
+
 ## 7. Transaction and Migration Algorithms
+
+
 
 ### 7.1 Transaction boundaries
 
+
+
 - **`BEGIN IMMEDIATE`** is the write transaction boundary. It acquires a reserved write lock immediately and may return `SQLITE_BUSY` if another writer is active.
+
 - **`BEGIN DEFERRED`** is the read transaction boundary: every statement sees one snapshot; without this, each `SELECT` would be its own implicit transaction and a concurrent commit could land between them, so a detail response could mix an incident row from one version with events from another. A deferred transaction takes its read snapshot at the first read and holds it until `COMMIT`, which is exactly the coherence a detail response needs.
+
 - **SQLite does not provide multiple simultaneous writers or distributed/multi-node guarantees.** Only one writer can hold the lock at a time.
+
 - **Transactions do not nest.** A migration runner must not call a method that starts its own `BEGIN IMMEDIATE` inside an already-open transaction. Use `SAVEPOINT` only when actual nested units are required.
+
 ### 7.2 Migration runner algorithm (reference to Section 3.8)
 
+
+
 Section 3.8 is the sole authoritative migration algorithm. This section does not duplicate it. In brief: `with self._connect() as connection:`, verify `PRAGMA foreign_keys == 1` and probe `json_valid('{}')` before DDL, then one transaction owner `with self._write(connection):` inside which the version is read after the writer lock, `if current_version == 0` handles empty/recognized-0.27 → stamp 1, a second independent `if current_version == 1` (not `elif`) applies the additive DDL → stamp 2 so fresh v0 reaches v2 in one invocation, `elif current_version != 2` fails closed on future versions, and full schema verification + `PRAGMA foreign_key_check` + `user_version == 2` all run inside the transaction **before** COMMIT. Busy/COMMIT-failure semantics: bounded 5-second timeout, roll back an active transaction, bounded `StoreError`, no DDL retry, no manual `user_version` reset after rollback.
+
 ### 7.3 Rollback specification
 
+
+
 If a migration fails partway through:
+
 1. **Roll back DDL changes**: The migration must be structured so that all DDL statements within the transaction can be rolled back by SQLite `ROLLBACK`.
+
 2. **No manual user_version reset needed**: Because `PRAGMA user_version` changes are part of the same `BEGIN IMMEDIATE`/`COMMIT` transaction, a `ROLLBACK` automatically restores the pre-migration value.
+
 3. **Test requirement**: A test verifies "failed migration rollback of DDL and version value" — after a deliberate DDL failure, `user_version` is correctly restored to its pre-migration value and the database retains its exact valid pre-migration schema; a subsequent retry can migrate successfully.
+
+
 
 ### 7.4 Schema validation (what the migration runner checks)
 
+
+
+**Error classification for `sqlite3.OperationalError` (Remediation F2)**: `sqlite3.OperationalError` is **not** synonymous with `SQLITE_BUSY`. SQLite-originated exceptions expose `sqlite_errorcode` and `sqlite_errorname` from Python 3.11 onward.
+
+Primary code = `errorcode & 0xFF` (extended codes carry the primary code in the low byte: e.g. `SQLITE_BUSY_SNAPSHOT = 517 = 0x205`, primary 5; `SQLITE_LOCKED_SHAREDCACHE = 262 = 0x106`, primary 6):
+- Primary `5` (SQLITE_BUSY, incl. `BUSY_RECOVERY`/`BUSY_SNAPSHOT`/`BUSY_TIMEOUT`): lock/busy contention. Bounded timeout policy applies (`BUSY_TIMEOUT_SECONDS = 5.0`, `store.py:47`): never retry DDL inside a partially completed transaction; if `connection.in_transaction`, `ROLLBACK`, then raise bounded `StoreError` describing lock contention/timeout.
+- Primary `6` (SQLITE_LOCKED, incl. `LOCKED_SHAREDCACHE`/`LOCKED_VTAB`): a distinct locking/connection-use condition (same-connection contention). It is **not** labelled a busy timeout; raise bounded `StoreError` describing a locked-database/connection-use failure, roll back any active transaction, and do not apply busy-retry semantics.
+- Any other `OperationalError` (no/unknown code, or a different primary code): propagate as a generic bounded storage/migration `StoreError` that does not claim lock contention; include no invented exception type (existing hierarchy: `StoreError`, `store.py:160`).
+- Missing result-code metadata: conservative generic classification only; never infer `BUSY` from the exception class or message text.
+
+The migration pseudocode's outer handler and the Section 6 coordinator handler must both apply this classification instead of unconditionally reporting a "busy timeout".
+
 After applying DDL, the runner must validate:
+
 - All expected columns exist in each table
+
 - All expected indexes exist
+
 - All expected foreign keys exist and reference correct tables
+
 - All expected unique constraints exist
+
 - All CHECK definitions match the Section 5 DDL
+
 - `PRAGMA foreign_key_check` returns no rows; `PRAGMA user_version == 2`
+
 - Incompatible DDL raises a clear error; the migration does not silently proceed (inside the transaction, before COMMIT)
 
+
+
 ---
+
 ## 8. Expanded Acceptance-Test Matrix (Future Specifications — NOT RUN)
+
+
 
 These are future acceptance-test specifications only. **No product tests were run, no DDL was executed, and no database was opened or migrated in this documentation-only task.** Each test names the invariant, fixture/DB state, operation, expected persisted rows/state, and expected failure/result.
 
+
+
 ### Migration
+
 1. Fresh empty v0 → v2 in one invocation.
+
 2. Exact recognized unversioned 0.27 with representative rows → v2 without data loss.
+
 3. Partial/unrecognized v0 fails without change.
+
 4. v1 → v2; v2 validates/no-ops; future version fails closed.
+
 5. Injected failure after each DDL step rolls back objects and restores exact previous `user_version` and schema.
+
 6. Reinitialization is idempotent.
+
 7. Concurrent initializers serialize under `BEGIN IMMEDIATE` and bounded busy timeout.
+
 8. Foreign-key pragma enabled before transaction; `foreign_key_check` runs before commit.
+
 9. Schema verification failure occurs before commit and causes rollback.
+
 10. Missing JSON function is detected before DDL.
+
 11. Commit busy is bounded; active transaction rolled back; no false success.
 
+
+
 ### Snapshot
+
 12. Envelope contains every `SourceSnapshotReference` field except self-hash.
+
 13. Complete digests and format-version set included.
+
 14. `hashes_computed_by="server"` included.
+
 15. All three body hashes appear under the exact `body_sha256` mapping.
+
 16. Body hashes use exact stored/retrieved TEXT `str` encoded UTF-8.
+
 17. Changes to any body/hash/reference/format/legacy digest fail retrieval.
+
 18. Legacy Phase 0.25–0.27 hash semantics unchanged.
 
+
+
 ### DDL and audit
+
 19. Four `CREATE TABLE` statements statically reviewed for valid SQLite syntax; no DDL execution in this task.
+
 20. SHA CHECKs reject uppercase, short, long, and non-hex inputs.
+
 21. Nullability matches Pydantic contracts.
+
 22. FKs, RESTRICT actions, child indexes, and triggers match design.
+
 23. Proposal lifecycle columns absent; no polymorphic FK.
+
 24. Idempotency link/tombstone semantics internally consistent (5.3).
+
 25. Audit body round-trips into Pydantic `AuditEvent`, incl. null/non-null actor and incident.
+
 26. `event_sha256` verifies through the actual model validator.
+
 27. Every SQL projection equals body; mismatch rejects.
+
 28. Append-only triggers reject UPDATE/DELETE.
+
 29. `json_valid` requirement applies only when the capability probe passes; probe failure fails before DDL.
+
 30. Hash/triggers are not misrepresented as protection from privileged DB rewrites.
 
+
+
 ### Idempotency
+
 31. Same key+scope → same key hash; changed scope → changed key hash.
+
 32. Key hash independent of payload hash.
+
 33. Every `OperationIntent` semantic field changes payload hash when changed.
+
 34. Same key/scope/payload replays original response.
+
 35. Same key/scope/different payload conflicts (409-style) and never looks like success.
+
 36. Concurrent same-request creates one proposal/snapshot/row.
+
 37. Concurrent different-payload requests yield one winner and one conflict.
+
 38. Fast and locked replay/conflict paths append the appropriate audit event transactionally.
+
 39. Audit failure rolls back and never claims persistence.
+
 40. Raw key never appears in persistence/log/audit/trace/error.
+
+
 
 Non-goals asserted by test design (future): no new proposal/approval/execute/run/cancel/recovery/reconciliation HTTP routes; no operation adapter, executable registry entry, or real-world mutation path (`REGISTERED_OPERATIONS` stays empty in the relevant phase).
 
+
+
 ---
+
 ## 9. Residual Risks and Explicit Non-Goals
+
+
 
 ### 9.1 Residual risks
 
+
+
 1. **`user_version` vs. schema drift**: If the application code that reads the database assumes a certain schema shape but `user_version` is stale, reads may silently misbehave. The migration runner's schema validation step mitigates this, but cannot eliminate it entirely without a stricter versioning scheme.
+
+
 
 2. **Concurrency anomalies under high load**: The `BEGIN IMMEDIATE` busy timeout (5 seconds) may cause `StoreError` under very high concurrent write load. The retry behavior is bounded; unbounded retries are not supported.
 
+
+
 3. **Future tombstone/compaction (deferred)**: Phase 0.28.2 performs no GC and creates no tombstones (Section 5.3). Any future compaction that purges tombstones too aggressively could allow silent key reuse; its safe window is a deferred owner decision that must be documented and verified before implementation.
+
+
 
 4. **Schema drift between `user_version` and actual code**: If a new code path reads the database without checking `user_version`, it may encounter unexpected schema. The acceptance tests (T9, T10) mitigate this but do not eliminate it.
 
+
+
 5. **Source body format drift**: If the original Phase 0.25–0.27 serialization helpers are modified in a future phase, the stored bodies and their digests may become inconsistent. The format version fields (`evidence_format_version`, etc.) provide some protection, but the application must ensure backward compatibility.
+
+
 
 ### 9.2 Explicit non-goals (reiterated from the task)
 
+
+
 - No approval creation/consumption
+
 - No identity-provider implementation
+
 - No policy side effects or dispatch authorization
+
 - No adapters, simulated target, execution, verifier, recovery worker, queue, broker, or provider
+
 - No proposal-create, approval, run, execute, cancel, recovery, or reconciliation HTTP endpoint
+
 - No real-world operation capability
+
 - No changes to Phase 0.25 evidence, Phase 0.26 investigation, or Phase 0.27 remediation semantics
+
 - No direct commits to main and no merge
+
 - No changes to the existing `RemediationPlan` (`remediation_authorized=false`, `execution_allowed=false`)
+
+
 
 ### 9.3 Gate
 
-**Implementation is not authorized until the owner approves the decisions and the final design.** The decision table (Section 3) documents recommendations but does not constitute approval. The owner must review each decision, accept or reject the recommendation, and only then may the implementation phase begin.
+
+
+**Implementation is not authorized until the owner approves the decisions and the final design.** The Owner Decision Register — Decisions Required Before Architecture Approval (at the head of this document, before Section 1) documents recommendations but does not constitute approval; all four decisions (OD-1 through OD-4) remain **UNAPPROVED**. The owner must review each decision, accept or reject the recommendation, and only then may the implementation phase begin. No architecture approval and no implementation authorization has been granted by this document, its publication, or any prior commit.
+
+
 
 ---
+
 ## 10. Verification of Deliverable Constraints
 
+
+
 - ✅ Current remote main, PR #18 status, merge commit, and workflow result verified live (main = `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`, PR #18 merged)
+
 - ✅ No stale local ref described as remote truth
+
 - ✅ Review branch identity/head verified; no PR exists and none created for the review branch
+
 - ✅ Full source bodies retained in schema; source bytes and all original legacy hashes can be verified on read
+
 - ✅ Aggregate snapshot hash definitively binds the exact persisted bodies and reference fields
+
 - ✅ Full OperationProposal and nested OperationIntent persisted; exact `proposal_sha256` name used
+
 - ✅ ProposalLifecycleState kept separate from immutable OperationProposal (explicit design choice, not mixed in)
+
 - ✅ Full AuditEvent contract retained, including nullable `ActorContext`, string `event_id`, all needed provenance, and `event_sha256`
+
 - ✅ No audit CASCADE or SET NULL destroys/rewrites historical records (RESTRICT only)
+
 - ✅ Request-key fingerprint uses existing `request_idempotency_key_sha256()` only; payload fingerprint is separate and fully specified
+
 - ✅ No invented `expires_at`; retention/tombstone semantics match the contract and architecture-v2
+
 - ✅ Fresh empty DB reaches user_version 2; v0 populated legacy, v1, v2, and future versions all have exact behavior
+
 - ✅ All DDL/version changes occur under one clearly owned explicit transaction; no nested BEGIN
+
 - ✅ Python SQLite busy exception handling is valid (`sqlite3.OperationalError` with `sqlite_errorcode` check) and commit-busy behavior is accounted for
+
 - ✅ DDL is valid SQLite SQL; no unsupported regex CHECK syntax (uses `length(col) = 64 AND col NOT GLOB '*[^0-9a-f]*'`)
+
 - ✅ No unjustified one-snapshot-per-incident-version uniqueness (UNIQUE(snapshot_id) only)
+
 - ✅ Entire evidence → investigation → remediation chain is reconstructed from one coherent source read
+
 - ✅ Read-to-write incident material-state change behavior is explicit: checked inside final writer transaction (incident still exists, version/status match captured state)
+
 - ✅ Empty executable registry stays empty; no route, IDP, adapter, or dispatch behavior appears
+
 - ✅ All four owner decisions remain unapproved; implementation remains explicitly unauthorized
+
 - ✅ Every material repository fact has an exact path/line/commit citation
+
 - ✅ External references support only the claims attributed to them
+
 - ✅ Only the existing architecture Markdown artifact is changed in the review branch commit
+
 - ✅ Push is a normal fast-forward; no force push, new branch, PR, or main change
+
 - ✅ Local SHA-256 of the final file matches a fresh fetch of the raw published file
 
+
+
 ---
+
 ## 11. Quality Gate Before Publishing
+
+
 
 Before committing the revised Markdown, perform a self-audit against this checklist:
 
+
+
 - [ ] Current remote main, PR #18 status, merge commit, and workflow result verified live.
+
 - [ ] No stale local ref described as remote truth.
+
 - [ ] Review branch identity/head verified; no PR exists and none created.
+
 - [ ] Full source bodies retained in schema; source bytes and all original legacy hashes can be verified on read.
+
 - [ ] Aggregate snapshot hash definitively binds the exact persisted bodies and reference fields.
+
 - [ ] Full OperationProposal and nested OperationIntent persisted; exact `proposal_sha256` name used.
+
 - [ ] ProposalLifecycleState kept separate from immutable OperationProposal.
+
 - [ ] Full AuditEvent contract retained, including nullable `ActorContext`, string identifier, all needed provenance, and `event_sha256`.
+
 - [ ] No audit CASCADE or SET NULL destroys/rewrites historical records.
+
 - [ ] Request-key fingerprint uses existing `request_idempotency_key_sha256()` only; payload fingerprint is separate and fully specified.
+
 - [ ] No invented `expires_at`; retention/tombstone semantics match the contract and architecture-v2.
+
 - [ ] Fresh empty DB reaches user_version 2; v0 populated legacy, v1, v2, and future versions all have exact behavior.
+
 - [ ] All DDL/version changes occur under one clearly owned explicit transaction; no nested BEGIN.
+
 - [ ] Python SQLite busy exception handling is valid and commit-busy behavior is accounted for.
+
 - [ ] DDL is valid SQLite SQL; no unsupported regex CHECK syntax.
+
 - [ ] No unjustified one-snapshot-per-incident-version uniqueness.
+
 - [ ] Entire evidence → investigation → remediation chain is reconstructed from one coherent source read.
+
 - [ ] Read-to-write incident material-state change behavior is explicit and tested in the design.
+
 - [ ] Empty executable registry stays empty; no route, IDP, adapter, or dispatch behavior appears.
+
 - [ ] All four owner decisions remain unapproved; implementation remains explicitly unauthorized.
+
 - [ ] Every material repository fact has an exact path/line/commit citation.
+
 - [ ] External references support only the claims attributed to them.
+
 - [ ] Only the existing architecture Markdown artifact is changed in the review branch commit.
+
 - [ ] Push is a normal fast-forward; no force push, new branch, PR, or main change.
+
 - [ ] Local SHA-256 of the final file matches a fresh fetch of the raw published file.
+
+
 
 If any check cannot be met, do not hide it. Document it in the final report and leave the design marked blocked/not ready.
 
+
+
 ---
+
 ## 12. Publication Procedure
+
+
 
 After the document passes Section 11:
 
+
+
 1. Update only `review-artifacts/phase-0.28.2-architecture-decisions.md` on the already-existing review branch `review/phase-0-28-2-architecture-decisions-20261210`.
+
 2. Review `git diff --check`, `git diff --stat`, and the complete changed-file list.
+
 3. Confirm the only changed path is exactly the existing Markdown artifact.
+
 4. Commit with a message such as `docs(review): correct phase 0.28.2 architecture addendum`.
+
 5. Push normally to origin `review/phase-0-28-2-architecture-decisions-20261210`.
+
 6. Verify the new remote branch head and commit changed-file list through GitHub.
+
 7. Fetch the raw file from the published branch into a temporary file. Compute SHA-256 of the local committed artifact and the fetched raw bytes using Python's `hashlib.sha256`; report both full digests and whether they match. Do not claim byte-for-byte verification from matching first lines or a short prefix.
+
 8. Verify remote main did not move and no PR was created.
+
 9. Confirm the original workspace was never opened for write/modified. Do not clean its untracked files.
 
+
+
 ---
+
 ## Appendix A: SHA and Source Verification
 
+
+
 | Artifact | SHA | Source |
+
 |----------|-----|--------|
+
 | `git rev-parse HEAD` (original workspace) | `aadb417b53cf64aebec011d8080ac5c6ea7e1ea1` | `git rev-parse HEAD` in `/c/Users/deysa/ares-platform-governance` |
+
 | `git rev-parse main` (original workspace) | `418b8c3783dba79c09b8ac7ceda850ad48743c93` (stale local ref; live remote main is `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`) | `git rev-parse origin/main` in workspace — stale local ref, not current remote main |
+
 | `git ls-remote origin refs/heads/main` (live fetch) | `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a` | Live GitHub fetch; current remote main SHA |
+
 | `git merge-base HEAD main` (original workspace) | `65ffbea23bc043979d66fd2ec9984d9f9a69a227` | `git merge-base HEAD main` |
+
 | Post-merge CI run | `https://github.com/gm-prog/ares-platform/actions/runs/48530142474` | Task specification |
+
 | Review branch head (before this revision) | `b530795` | `git rev-parse review/phase-0-28-2-architecture-decisions-20261210` |
+
+
 
 **Baseline correction**: The previous addendum claimed main = `fd8ad12...` which returns "No commit found for SHA" from GitHub. The live remote main is `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`, which is the PR #18 merge commit. PR #18 IS merged into main.
 
+
+
 ---
+
 ## Appendix B: Primary Source Citations
 
+
+
 - **SQLite PRAGMA documentation**: <https://www.sqlite.org/pragma.html>
+
   - `user_version` is an application-available integer; SQLite itself makes no use of its value.
+
   - `schema_version` is maintained by SQLite; manually changing it can cause incorrect behavior or corruption. Never treat it as the application migration version.
 
+
+
 - **SQLite transaction documentation**: <https://www.sqlite.org/lang_transaction.html>
+
   - `BEGIN...COMMIT` transactions do not nest; savepoints are the nesting mechanism.
+
   - SQLite supports multiple readers but only one simultaneous writer.
+
   - `BEGIN IMMEDIATE` starts a write transaction immediately and can return `SQLITE_BUSY`.
+
   - A `COMMIT` can return `SQLITE_BUSY`; the transaction remains active and commit may be retried after the conflicting reader clears.
 
+
+
 - **Python sqlite3 documentation**: <https://docs.python.org/3/library/sqlite3.html>
+
   - SQLite-originated exceptions expose `sqlite_errorcode` and `sqlite_errorname` from Python 3.11 onward.
+
   - Database-operation failures use the documented exception hierarchy including `sqlite3.OperationalError`; do not invent `sqlite3.BusyError`.
+
   - `isolation_level=None` disables implicit transactions in legacy transaction-control mode, so explicit BEGIN/`COMMIT`/`ROLLBACK` boundaries must be shown precisely for this repository.
 
+
+
 - **SQLite CREATE TABLE documentation**: <https://www.sqlite.org/lang_createtable.html>
+
   - State the actual limits of CHECK constraints; separate SQL-level validation from Python contract/hash validation.
+
   - Do not use an assumed built-in regex CHECK.
+
   - A CHECK that evaluates to NULL is not a violation; CHECK is not a substitute for model validation on read.
 
+
+
 - **SQLite FK support**: <https://www.sqlite.org/foreignkeys.html>
+
   - FK enforcement must be enabled per connection; child-key indexes are generally beneficial; `RESTRICT` blocks parent deletion/update while dependent rows exist.
 
+
+
 - **SQLite JSON**: <https://www.sqlite.org/json1.html>
+
   - JSON functions are default from SQLite 3.38.0 but may be omitted with `SQLITE_OMIT_JSON`; `json_valid()` checks well-formed JSON.
 
+
+
 - **AWS Builders' Library**, "Making retries safe with idempotent APIs": <https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/>
+
   - Same caller/request identifier plus same intent should return a semantically equivalent result.
+
   - Same identifier plus different parameters is a validation conflict.
+
   - The idempotency record and protected resource mutations must be atomic.
+
   - AWS is design guidance, not authority over ARES; ARES follows the stricter no-GC-while-resource-exists rule from its own architecture.
 
+
+
 - **ARES-CANONICAL-JSON-V1** documentation and rules: `services/incident_service/execution_canonical.py`
+
   - NFC normalization of strings and object keys, lexicographic key sorting, compact JSON with `separators=(",", ":")`, no insignificant whitespace.
+
   - Domain separation: `f"ARES-CANONICAL-JSON-V1\n{record_type}\n{contract_version}\n"` prepended before SHA-256 (implemented inside `canonical_sha256()`; do not hand-build it). Verified signatures: `canonical_sha256(value, *, record_type, contract_version)`, `canonical_contract_sha256(model, *, record_type, exclude=())`.
 
+
+
 - **Phase 0.28.1 contracts and state invariants**: `docs/phase-0.28.1-contracts-and-state-invariants.md`
+
   - Contains the contract vocabulary, event types, and contract shapes that 0.28.2 builds upon.
 
+
+
 - **ARES Phase 0.28.1 architecture review**: completed review; report contains baseline inaccuracies to be corrected.
+
+
 
 *Direct source facts are distinguished from design recommendations. Unresolved ambiguities are identified rather than papered over.*
