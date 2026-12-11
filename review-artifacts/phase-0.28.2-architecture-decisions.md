@@ -58,11 +58,15 @@ OD-1 and OD-4 are listed as separate rows because they are separately recorded o
 
 | **Branch relationship (Round 3.1 verified starting baseline)** | Review branch `review/phase-0-28-2-architecture-decisions-20261210`; starting HEAD `958573399f81ed4ca95f2a5f99471950d3f97af1`, equal to `origin/review/phase-0-28-2-architecture-decisions-20261210` at preflight. `git rev-list --left-right --count origin/main...HEAD` → `0 10` (0 behind, 10 ahead of main `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`; the counts print behind first, ahead second). Exactly one tracked path differs from main: `review-artifacts/phase-0.28.2-architecture-decisions.md`. | `git fetch origin`, `git rev-parse`, `git rev-list --left-right --count origin/main...HEAD`, `git diff --name-only origin/main...HEAD` |
 
+| **Branch relationship (Round 3.2 verified starting baseline)** | Review branch `review/phase-0-28-2-architecture-decisions-20261210`; starting HEAD `927d4cfd6121d2dd3b57b2c5da123b48eee57d2e`, equal to `origin/review/phase-0-28-2-architecture-decisions-20261210`. `git rev-list --left-right --count origin/main...HEAD` → `0 11` (0 behind, 11 ahead of pinned main `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`). Exactly one tracked path differs from pinned main: `review-artifacts/phase-0.28.2-architecture-decisions.md`. The pre-existing untracked `docs/phase-0.28.2-architecture-decisions.md` is unmodified, MD5 `BA8B12F798D370E74532379247E80518`. | `git fetch origin`, `git status --short --branch`, `git rev-parse HEAD`, `git rev-parse origin/review/...`, `git rev-parse origin/main`, `git rev-list --left-right --count origin/main...HEAD`, `git diff --name-only 37e4dbd...HEAD`, `md5sum` |
+
 | **No PR created for review branch** | The branch itself is the review handoff; no pull request was opened | GitHub API verification |
 
 
 
 **Round 3.1 scope (authorized artifact set)**: This revision is the Round 3.1 Adversarial Closure Addendum. It modifies **only** `review-artifacts/phase-0.28.2-architecture-decisions.md` on the already-existing review branch and reconciles exactly three targeted defects — **R3.1-A** (SQLite runtime compatibility without raising the project minimum), **R3.1-B** (binding the persisted replay record to the expected request scope), and **R3.1-C** (re-checking the incident FK parent inside the blocked-event transaction). Section 3.11 records the dispositions; the normative corrections are in Section 3.8, Section 6.2/6.3, and Section 7.4/7.5/7.6. Round 3.1 does not reopen the completed R3-A through R3-F work, does not change `requires-python`, does not adopt a project-wide SQLite minimum, and adds no API, schema object, URI format, dependency, or owner decision. The pre-existing untracked `docs/phase-0.28.2-architecture-decisions.md` is a user file that stays untouched; its MD5 is `BA8B12F798D370E74532379247E80518` before and after this revision. The documentation commit created by this revision is reported with its SHA in the accompanying final report rather than embedded here, because a document cannot contain the hash of the commit that introduces it.
+
+**Round 3.2 scope (authorized artifact set)**: This revision is the Round 3.2 Consistency Remediation Addendum. It modifies **only** `review-artifacts/phase-0.28.2-architecture-decisions.md` on the already-existing review branch and reconciles exactly four targeted defects — **R3.2-A** (the idempotency SQL column/contract mapping), **R3.2-B** (the two index-inspection paths), **R3.2-C** (binding the validated proposal to the expected incident scope), and **R3.2-D** (helper/type contracts required by the compatibility pseudocode). Section 3.12 records the dispositions; the normative corrections are in Section 5.3, Section 6.2/6.3/6.4/6.5, and Section 7.5/7.6. Round 3.2 does not reopen R3-A through R3-F or R3.1-A through R3.1-C, does not change `requires-python`, does not adopt a project-wide SQLite minimum, and adds no API, schema object, URI format, dependency, or owner decision. No database was opened, no DDL was executed, and no product test was run.
 
 
 
@@ -362,7 +366,7 @@ request_payload_sha256 = canonical_contract_sha256(intent, record_type="request-
 
 
 
-  2. **Same scope + same key + same payload (historical replay, Remediation B2)**: Return the original linked proposal and the original persisted `response_reference` (returned unchanged, `BoundedText` only) only after persisted-integrity checks pass: the key-digest, exact-expected-scope, and linked-resource-type binding (R3.1-B), then proposal body/hash/projections, and snapshot link and body hashes validated against persisted records — never against the incident's current version. Do not rebuild the source chain if the fast lookup finds it; do not create a second snapshot, proposal, or `proposal_created` event.
+  2. **Same scope + same key + same payload (historical replay, Remediation B2)**: Return the original linked proposal and the original persisted `response_reference` (returned unchanged, `BoundedText` only) only after persisted-integrity checks pass: the key-digest, exact-expected-scope, and linked-resource-type binding (R3.1-B), then proposal body/hash/projections, the proposal-to-expected-scope incident binding (`proposal.incident_id == expected_scope.resource_scope`, R3.2-C), and snapshot link and body hashes validated against persisted records — never against the incident's current version. Do not rebuild the source chain if the fast lookup finds it; do not create a second snapshot, proposal, or `proposal_created` event.
 
 
 
@@ -692,6 +696,37 @@ Round 3.1 is a narrow corrective supplement to the published Round 3 document. I
 
 ---
 
+### 3.12 Round 3.2 consistency closure (Resolved)
+
+Round 3.2 is a narrow corrective supplement to the published Round 3.1 document. It does **not** reopen R3-A through R3-F or R3.1-A through R3.1-C; it reconciles exactly four consistency defects found in independent review. The normative text was corrected in place — Section 5.3 (idempotency SQL ↔ contract mapping), Sections 6.2/6.3/6.4/6.5 (fast lookup, locked read, replay binding), Sections 7.5/7.6 (index inspection and helper contracts), plus the Section 8 future-test matrix, the Section 10/11 checklists, and Appendix B. This subsection records what changed and why.
+
+**R3.2-A — Idempotency SQL column matches the declared schema (Resolved)**
+
+- **Previous defect**: Section 5.3 declares the column `scope`, but the Section 6.3 fast lookup selected `scope_json` and the replay helper read `existing.scope_json`. No `scope_json` column exists in the DDL, so the described query could not execute against the schema the same document defines.
+- **Resolution**: The declared DDL column `scope` is the single storage location for the serialized `RequestIdempotencyScope`, and the contract field it maps to is `RequestIdempotencyRecord.scope`. The B0 fast pre-check now selects only `SELECT 1 FROM request_idempotency WHERE idempotency_key_sha256 = :k` and derives `fast_hit` from row presence; it reads no other column and trusts no unlocked value. The locked read is owned by an explicitly specified `query_idempotency_record(...)` returning a `PersistedIdempotencyRow` whose field names are exactly the DDL column names, including `scope`. The replay helper validates that value with `RequestIdempotencyScope.model_validate_json(existing.scope)`. No `scope_json` column, alias, or attribute remains anywhere, and Section 5.3 carries the complete column ↔ contract field mapping and the write/read helper contracts.
+
+**R3.2-B — Both index-inspection paths complete and compatible (Resolved)**
+
+- **Previous defect 1**: `INDEX_LIST_REQUIRED` required `("seq", "name", "unique", "origin")`. On runtimes before SQLite 3.8.9, `index_list` returns only three columns (`seq`, `name`, `unique`), so the documented fallback would fail its own shape check on the exact runtimes it existed to support — while the project pins no SQLite minimum above Python 3.10's 3.7.15 floor.
+- **Previous defect 2**: the `index_xinfo` branch returned an `IndexDefinition` without `unique` (and without owning-table identity), while the prose claimed both branches verified uniqueness.
+- **Resolution**: The mandatory `index_list` shape is the three columns that exist across the stated runtime floor; `origin` and `partial` are optional metadata read by column name only and never required. Both branches first prove `index_list(table_name)` membership, then validate the `main.sqlite_master` row (`type='index'`, exact name, `tbl_name == table_name`), require and parse the stored `CREATE INDEX` SQL, and cross-check the parsed definition against the PRAGMA result. The modern branch obtains uniqueness from `index_list` and compares key columns, order, direction, collation, and partial status against `index_xinfo`; the fallback derives them from `index_info` plus the bounded parser and compares any exposed `origin`/`partial` metadata against the stored SQL. Both branches return the identical `IndexDefinition` field set (owning table, ordered key columns, per-column direction, per-column collation, `unique`, `partial`, WHERE tokens), which `verify_schema` compares exactly against the pinned inventory. A missing, malformed, over-bound, or disagreeing stored SQL definition fails closed.
+
+**R3.2-C — Validated proposal bound to the expected incident scope (Resolved)**
+
+- **Previous defect**: replay validation checked the key digest, the expected scope, the linked resource type, and the proposal/snapshot chain, but never required the validated proposal to belong to `expected_scope.resource_scope`. A scope-correct record could link to a structurally valid proposal/snapshot chain for a different incident, because those two records agree with each other.
+- **Resolution**: After the proposal and snapshot are validated and before any replay event is appended, the helper requires `proposal.incident_id == expected_scope.resource_scope`. A mismatch is a persisted-integrity failure raised as the existing bounded `StoreError`: never a replay, never a payload conflict, and never accompanied by a `request_idempotency_replay` event. No new public error code, result type, or endpoint is introduced, and the existing checks — proposal incident equals snapshot incident, and no comparison of historical snapshot state against the incident's current mutable state — are preserved.
+
+**R3.2-D — Every helper and type in the compatibility pseudocode is defined (Resolved)**
+
+- **Previous defect**: Section 7.6 called `application_tables`, `read_schema_catalog_sql`, `parse_create_index_sql`, `quote_identifier`, `IndexDefinition`, `SchemaObject`, and `ForeignKeyViolation` without an explicit contract or an exact reference to an already-defined contract.
+- **Resolution**: Section 7.6 now carries an explicit helper/type inventory plus exact contracts for each identifier it uses: read-only signatures, input trust boundaries, returned fields, failure behavior, bounded parsing rules, and identifier/quoting rules. `application_tables` is pinned to the expected eight-table inventory and the single allowed `sqlite_sequence` internal object, so an unexpected table can never be silently skipped. The `CREATE INDEX` parser is limited to the known ARES flat forms and fails closed outside them. Nothing here creates a general-purpose SQLite parser or a second schema authority.
+
+**Preservation statement**: R3-A (historical replay integrity; no source reconstruction for a known key; no current-incident freshness comparison on a historical replay), R3-B (trusted actor plus server-derived scope), R3-C (separate blocked-event transaction only after confirmed rollback), R3-D (coordinator-local freshness sentinel, result union, canonical proposal body), R3-E (exact schema recognition, explicit `integrity_check` policy), R3-F (Python 3.10 exception-metadata fallback, `SQLITE_BUSY` versus `SQLITE_LOCKED` semantics, rollback confirmation), R3.1-A (`main.sqlite_master` catalog, capability-probed compatibility, no raised project minimum), R3.1-B (expected-scope binding, `response_reference` boundary), and R3.1-C (in-transaction blocked-event FK parent re-query, mandatory actor attribution) are retained unchanged apart from the four corrections recorded above. All four owner decisions remain **UNAPPROVED** and implementation remains unauthorized.
+
+
+
+---
+
 ## 4. Detailed Source Snapshot Storage Format and Hash Derivation
 
 
@@ -959,6 +994,26 @@ CREATE INDEX IF NOT EXISTS idx_request_idempotency_linked ON request_idempotency
 
 
 
+**SQL ↔ contract mapping for `request_idempotency` (R3.2-A, normative).** There is exactly one storage column for the scope value — the DDL column `scope` — and exactly one contract field it maps to, `RequestIdempotencyRecord.scope`. No `scope_json` column exists in the Section 5.3 DDL, none is created by any migration statement, and no query, projection, row attribute, or helper may reference `scope_json`, aliased or otherwise. The fast pre-check never reads the scope value at all: it asks only whether the key exists.
+
+| SQL column (Section 5.3 DDL) | `RequestIdempotencyRecord` field | Write rule | Read rule |
+|---|---|---|---|
+| `idempotency_key_sha256` | `idempotency_key_sha256` | Existing `request_idempotency_key_sha256(raw_key, scope)` hex digest | Exact string equality with the looked-up PK |
+| `scope` | `scope` (`RequestIdempotencyScope`) | `canonical_json_body(scope.model_dump(mode="python"))` from the validated scope | `RequestIdempotencyScope.model_validate_json(row.scope)` |
+| `request_payload_sha256` | `request_payload_sha256` | `canonical_contract_sha256(intent, record_type="request-payload")` | Exact string equality |
+| `linked_resource_type` | `linked_resource_type` | Constant `"proposal"` for this phase | Exact equality with `"proposal"` |
+| `linked_resource_id` | `linked_resource_id` | `OperationProposal.proposal_id` of the sealed proposal | Exact equality with the validated proposal's `proposal_id` |
+| `response_reference` | `response_reference` | Bounded text produced on the creation path; no encoding | `BoundedText` field constraints only; returned unchanged |
+| `created_at` | `created_at` | `format_canonical_timestamp(now)` | Exact string equality |
+| `status` | `status` | `"ACTIVE"` (Phase 0.28.2 creates no tombstones) | Exact equality with the `RequestIdempotencyRecord.status` literal |
+| `tombstoned_at` | `tombstoned_at` | `NULL` | Exact equality including `NULL` |
+
+**Write helper contract — `insert_idempotency_record(connection, key_sha256, scope, request_payload_sha256, proposal_id, response_reference, now) -> None`:** performs exactly one `INSERT INTO request_idempotency (idempotency_key_sha256, scope, request_payload_sha256, linked_resource_type, linked_resource_id, response_reference, created_at, status, tombstoned_at) VALUES (:k, :scope, :payload, 'proposal', :pid, :ref, :created_at, 'ACTIVE', NULL)` using **named bind parameters** and the exact DDL column names above. It opens no transaction (the caller owns the sole `BEGIN IMMEDIATE`), never updates or replaces an existing row, and raises the existing bounded `StoreError` on a storage/constraint failure rather than retrying or repairing. The `:scope` bind value is the canonical JSON text defined in the table above; no separate serialization exists on any other path.
+
+**Read helper contract — `query_idempotency_record(connection, key_sha256)`:** defined normatively in Section 6.3 (locked re-read). It selects the DDL column `scope` under that exact name, exposes it as `row.scope`, and performs no alias, rename, or attribute translation; every replay validates that value with `RequestIdempotencyScope.model_validate_json(row.scope)`.
+
+
+
 ### 5.4 `execution_audit_events`
 
 
@@ -1138,7 +1193,7 @@ Same scope/key/same payload → `ProposalReplayResult` (original proposal). Same
 3. **resource_scope** is the canonical incident identifier resolved/validated by the server-side request/service context. It is not an arbitrary caller-provided scope string. The selected incident identifier must match the incident represented by the reconstructed source bundle and persisted snapshot.
 4. **Scope construction**: The coordinator constructs `RequestIdempotencyScope` internally from those three values: `actor_id`, `request_operation`, and `resource_scope`. If a preconstructed `RequestIdempotencyScope` is passed between trusted internal functions, the coordinator asserts `scope.actor_id == actor.actor_id`, `scope.request_operation == PROPOSAL_CREATE_REQUEST_OPERATION`, and `scope.resource_scope == resolved_incident_id` before `request_idempotency_key_sha256()` or any database lookup. Mismatch is rejected deterministically before key hash, database lookup, audit append, or mutation.
 5. **Raw key secrecy**: The raw idempotency key remains secret input; only its hash (`request_idempotency_key_sha256`) is persisted. Never log, trace, return, or put it into audit details.
-6. **Expected scope for replay binding (R3.1-B)**: The coordinator hands the replay path its own `expected_scope` value — the same `RequestIdempotencyScope` it just derived from `actor.actor_id`, `PROPOSAL_CREATE_REQUEST_OPERATION`, and `resolved_incident_id`. It is passed as an explicit argument to `validate_and_resolve_existing(...)` and is compared against the persisted record's Pydantic-validated `scope` using semantic model equality. It is never read back from the database row, from a caller, or from the raw request: a row that echoes a scope does not prove that the scope belongs to this request. Because scope is already part of `request_idempotency_key_sha256`, a scope mismatch should be impossible for an honestly written row; that is exactly why a mismatch is treated as a persisted-integrity failure and **not** as a normal payload conflict.
+6. **Expected scope for replay binding (R3.1-B)**: The coordinator hands the replay path its own `expected_scope` value — the same `RequestIdempotencyScope` it just derived from `actor.actor_id`, `PROPOSAL_CREATE_REQUEST_OPERATION`, and `resolved_incident_id`. It is passed as an explicit argument to `validate_and_resolve_existing(...)` and is compared against the persisted record's Pydantic-validated `scope` using semantic model equality. It is never read back from the database row, from a caller, or from the raw request: a row that echoes a scope does not prove that the scope belongs to this request. Because scope is already part of `request_idempotency_key_sha256`, a scope mismatch should be impossible for an honestly written row; that is exactly why a mismatch is treated as a persisted-integrity failure and **not** as a normal payload conflict. The persisted scope itself is stored in, and read from, the single Section 5.3 column `scope` — see the SQL ↔ contract mapping in Section 5.3 and the locked read helper in Section 6.3 (R3.2-A). The scope binding is additionally enforced at the resource level: before any replay event or replay result, the validated proposal's `incident_id` must equal `expected_scope.resource_scope` (R3.2-C).
 7. **Actor attribution is mandatory on every path (R3.1-C)**: The blocked path may not treat the actor as optional. There is no "when available" attribution, no synthesized fallback actor, and no unattributed success event. If a trusted `ActorContext` is unavailable, the coordinator fails closed and does not claim that a `proposal_blocked` event was committed.
 
 ### 6.3 Algorithm (every variable defined; one transaction owner per path)
@@ -1196,14 +1251,15 @@ def handle_idempotent_request(
     key_sha256 = request_idempotency_key_sha256(raw_key=raw_key, scope=scope)
     request_payload_sha256 = canonical_contract_sha256(intent, record_type="request-payload")
 
-    # ---- B0 — Bounded read-only fast lookup (do NOT open a long-lived transaction) ----
-    # Read the idempotency row without any write. Never reconstruct current source data when
-    # the key is already known to exist.
+    # ---- B0 — Bounded read-only existence probe (do NOT open a long-lived transaction) ----
+    # R3.2-A — B0 needs one fact only: does a row for this key exist? It therefore selects the
+    # constant 1 from the declared DDL table and names no other column. It never selects,
+    # caches, or trusts the scope (or any other column) outside the write lock: every persisted
+    # value is read exactly once, under BEGIN IMMEDIATE, through query_idempotency_record(...).
+    # A fast hit never reconstructs current source data; a fast miss does.
     with self._connect() as connection:
         fast_row = connection.execute(
-            "SELECT idempotency_key_sha256, scope_json, request_payload_sha256, "
-            "linked_resource_type, linked_resource_id, response_reference, created_at, "
-            "status, tombstoned_at FROM request_idempotency WHERE idempotency_key_sha256 = :k",
+            "SELECT 1 FROM request_idempotency WHERE idempotency_key_sha256 = :k",
             {"k": key_sha256},
         ).fetchone()
     fast_hit = fast_row is not None
@@ -1355,6 +1411,35 @@ def handle_idempotent_request(
                 raise StoreError("idempotent request failed with an operational storage error") from exc
 ```
 
+**Locked record read helper (R3.2-A, normative)** — `query_idempotency_record(connection, key_sha256)` is the only place a persisted idempotency row is read. It runs inside the already-open `BEGIN IMMEDIATE` transaction, is strictly read-only, opens no transaction, and never writes.
+
+```python
+class PersistedIdempotencyRow(NamedTuple):
+    # Field names are exactly the Section 5.3 DDL column names. No attribute is renamed.
+    idempotency_key_sha256: str
+    scope: str                          # canonical JSON text of RequestIdempotencyScope
+    request_payload_sha256: str
+    linked_resource_type: str
+    linked_resource_id: str
+    response_reference: str
+    created_at: str
+    status: str
+    tombstoned_at: str | None
+
+def query_idempotency_record(connection, key_sha256: str) -> PersistedIdempotencyRow | None:
+    row = connection.execute(
+        "SELECT idempotency_key_sha256, scope, request_payload_sha256, "
+        "linked_resource_type, linked_resource_id, response_reference, created_at, "
+        "status, tombstoned_at FROM request_idempotency WHERE idempotency_key_sha256 = :k",
+        {"k": key_sha256},
+    ).fetchone()
+    if row is None:
+        return None
+    return PersistedIdempotencyRow(*row)
+```
+
+Contract: the projection list is the complete set of Section 5.3 columns in DDL order, selected under their exact names (`scope` — never `scope_json`, never `scope AS scope_json`); the returned tuple is positionally bound to same-named fields, so a renamed, added, or removed column fails at construction instead of silently shifting attributes. `None` is returned only when no row exists for that primary key, which is distinct from a row that is later rejected by validation. Storage errors propagate as the existing bounded `StoreError`. The helper performs no validation, coercion, defaulting, or repair; the `scope` text is validated by the replay helper with `RequestIdempotencyScope.model_validate_json(...)`.
+
 **Replay validation helper (R3-A / R3.1-B)** — `validate_and_resolve_existing(...)` runs inside the already-open write transaction and never reconstructs current source data. Its single call site sits inside the sole `BEGIN IMMEDIATE` block and therefore serves **both** routes: the fast-hit route (fast lookup hit, row re-read under the lock) and the locked re-read/race route (fast lookup missed, a concurrent winner inserted the row). Every caller must pass both `looked_up_key_sha256` and `expected_scope`; a future second call site may not omit either.
 
 ```python
@@ -1370,7 +1455,7 @@ def validate_and_resolve_existing(
     # 1. Rebuild RequestIdempotencyRecord from persisted columns (Pydantic-validated scope).
     record = RequestIdempotencyRecord(
         idempotency_key_sha256=existing.idempotency_key_sha256,
-        scope=RequestIdempotencyScope.model_validate_json(existing.scope_json),
+        scope=RequestIdempotencyScope.model_validate_json(existing.scope),
         request_payload_sha256=existing.request_payload_sha256,
         linked_resource_type=existing.linked_resource_type,
         linked_resource_id=existing.linked_resource_id,
@@ -1492,6 +1577,20 @@ def validate_and_resolve_existing(
     if proposal.source_snapshot.snapshot_id != srow[0]:
         raise StoreError("embedded proposal snapshot id != source row snapshot id")
 
+    # 11a. R3.2-C — bind the validated proposal to the expected incident scope of THIS request.
+    #      A scope-correct idempotency record can still link to a fully valid proposal/snapshot
+    #      chain that belongs to a DIFFERENT incident: steps 10-11 would pass because the
+    #      proposal and the snapshot agree with each other. The persisted-integrity binding is
+    #      therefore `proposal.incident_id == expected_scope.resource_scope`, checked BEFORE any
+    #      replay audit append and before any replay return. This mismatch is a persisted-
+    #      integrity failure: it is never a replay and never a payload conflict, and no
+    #      request_idempotency_replay event may be appended on this path.
+    if proposal.incident_id != expected_scope.resource_scope:
+        raise StoreError(
+            "linked proposal incident does not match the expected request scope; "
+            "persisted-integrity failure"
+        )
+
     # 12. Do NOT compare the historical snapshot's incident version/status to the incident's
     # current version/status. That is a creation-time freshness check only and must not
     # invalidate a historically sound stored proposal.
@@ -1540,7 +1639,7 @@ Do not invent a URI scheme, do not parse the value as a proposal ID, and do not 
 
 
 
-- Fast pre-check hit → re-enter a bounded write transaction, re-read/revalidate under `BEGIN IMMEDIATE`, bind the row to this request (key digest, `expected_scope`, linked resource type — R3.1-B) before classifying it as replay or conflict, validate the persisted idempotency → proposal → snapshot chain, append replay/conflict event before commit. No source reconstruction occurs on a known replay. The unlocked fast lookup is never the authority; the locked re-read repeats every check.
+- Fast pre-check hit → re-enter a bounded write transaction, re-read/revalidate under `BEGIN IMMEDIATE`, bind the row to this request (key digest, `expected_scope`, linked resource type — R3.1-B) before classifying it as replay or conflict, validate the persisted idempotency → proposal → snapshot chain, require the validated proposal's `incident_id` to equal `expected_scope.resource_scope` (R3.2-C: a valid chain for another incident fails closed with no replay event), append replay/conflict event before commit. No source reconstruction occurs on a known replay. The unlocked fast lookup is never the authority; the locked re-read repeats every check.
 
 - Race path (another request won) → append matching replay/conflict event inside the already-open transaction; never a nested `_write()`.
 
@@ -1572,7 +1671,11 @@ Do not invent a URI scheme, do not parse the value as a proposal ID, and do not 
 
 - No raw key in any DB column, audit detail, log, trace, return value, or raised error.
 
-- **Replay binding (R3.1-B):** a persisted row is replayed only when its key digest equals the looked-up key, its Pydantic-validated `scope` equals the coordinator-derived `expected_scope`, and its `linked_resource_type` is `proposal`. Any mismatch fails closed — never a replay, never a payload conflict.
+- **Replay binding (R3.1-B):** a persisted row is replayed only when its key digest equals the looked-up key, its Pydantic-validated `scope` (read from the SQL column `scope`) equals the coordinator-derived `expected_scope`, and its `linked_resource_type` is `proposal`. Any mismatch fails closed — never a replay, never a payload conflict.
+
+- **Proposal scope binding (R3.2-C):** the validated proposal linked by an ACTIVE record must satisfy `proposal.incident_id == expected_scope.resource_scope`. A fully valid proposal/snapshot chain for a different incident is a persisted-integrity failure: it fails closed with no replay event, and is never treated as a replay or a payload conflict.
+
+- **Idempotency column mapping (R3.2-A):** the scope value lives only in the DDL column `scope`; no read, insert, projection, or helper references `scope_json`, and the fast pre-check reads only row existence.
 
 - **Blocked-event FK parent (R3.1-C):** the blocked event's `incident_id` is derived from an `incidents` re-query executed inside the same transaction that inserts the event; no existence fact observed in an earlier transaction is reused.
 
@@ -1657,7 +1760,7 @@ The following five design contracts are referenced from §3.8 and §7.4. They ar
 #### 1. `is_database_empty(connection: sqlite3.Connection) -> bool`
 
 - Read-only; called only after the connection has foreign-key/busy-timeout configuration and after the migration writer transaction has started.
-- Returns **True** only when there are no application-owned tables, indexes, views, or triggers in `main.sqlite_master`; account for SQLite-internal objects such as `sqlite_sequence` and autoindexes without mistaking them for application objects.
+- Returns **True** only when there are no application-owned tables, indexes, views, or triggers in `main.sqlite_master`; account for SQLite-internal objects such as `sqlite_sequence` and autoindexes without mistaking them for application objects. The exact internal-object treatment used by the compatibility helpers is the §7.6.3 contract: `sqlite_sequence` is the only allowed internal table, autoindexes are `type='index'` rows, and any other `sqlite_*` table fails closed.
 - Must **not** use a broad `NOT LIKE 'sqlite_%'` predicate as the only proof that a database is empty if that would ignore an internal object that signals prior application DDL; define the exact allowed internal-object treatment. The safest acceptable behavior is to **fail closed** when the file contains ambiguous internal schema state.
 - Any unexpected user object means **not empty**; it must then pass the exact Phase 0.27 schema validator or the migration fails closed.
 - No mutation, no transaction opening, no SQL script execution.
@@ -1699,6 +1802,8 @@ The following five design contracts are referenced from §3.8 and §7.4. They ar
 
 - Read-only postcondition checker for the complete expected Phase 0.28.2 version-2 schema: the exact Phase 0.27 baseline plus all four additive tables, every named index, the two audit append-only triggers, and all declared column/check/unique/FK relationships.
 - Validates all required SQL object types/names, table layouts, indexes and their column/order/unique/partial properties, FKs/actions, and CHECK/trigger definitions. **No** additional unrecognized application objects are silently accepted.
+- Index verification consumes the §7.6.2 `IndexDefinition` for every pinned index and compares **all** fields exactly against the pinned inventory: owning table, ordered key columns, per-column direction, per-column collation, `unique`, `partial`, and WHERE tokens. Both runtime paths return that same field set, and a required index absent from the pinned inventory fails closed rather than being accepted uncompared.
+- The FK fallback's table enumeration uses the §7.6.3 `application_tables` contract (pinned eight-table inventory plus the single allowed `sqlite_sequence` internal object); an unexpected table is a schema mismatch, never a skipped table.
 - The mandatory migration gates before COMMIT are: `verify_schema` shape checks, FK validation returning zero violations through the capability-probed gate (§7.6), and `PRAGMA user_version == 2`. `PRAGMA integrity_check` is **not** a required gate here (see §7.4 policy); if an operator runs it, it is a separate diagnostic and must not be conflated with the FK-violation gate.
 - Index and FK inspection inside `verify_schema` follows the exact §7.6 capability protocol: positive result-shape detection first, documented fallback second, fail closed on anything that cannot be proven. An unsupported pragma that is silently ignored must never be read as "zero findings".
 - Raises `StoreError` on a mismatch; **no** repair, **no** data transformation, **no** mutation.
@@ -1707,7 +1812,7 @@ The following five design contracts are referenced from §3.8 and §7.4. They ar
 
 - Enumerate `main.sqlite_master` (`type`, `name`, `tbl_name`, `sql`) to inventory tables, indexes, views, and triggers, and to read the stored `CREATE TABLE` / `CREATE INDEX` / `CREATE TRIGGER` SQL for CHECK, UNIQUE, AUTOINCREMENT, index column order/direction/collation/partial predicate, and trigger semantics not fully exposed by PRAGMAs. **`main.sqlite_master` is the catalog this design uses** — the historical spelling for the schema table, valid across the entire Python 3.10 SQLite range. `main.sqlite_schema` (the newer alias spelling) is **not** the compatibility path and must not be relied on here.
 - `PRAGMA table_info(table_name)` for ordered visible columns, declared type, not-null flag, default, and primary-key position.
-- Index inspection is **capability-probed** (§7.6): `PRAGMA index_xinfo(index_name)` is used only after positive detection of its expected result shape; otherwise `PRAGMA index_list(table_name)` + `PRAGMA index_info(index_name)` are used together with the stored `CREATE INDEX` SQL from `main.sqlite_master`.
+- Index inspection is **capability-probed** (§7.6): `PRAGMA index_xinfo(index_name)` is used only after positive detection of its expected result shape; otherwise `PRAGMA index_list(table_name)` + `PRAGMA index_info(index_name)` are used together with the stored `CREATE INDEX` SQL from `main.sqlite_master`. `index_list` is validated against its three mandatory columns (`seq`, `name`, `unique`), with `origin`/`partial` treated as optional metadata read by name only, so the fallback is valid on runtimes that predate SQLite 3.8.9.
 - `PRAGMA foreign_key_list(table_name)` for FK targets, actions, and the composite column mapping needed by the §7.6 fallback.
 - Do **not** depend on `PRAGMA table_list` or `table_xinfo`; the project does not pin a minimum SQLite runtime in `pyproject.toml`, so no helper may assume those pragmas exist. Their absence is not detectable by "no rows" — see §7.6.
 
@@ -1715,7 +1820,7 @@ The following five design contracts are referenced from §3.8 and §7.4. They ar
 
 ---
 
-### 7.6 SQLite runtime compatibility protocol (R3.1-A)
+### 7.6 SQLite runtime compatibility protocol (R3.1-A; index and helper contracts refined by R3.2-B/R3.2-D)
 
 **Policy statement.** The project does **not** pin a minimum SQLite runtime (`pyproject.toml`), and this revision does not introduce one: `requires-python` is unchanged, no global SQLite minimum is declared or implied, and no helper may assume a pragma that has not been positively detected. Python 3.10's `sqlite3` module requires SQLite **3.7.15** or newer; that is the widest runtime assumption this design makes. Against that floor:
 
@@ -1734,7 +1839,9 @@ The following five design contracts are referenced from §3.8 and §7.4. They ar
 ```python
 INDEX_XINFO_COLUMNS       = ("seqno", "cid", "name", "desc", "coll", "key")
 INDEX_INFO_COLUMNS        = ("seqno", "cid", "name")
-INDEX_LIST_REQUIRED       = ("seq", "name", "unique", "origin")
+INDEX_LIST_REQUIRED       = ("seq", "name", "unique")            # every runtime from the 3.7.15 floor
+INDEX_LIST_OPTIONAL       = ("origin", "partial")                # added with index_xinfo in 3.8.9
+INDEX_LIST_EXPLICIT_ORIGIN = "c"                                  # CREATE INDEX-created explicit index
 FOREIGN_KEY_CHECK_COLUMNS = ("table", "rowid", "parent", "fkid")
 FOREIGN_KEY_LIST_REQUIRED = ("id", "seq", "table", "from", "to",
                              "on_update", "on_delete", "match")
@@ -1757,59 +1864,275 @@ def pragma_supported(connection, sql: str, expected_columns: tuple[str, ...]) ->
 
 A shape match proves **capability**, not data: a supported pragma over a table with no rows also returns zero rows. Conversely, a **shape match with zero rows for an object that is required to exist is an error**, not an empty success (see the index and FK paths below).
 
+**Shared helper and type contracts (R3.2-D).** Every identifier used by the pseudocode below is defined in this protocol, or is an existing contract named here exactly. These are design contracts for read-only inspection helpers: they do not claim to exist in the product code, and none of them writes, opens a transaction, executes DDL, executes a migration, or mutates the database.
+
+| Identifier | Defined in | Role |
+|---|---|---|
+| `_result_columns`, `pragma_supported` | this subsection | positive result-shape capability detection |
+| `quote_identifier` | this subsection | single quoting rule for every interpolated schema identifier |
+| `SchemaObject`, `read_schema_catalog`, `read_schema_catalog_object`, `read_schema_catalog_sql` | §7.6.1 | exact `main.sqlite_master` reads |
+| `IndexDefinition`, `ParsedCreateIndex`, `parse_create_index_sql`, `inspect_index_definition`, `_require_index_list_entry`, `_index_definition`, `_collations_agree`, `_ident_equal`, `_inspect_index_without_xinfo` | §7.6.2 | complete index verification on both runtime shapes |
+| `application_tables`, `ForeignKeyViolation`, `select_foreign_key_validation_strategy`, `collect_foreign_key_violations`, `_foreign_key_fallback_violations`, `_parent_primary_key_columns`, `_null_exempt_violation_count` | §7.6.3 | FK validation on both runtime shapes |
+
+```python
+def quote_identifier(identifier: str) -> str:
+    """Quote exactly one schema identifier for interpolation into a PRAGMA or catalog read.
+
+    Trust boundary: the value MUST already come from validated schema metadata (a PRAGMA or
+    main.sqlite_master row) or from a pinned inventory — never from request input, a client
+    header, an audit detail, or any caller-supplied string. The function performs no name
+    rewriting: it wraps the identifier in double quotes and doubles interior double quotes,
+    which is SQLite's own identifier-quoting rule and is safe for every character. A non-str
+    or empty identifier raises StoreError; nothing is stripped, case-folded, truncated, or
+    split, and the returned text is used only inside the fixed PRAGMA/SELECT forms below.
+    """
+    if not isinstance(identifier, str) or not identifier:
+        raise StoreError("schema identifier must be a non-empty string")
+    return '"' + identifier.replace('"', '""') + '"'
+```
+
 #### 7.6.1 Schema catalog: `main.sqlite_master`
 
 All schema introspection reads `main.sqlite_master` (`type`, `name`, `tbl_name`, `sql`). `main.sqlite_master` is the historical spelling of the schema table and exists on every runtime in the supported Python 3.10 range; `main.sqlite_schema` is a newer alias spelling and is **not** used anywhere in the migration or verification path. Only the `main` schema is read: objects in `temp` are not part of the migrated application schema, so no `temp.sqlite_master` access is required by this design (if a future phase needs it, it must be an explicitly scoped `temp.sqlite_master` read, and that is a new design decision).
 
 ```python
+class SchemaObject(NamedTuple):
+    # Exactly the four selected columns of main.sqlite_master. No renaming, no defaults.
+    type: str            # 'table' | 'index' | 'view' | 'trigger'
+    name: str            # exact stored object name
+    tbl_name: str        # owning table for indexes/triggers; same as name for tables/views
+    sql: str | None      # stored CREATE text; NULL for autoindexes and other implicit objects
+
 def read_schema_catalog(connection) -> tuple[SchemaObject, ...]:
     cursor = connection.execute(
         "SELECT type, name, tbl_name, sql FROM main.sqlite_master"
     )
     return tuple(SchemaObject(*row) for row in cursor.fetchall())
+
+def read_schema_catalog_object(connection, object_type: str, name: str) -> SchemaObject | None:
+    """Read one main.sqlite_master object by exact type and name.
+
+    Read-only. Only the `main` schema is read. Returns None when no row has that exact type and
+    name; returns the row (including a NULL `sql`) otherwise. Callers must still check
+    `tbl_name` ownership and `sql` presence themselves — this helper never invents either.
+    Both parameters are pinned literals or pinned inventory names, never request input.
+    """
+    cursor = connection.execute(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_master "
+        "WHERE type = :type AND name = :name",
+        {"type": object_type, "name": name},
+    )
+    row = cursor.fetchone()
+    return None if row is None else SchemaObject(*row)
+
+def read_schema_catalog_sql(connection, object_type: str, name: str) -> str | None:
+    """Return the stored `sql` text for one object, or None when the row/SQL is absent.
+
+    Thin read-only delegation to read_schema_catalog_object; it never fabricates, normalizes,
+    or reconstructs SQL. A NULL `sql` (an implicit object such as an autoindex) and a missing
+    row both return None, so a caller that requires stored SQL must fail closed on None.
+    """
+    obj = read_schema_catalog_object(connection, object_type, name)
+    return None if obj is None else obj.sql
 ```
+
+The catalog read is the only schema-catalog authority used by this protocol. No helper reads `main.sqlite_schema`, `temp.sqlite_master`, or `PRAGMA table_list`/`table_xinfo`.
 
 #### 7.6.2 Index inspection: probe `index_xinfo`, else `index_list` + `index_info` + stored SQL
 
-**When `index_xinfo` is supported** (positive shape match): use it for key-column identity and ordering (`key`), sort direction (`desc`), and collation (`coll`).
+**Runtime shapes and the corrected mandatory check (R3.2-B).** `PRAGMA index_list(table)` has returned exactly three columns — `seq`, `name`, `unique` — on every runtime from the Python 3.10 floor through SQLite 3.8.8. SQLite 3.8.9 added `origin` and `partial` to `index_list` in the same release that added `index_xinfo`, so a runtime without `index_xinfo` also reports the three-column shape. The mandatory shape is therefore the three columns that exist everywhere: `INDEX_LIST_REQUIRED = ("seq", "name", "unique")`. `origin` and `partial` are **optional metadata**, located by column name in `cursor.description` and used only when present; they are never required, never read positionally, and their absence is never interpreted as `partial = False` or as an implicit-index origin. The explicit-index origin and the partial status are therefore derived from the validated `main.sqlite_master` row and the bounded `CREATE INDEX` parser below — which is also why the named ARES indexes require their stored `CREATE INDEX` SQL to exist: absent, unparseable, over-bound, or disagreeing SQL fails closed. On that older shape, `origin = 'c'` is proven by the presence of a parsed `CREATE [UNIQUE] INDEX` statement in the validated catalog row (an autoindex has NULL stored SQL and fails closed), and `partial` is proven by the parsed `WHERE` clause — never by the absence of a `partial` column.
 
-**When it is not supported**: `index_info` alone exposes only `seqno`, `cid`, `name` — it cannot express `DESC`, `COLLATE`, or a partial-index predicate. `index_list` adds uniqueness and (on newer builds) a `partial` flag, but that flag must not be read positionally because older builds do not expose the column at all. Direction, collation, and any partial predicate are therefore derived from the stored `CREATE INDEX` SQL in `main.sqlite_master` and compared against the pinned ARES index definitions.
+**When `index_xinfo` is supported** (positive shape match): it supplies key-column identity and ordering (`key`), sort direction (`desc`), and collation (`coll`), all of which are then cross-checked against the parsed stored SQL — not used for the partial flag alone.
+
+**When it is not supported**: `index_info` alone exposes only `seqno`, `cid`, `name`, so it cannot express `DESC`, `COLLATE`, or a partial predicate; `index_list` supplies identity and uniqueness. Direction, collation, uniqueness agreement, and any partial predicate are therefore derived from the stored `CREATE INDEX` SQL in `main.sqlite_master` and compared against both `index_info` and the pinned ARES definitions.
+
+**One `IndexDefinition` for both paths (R3.2-B / R3.2-D).** Both branches construct the identical field set through the same helper, after agreement has been independently proven; `verify_schema` compares every field against the pinned inventory, and a field that cannot be compared is a failure, never an assumed match.
+
+```python
+@dataclass(frozen=True)
+class IndexDefinition:
+    table_name: str                              # owning table, proven by index_list + tbl_name
+    index_name: str                              # exact requested/pinned index name
+    key_columns: tuple[str, ...]                 # ordered, from index_xinfo or index_info
+    directions: tuple[str, ...]                  # "ASC" | "DESC", one per key column
+    collations: tuple[str | None, ...]           # explicit COLLATE name, or None when absent
+    unique: bool                                 # from index_list, cross-checked with stored SQL
+    partial: bool                                # derived from the stored WHERE clause
+    where_clause_tokens: tuple[str, ...] | None  # verbatim tokens, None when no WHERE clause
+
+@dataclass(frozen=True)
+class ParsedCreateIndex:
+    index_name: str
+    table_name: str
+    unique: bool
+    key_columns: tuple[str, ...]
+    directions: tuple[str, ...]
+    collations: tuple[str | None, ...]
+    partial: bool
+    where_clause_tokens: tuple[str, ...] | None
+
+def parse_create_index_sql(stored_sql: str) -> ParsedCreateIndex:
+    """Bounded, quote-aware parser for the known ARES CREATE INDEX forms only.
+
+    Trust boundary: the argument MUST be a `sql` value read from a main.sqlite_master row with
+    type='index' whose name and tbl_name already matched a pinned inventory entry. It is never
+    request input, a caller-provided string, or a value from any schema other than `main`.
+
+    Accepted grammar (one flat statement, no schema qualification, no expressions, no second
+    statement):
+        CREATE [UNIQUE] INDEX [IF NOT EXISTS] <index> ON <table>
+            ( <column> [COLLATE <collation>] [ASC|DESC] {, ...} ) [WHERE <tokens>]
+
+    Bounds and failure: input longer than 64 KiB, more than 4 096 tokens, more than 64 key
+    columns, or any token sequence outside the grammar raises the existing bounded StoreError.
+    The parser never returns a partial result, never rewrites or normalizes the input text,
+    and never guesses. Quoted identifiers ('..', "..", `..`, [..]) are unquoted exactly once
+    with doubled terminators collapsed; the resulting identifier values are what SQLite itself
+    exposes through PRAGMA index_list/index_info. A single-quoted token in a *name* position is
+    outside the accepted ARES grammar and fails closed (it is tokenized, never reinterpreted),
+    while a single-quoted literal inside a WHERE expression is preserved verbatim in
+    `where_clause_tokens`. `collations[i]` is None when the i-th key column has no explicit
+    COLLATE clause; `where_clause_tokens` is the verbatim token sequence after WHERE.
+    """
+```
 
 ```python
 def inspect_index_definition(connection, table_name: str, index_name: str) -> IndexDefinition:
+    # Step 1 (BOTH branches, R3.2-B) — membership in index_list(table_name) is what proves the
+    # index belongs to the requested table; index_xinfo(index_name) alone proves no ownership.
+    # Uniqueness comes from the mandatory first three columns on every runtime.
+    unique_flag, origin, pragma_partial = _require_index_list_entry(
+        connection, table_name, index_name
+    )
+
+    # Step 2 (BOTH branches) — catalog ownership plus the authoritative stored definition.
+    catalog = read_schema_catalog_object(connection, "index", index_name)
+    if catalog is None or not _ident_equal(catalog.name, index_name):
+        raise StoreError(f"no main.sqlite_master row for index {index_name}")
+    if not _ident_equal(catalog.tbl_name, table_name):
+        raise StoreError(
+            f"index {index_name} is attached to {catalog.tbl_name}, not {table_name}"
+        )
+    if catalog.sql is None:
+        # Covers autoindexes (stored SQL is NULL) and a missing definition alike.
+        raise StoreError(f"no stored CREATE INDEX SQL for {index_name}")
+    parsed = parse_create_index_sql(catalog.sql)     # bounded, quote-aware, fail-closed
+    if not _ident_equal(parsed.index_name, index_name) or not _ident_equal(
+        parsed.table_name, table_name
+    ):
+        raise StoreError(f"{index_name}: stored SQL names a different index or table")
+    if parsed.unique != bool(unique_flag):
+        raise StoreError(f"{index_name}: stored SQL and index_list disagree on uniqueness")
+    if origin is not None and origin != INDEX_LIST_EXPLICIT_ORIGIN:
+        raise StoreError(f"{index_name}: index_list origin is not an explicit CREATE INDEX")
+    if pragma_partial is not None and bool(pragma_partial) != parsed.partial:
+        raise StoreError(f"{index_name}: partial-index metadata disagrees with stored SQL")
+
+    # Step 3 — modern branch: index_xinfo, positively shape-detected, then cross-checked against
+    # the parsed stored SQL for key columns, order, direction, and collation — not only for the
+    # partial predicate.
     xinfo_sql = f"PRAGMA index_xinfo({quote_identifier(index_name)})"
     if pragma_supported(connection, xinfo_sql, INDEX_XINFO_COLUMNS):
         rows = connection.execute(xinfo_sql).fetchall()
         if not rows:
-            # Shape proved support, so an empty result means the index does not exist.
+            # Shape proved support, so an empty result means the index is not usable.
             raise StoreError(f"expected index {index_name} is missing")
         key_rows = sorted((row for row in rows if row[5] == 1), key=lambda row: row[0])
-        stored_sql = read_schema_catalog_sql(connection, "index", index_name)
-        if stored_sql is None:                       # needed for the partial predicate only
-            raise StoreError(f"no stored CREATE INDEX SQL for {index_name}")
-        parsed = parse_create_index_sql(stored_sql)
-        return IndexDefinition(
-            key_columns=tuple(row[2] for row in key_rows),
-            directions=tuple("DESC" if row[3] else "ASC" for row in key_rows),
-            collations=tuple(row[4] for row in key_rows),
-            partial=parsed.partial,
-        )
+        if not key_rows or [row[0] for row in key_rows] != list(range(len(key_rows))):
+            raise StoreError(f"{index_name}: index_xinfo key-column ordinals are not contiguous")
+        xinfo_columns = tuple(row[2] for row in key_rows)
+        xinfo_directions = tuple("DESC" if row[3] else "ASC" for row in key_rows)
+        xinfo_collations = tuple(row[4] for row in key_rows)
+        if xinfo_columns != parsed.key_columns:
+            raise StoreError(f"{index_name}: stored SQL and index_xinfo disagree on key columns")
+        if xinfo_directions != parsed.directions:
+            raise StoreError(f"{index_name}: stored SQL and index_xinfo disagree on direction")
+        if not _collations_agree(parsed.collations, xinfo_collations):
+            raise StoreError(f"{index_name}: stored SQL and index_xinfo disagree on collation")
+        # Return the parser-derived shape only AFTER the equality proofs above, so the two
+        # branches return the SAME IndexDefinition values for the same persisted index.
+        return _index_definition(table_name, index_name, parsed, unique=bool(unique_flag))
+
     return _inspect_index_without_xinfo(connection, table_name, index_name)
 
 
-def _inspect_index_without_xinfo(connection, table_name, index_name) -> IndexDefinition:
-    # Step 1 — identity and uniqueness from index_list. Never read "partial" positionally:
-    # older builds do not expose that column, and an absent column does not mean "not partial".
+def _require_index_list_entry(connection, table_name: str, index_name: str):
+    """Read index_list(table_name) once and prove identity, ownership, and uniqueness.
+
+    Read-only. Mandatory shape is the three columns present on every supported runtime;
+    optional origin/partial are read by NAME only when exposed and never trusted alone.
+    Returns (unique_flag, origin_or_None, partial_or_None). A missing index, a shape mismatch,
+    or an undocumented extra column fails closed.
+    """
     listing = connection.execute(f"PRAGMA index_list({quote_identifier(table_name)})")
     columns = _result_columns(listing)
-    if columns[:4] != INDEX_LIST_REQUIRED:
+    if columns[:3] != INDEX_LIST_REQUIRED:
         raise StoreError("index_list result shape is not the documented SQLite shape")
-    entry = next((row for row in listing.fetchall() if row[1] == index_name), None)
+    unexpected = tuple(
+        column for column in columns
+        if column not in INDEX_LIST_REQUIRED + INDEX_LIST_OPTIONAL
+    )
+    if unexpected:
+        raise StoreError(f"index_list exposes undocumented columns {unexpected}")
+    entry = next(
+        (row for row in listing.fetchall() if _ident_equal(row[1], index_name)), None
+    )
     if entry is None:
-        raise StoreError(f"expected index {index_name} is missing")
-    unique_flag = entry[2]
-    partial_exposed = "partial" in columns
-    partial_from_pragma = entry[columns.index("partial")] if partial_exposed else None
+        raise StoreError(f"expected index {index_name} is missing from table {table_name}")
+    origin = entry[columns.index("origin")] if "origin" in columns else None
+    pragma_partial = entry[columns.index("partial")] if "partial" in columns else None
+    return entry[2], origin, pragma_partial
+
+
+def _index_definition(table_name, index_name, parsed, *, unique: bool) -> IndexDefinition:
+    # The single construction point both branches use; field order/typing cannot drift between
+    # the index_xinfo path and the fallback path.
+    return IndexDefinition(
+        table_name=table_name,
+        index_name=index_name,
+        key_columns=tuple(parsed.key_columns),
+        directions=tuple(parsed.directions),
+        collations=tuple(parsed.collations),
+        unique=unique,
+        partial=parsed.partial,
+        where_clause_tokens=parsed.where_clause_tokens,
+    )
+
+
+def _ident_equal(left: str | None, right: str | None) -> bool:
+    # SQLite compares identifiers ASCII case-insensitively; compare exactly the same way instead
+    # of requiring byte-identical spelling. Every value here is schema metadata, never request
+    # input. Non-ASCII identifiers are outside the pinned ARES inventory and fail closed.
+    if left is None or right is None:
+        return False
+    try:
+        return left.encode("ascii").lower() == right.encode("ascii").lower()
+    except UnicodeEncodeError:
+        raise StoreError("schema identifier contains non-ASCII characters; unsupported")
+
+
+def _collations_agree(parsed_collations, xinfo_collations) -> bool:
+    # A None entry means the stored CREATE INDEX has no COLLATE clause for that key column, so
+    # the effective collation is the column's declared collation. Section 7.5 verifies the
+    # pinned CREATE TABLE DDL exactly, and those columns declare no COLLATE, so the only
+    # acceptable effective value is SQLite's default BINARY. An explicit COLLATE clause must
+    # match index_xinfo exactly (collation names compare ASCII case-insensitively).
+    if len(parsed_collations) != len(xinfo_collations):
+        return False
+    for parsed_name, xinfo_name in zip(parsed_collations, xinfo_collations):
+        expected = "BINARY" if parsed_name is None else parsed_name
+        if not _ident_equal(expected, xinfo_name):
+            return False
+    return True
+
+
+def _inspect_index_without_xinfo(connection, table_name, index_name) -> IndexDefinition:
+    # Step 1 — identity, owning table, and uniqueness from the mandatory three-column
+    # index_list shape. Optional origin/partial metadata is read by column name only; on the
+    # older three-column shape those facts come from the catalog row + stored SQL below.
+    unique_flag, origin, pragma_partial = _require_index_list_entry(
+        connection, table_name, index_name
+    )
 
     # Step 2 — ordered key columns from index_info (available well below the 3.7.15 floor).
     info = connection.execute(f"PRAGMA index_info({quote_identifier(index_name)})")
@@ -1820,33 +2143,43 @@ def _inspect_index_without_xinfo(connection, table_name, index_name) -> IndexDef
         # Shape proved support; an empty key-column list for a required index is a failure.
         raise StoreError(f"index {index_name} exposes no key columns")
 
-    # Step 3 — the properties index_info cannot express: DESC, COLLATE, partial predicate.
-    stored_sql = read_schema_catalog_sql(connection, "index", index_name)
-    if stored_sql is None:
+    # Step 3 — the properties index_info cannot express: DESC, COLLATE, the partial predicate,
+    # the UNIQUE keyword, and the explicit-index form. All are derived from the validated
+    # catalog row and the bounded parser, never inferred from an absent PRAGMA column.
+    catalog = read_schema_catalog_object(connection, "index", index_name)
+    if catalog is None or not _ident_equal(catalog.name, index_name):
+        raise StoreError(f"no main.sqlite_master row for index {index_name}")
+    if not _ident_equal(catalog.tbl_name, table_name):
+        raise StoreError(
+            f"index {index_name} is attached to {catalog.tbl_name}, not {table_name}"
+        )
+    if catalog.sql is None:
         raise StoreError(f"no stored CREATE INDEX SQL for {index_name}")
-    parsed = parse_create_index_sql(stored_sql)          # bounded, quote-aware, fail-closed
+    parsed = parse_create_index_sql(catalog.sql)          # bounded, quote-aware, fail-closed
+    if not _ident_equal(parsed.index_name, index_name) or not _ident_equal(
+        parsed.table_name, table_name
+    ):
+        raise StoreError(f"{index_name}: stored SQL names a different index or table")
 
-    # Step 4 — the two independent sources must agree before either is trusted.
+    # Step 4 — independent sources must agree before either is trusted.
     if tuple(parsed.key_columns) != info_columns:
         raise StoreError(f"{index_name}: stored SQL and index_info disagree on key columns")
-    if partial_exposed and bool(partial_from_pragma) != parsed.partial:
+    if parsed.unique != bool(unique_flag):
+        raise StoreError(f"{index_name}: stored SQL and index_list disagree on uniqueness")
+    if origin is not None and origin != INDEX_LIST_EXPLICIT_ORIGIN:
+        raise StoreError(f"{index_name}: index_list origin is not an explicit CREATE INDEX")
+    if pragma_partial is not None and bool(pragma_partial) != parsed.partial:
         raise StoreError(f"{index_name}: partial-index metadata disagrees with stored SQL")
-    return IndexDefinition(
-        key_columns=info_columns,
-        directions=tuple(parsed.directions),
-        collations=tuple(parsed.collations),
-        partial=parsed.partial,
-        unique=bool(unique_flag),
-    )
+    return _index_definition(table_name, index_name, parsed, unique=bool(unique_flag))
 ```
 
-Both branches return the same `IndexDefinition`, and `verify_schema` compares the returned value **exactly** against the pinned inventory for that index name from Section 5 / Section 7.5 — key columns and their order, `ASC`/`DESC` per column, collation per column, uniqueness, and partial-index status. A missing pinned entry is itself a failure: an index that cannot be compared to a pinned definition is never accepted.
+Both branches return the same `IndexDefinition` through `_index_definition(...)`, so the field set and the returned values are identical for the same persisted index; the modern path adds only the independent `index_xinfo` cross-checks before that construction, and the fallback adds the `index_info` cross-check. `verify_schema` compares the returned value **exactly** against the pinned inventory for that index name from Section 5 / Section 7.5 — owning table, key columns and their order, `ASC`/`DESC` per column, collation per column, uniqueness, partial status, and WHERE tokens. A missing pinned entry is itself a failure: an index that cannot be compared to a pinned definition is never accepted. Every pinned legacy and Phase 0.28.2 named index is non-unique, non-partial, and declares no `COLLATE` clause, so a `unique`, `partial`, or explicit-collation difference is a schema mismatch rather than an accepted variant.
 
 **Bounded, quote-aware SQL comparison (required).** The stored `CREATE INDEX` text must not be normalized with a whitespace-stripping regex: such a rewrite can alter quoted identifiers or string literals and produce a false "match" against a different definition. Instead, a single-pass tokenizer with hard bounds is used:
 
 1. **Bounds**: reject SQL longer than 64 KiB or producing more than 4 096 tokens; reject nesting/complexity beyond the flat `CREATE [UNIQUE] INDEX ... ON table (column [ASC|DESC|COLLATE name], ...) [WHERE expr]` shape the pinned ARES definitions use. Anything else is unparseable → fail closed.
 2. **Quoting**: single-pass scanning that carries quote state for `'...'`, `"..."`, `` `...` ``, and `[...]`; doubled terminators (`''`, `""`, ` `` `, `]]`) stay inside the token; `--` line comments and `/* ... */` block comments are skipped only when not inside a quoted region. The tokenizer never rewrites the input and never re-emits it.
-3. **Comparison**: the parsed key-column sequence, each column's optional `ASC`/`DESC` (default `ASC`), each column's optional `COLLATE <name>` (default the column's declared collation, which the pinned definitions do not override), and presence/absence of a `WHERE` clause are compared **exactly** against the pinned definition for that index name from Section 7.4/7.5.
+3. **Comparison**: the parsed `ParsedCreateIndex` key-column sequence, each column's optional `ASC`/`DESC` (default `ASC`), each column's optional `COLLATE <name>` (`None` when absent; default the column's declared collation, which the pinned definitions do not override), the `UNIQUE` keyword, and presence/absence of a `WHERE` clause are compared **exactly** against the pinned definition for that index name from Section 7.4/7.5, and independently against the other PRAGMA source (`index_info` in the fallback, `index_xinfo` in the modern path).
 4. **Fail closed**: any parse failure, any uncomparable property, or any difference from the pinned definition is a `StoreError`. A property that cannot be proven is never assumed to match.
 
 #### 7.6.3 Foreign-key validation: probe `foreign_key_check`, else `foreign_key_list` fallback
@@ -1876,6 +2209,70 @@ def collect_foreign_key_violations(connection, *, strategy: str) -> list:
     if strategy == "foreign_key_list_fallback":
         return _foreign_key_fallback_violations(connection)
     raise StoreError("unknown foreign-key validation strategy; migration aborted")
+
+
+# The eight tables of the fully migrated version-2 schema: the four Phase 0.27 baseline tables
+# plus the four Phase 0.28.2 additive tables. A pinned inventory, not a name pattern.
+APPLICATION_TABLE_INVENTORY = (
+    "telemetry_observations",
+    "incidents",
+    "alerts",
+    "incident_events",
+    "source_snapshots",
+    "operation_proposals",
+    "request_idempotency",
+    "execution_audit_events",
+)
+# The only SQLite-generated table allowed to exist: AUTOINCREMENT bookkeeping for
+# incident_events. Autoindexes are type='index' in main.sqlite_master and never appear here.
+SQLITE_INTERNAL_TABLE_ALLOWLIST = ("sqlite_sequence",)
+
+
+@dataclass(frozen=True)
+class ForeignKeyViolation:
+    child_table: str
+    child_columns: tuple[str, ...]
+    parent_table: str
+    parent_columns: tuple[str, ...]
+    violating_rows: int
+
+
+def application_tables(connection) -> tuple[str, ...]:
+    """Enumerate exactly the application tables of the verified version-2 schema.
+
+    Read-only; no PRAGMA dependency; main.sqlite_master only. Called after verify_schema has
+    proven the exact version-2 schema inside the migration transaction, and independently
+    re-asserts the pinned inventory instead of trusting a broad name filter:
+
+      * rows with type='table' only (views, indexes, autoindexes and triggers never qualify);
+      * names in SQLITE_INTERNAL_TABLE_ALLOWLIST are excluded by exact match, and any *other*
+        sqlite_* name is an unexpected internal object -> fail closed;
+      * the remaining set must equal APPLICATION_TABLE_INVENTORY exactly: one extra table, one
+        missing table, or a renamed table raises StoreError.
+
+    An unexpected table therefore can never be silently skipped, and sqlite_sequence can never
+    be mistaken for an application table. Returns the inventory in canonical (pinned) order.
+    """
+    rows = connection.execute(
+        "SELECT name FROM main.sqlite_master WHERE type = 'table'"
+    ).fetchall()
+    present = set()
+    for (name,) in rows:
+        if name in SQLITE_INTERNAL_TABLE_ALLOWLIST:
+            continue
+        if name.startswith("sqlite_"):
+            raise StoreError(
+                f"unexpected SQLite-internal table {name}; schema is not verifiable"
+            )
+        present.add(name)
+    expected = set(APPLICATION_TABLE_INVENTORY)
+    if present != expected:
+        missing = tuple(sorted(expected - present))
+        extra = tuple(sorted(present - expected))
+        raise StoreError(
+            f"application table inventory mismatch (missing={missing}, unexpected={extra})"
+        )
+    return APPLICATION_TABLE_INVENTORY
 
 
 def _foreign_key_fallback_violations(connection) -> list:
@@ -1928,6 +2325,8 @@ def _foreign_key_fallback_violations(connection) -> list:
                 )
     return violations                              # empty list == every FK proven clean
 ```
+
+`application_tables` runs only against the post-DDL, post-`verify_schema` schema inside the migration transaction, and its set-equality assertion is deliberately redundant with `verify_schema`: any unexpected, missing, or renamed table becomes a fail-closed schema error instead of a silent skip, so the FK gate can never report "zero violations" over a partial inventory. Tables are enumerated from `main.sqlite_master` only, so this helper works on every supported runtime and adds no PRAGMA dependency.
 
 The parent key for a `to IS NULL` FK is derived from `table_info(parent)` primary-key ordinals (`pk > 0`, ordered by that ordinal); no primary key, or an arity mismatch, is an unresolvable-capability error rather than a guess:
 
@@ -2175,7 +2574,7 @@ These are future acceptance-test specifications only. **No product tests were ru
 
 80. `index_xinfo` is used only after its six-column result shape is positively detected; an ignored pragma (no cursor columns) is classified unsupported, and no path treats "no rows" as capability proof.
 
-81. On an unsupported runtime, index verification falls back to `index_list` + `index_info` and recovers key columns, `DESC`/`ASC` direction, collation, and partial-index predicate from the stored `CREATE INDEX` SQL.
+81. On an unsupported runtime, index verification falls back to the three-column `index_list` shape + `index_info` and recovers uniqueness, key columns, `DESC`/`ASC` direction, collation, explicit-index origin, and partial-index predicate from `index_list` plus the stored `CREATE INDEX` SQL.
 
 82. A stored `CREATE INDEX` containing quoted identifiers or literals with whitespace/keywords is tokenized without rewriting; a differing direction, collation, or partial predicate is rejected.
 
@@ -2220,6 +2619,48 @@ These are future acceptance-test specifications only. **No product tests were ru
 100. No second transaction is attempted before rollback is confirmed; an uncertain outcome discards the connection and claims no blocked event.
 
 101. The per-attempt blocked-event semantics remain documented: no global exactly-once emission is claimed.
+
+
+
+### Round 3.2 consistency closure (FUTURE SPECIFICATION — NOT RUN)
+
+**Idempotency column mapping (R3.2-A)**
+
+102. A database created from exactly the Section 5.3 DDL executes the B0 existence query (`SELECT 1 FROM request_idempotency WHERE idempotency_key_sha256 = :k`) without a "no such column" error.
+
+103. The locked `query_idempotency_record(...)` reads and returns the SQL `scope` column under that exact attribute name, and `RequestIdempotencyScope.model_validate_json(row.scope)` validates the scope written by the creation path.
+
+104. A creation followed by a replay reads the exact scope text written by `insert_idempotency_record`; a static consistency check confirms no schema column, SQL query, projection, alias, or row attribute references `scope_json` anywhere (the Round 3.2 defect record is prose only).
+
+105. A fast pre-check hit reads only row presence: no unlocked column value is used, and no source reconstruction occurs.
+
+**Index inspection on both runtime shapes (R3.2-B)**
+
+106. On a simulated pre-3.8.9 `index_list` result with exactly three columns (`seq`, `name`, `unique`), the fallback reads uniqueness, verifies key columns through `index_info`, and derives direction, collation, partial status, and explicit-index origin from the validated `main.sqlite_master` row and the bounded parser.
+
+107. Missing, malformed, over-bound (64 KiB / 4 096 tokens), or `index_info`-disagreeing stored `CREATE INDEX` SQL makes the migration fail closed.
+
+108. On the modern `index_xinfo` path, a uniqueness mismatch between `index_list`, the stored SQL, and the pinned inventory is detected and rejected.
+
+109. An expected index name attached to a different table is rejected through `index_list(table_name)` membership and the `tbl_name` check.
+
+110. Stored `CREATE INDEX` SQL that disagrees with `index_xinfo` on key columns, direction, or collation is rejected — the stored SQL is not used only to recover partial status.
+
+111. Both branches return the identical `IndexDefinition` field set and values for the same persisted index; a field with no pinned comparator fails closed.
+
+**Proposal scope binding (R3.2-C)**
+
+112. A scope for incident A whose idempotency record links to a structurally valid proposal/snapshot chain for incident B fails closed.
+
+113. No `request_idempotency_replay` event is committed for that mismatch, and the failure is not reported as a payload conflict.
+
+114. A correctly bound proposal for incident A still replays after the incident's current version/status has since changed (historical replay semantics preserved).
+
+**Helper and type contracts (R3.2-D)**
+
+115. `application_tables` returns exactly the pinned eight-table inventory, excludes `sqlite_sequence`, and rejects an extra, missing, or renamed application table instead of silently skipping it.
+
+116. Every `§7.6` helper/type identifier has an explicit contract (static check), and `parse_create_index_sql` fails closed on any input outside the declared bounded grammar.
 
 
 
@@ -2357,6 +2798,14 @@ Non-goals asserted by test design (future): no new proposal/approval/execute/run
 
 - ✅ Blocked-event attribution requires the trusted `ActorContext`; a missing actor means no event and no blocked-success claim (R3.1-C)
 
+- ✅ Request-idempotency scope is stored and read only as the SQL column `scope`; B0 reads row existence only; no query, projection, or row attribute references `scope_json` (R3.2-A)
+
+- ✅ Index inspection handles both the mandatory three-column `index_list` shape and `index_xinfo`, and both branches return the same complete `IndexDefinition` (owning table, ordered key columns, direction, collation, uniqueness, partial status, WHERE tokens) with stored SQL cross-checked against the PRAGMA result (R3.2-B)
+
+- ✅ Replay binds the validated proposal's `incident_id` to `expected_scope.resource_scope` before any replay event or replay result; a valid chain for another incident fails closed with no replay event (R3.2-C)
+
+- ✅ Every §7.6 helper/type has an explicit contract, including `application_tables`, `parse_create_index_sql`, `quote_identifier`, `IndexDefinition`, `SchemaObject`, and `ForeignKeyViolation` (R3.2-D)
+
 - ✅ Local SHA-256 of the final file matches a fresh fetch of the raw published file
 
 
@@ -2432,6 +2881,14 @@ Before committing the revised Markdown, perform a self-audit against this checkl
 - [ ] Blocked audit `incident_id` comes from an in-transaction re-query, not from a creation-time existence fact.
 
 - [ ] Blocked-event attribution requires the trusted `ActorContext`; missing actor yields no event and no success claim.
+
+- [ ] Idempotency scope uses only the SQL column `scope`; B0 reads row existence only; no `scope_json` reference remains.
+
+- [ ] Both index branches validate `index_list`'s three mandatory columns (optional `origin`/`partial` by name), prove owning-table identity, and populate/verify uniqueness plus the full `IndexDefinition` against stored SQL and the pinned inventory.
+
+- [ ] Replay requires `proposal.incident_id == expected_scope.resource_scope` before appending a replay event.
+
+- [ ] Every §7.6 helper/type identifier has an explicit contract or exact existing reference; `application_tables` is pinned to the expected inventory.
 
 - [ ] Local SHA-256 of the final file matches a fresh fetch of the raw published file.
 
@@ -2568,6 +3025,16 @@ After the document passes Section 11:
   - SQLite PRAGMA documentation — unknown PRAGMAs are silently ignored; inspect the result shape; `index_info`, `index_list`, and `index_xinfo` definitions: <https://www.sqlite.org/pragma.html>
 
   - SQLite schema-table documentation, legacy aliases including `sqlite_master`: <https://www.sqlite.org/schematab.html>
+
+- **SQLite index-introspection compatibility references (Round 3.2)** — these establish SQLite/Python capability facts only; they do **not** approve a project-wide SQLite version policy, an index definition, or any owner decision:
+
+  - SQLite release history: `PRAGMA index_xinfo` was added in **3.8.9**: <https://www.sqlite.org/changes.html>
+
+  - SQLite source change that adds `index_xinfo` and the `origin`/`partial` columns of `index_list` together: <https://repo.or.cz/sqlite/sqlite-manifest.git/commit/2743846cdba572f616f56d310633703b8b50959e>
+
+  - Django 5.2.18 SQLite introspection, documenting the three-column `index_list` shape on older SQLite and the five-column shape from 3.8.9 onward: <https://fossies.org/linux/www/django-5.2.18.tar.gz/django-5.2.18/django/db/backends/sqlite3/introspection.py>
+
+  - Python 3.10 `sqlite3` documentation, SQLite **3.7.15** minimum (same reference as above): <https://docs.python.org/3.10/library/sqlite3.html>
 
 
 
