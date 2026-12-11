@@ -62,6 +62,8 @@ OD-1 and OD-4 are listed as separate rows because they are separately recorded o
 
 | **Branch relationship (Round 3.3 verified starting baseline)** | Review branch `review/phase-0-28-2-architecture-decisions-20261210`; starting HEAD `016f263ceaa2abb7ef3c77cd845975d9864a2972`, equal to `origin/review/phase-0-28-2-architecture-decisions-20261210`. `git rev-list --left-right --count origin/main...HEAD` → `0 12` (0 behind, 12 ahead of pinned main `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`). Exactly one tracked path differs from pinned main: `review-artifacts/phase-0.28.2-architecture-decisions.md`. The pre-existing untracked `docs/phase-0.28.2-architecture-decisions.md` is unmodified, MD5 `BA8B12F798D370E74532379247E80518`. | `git fetch origin`, `git status --short --branch`, `git rev-parse HEAD`, `git rev-parse origin/review/...`, `git rev-parse origin/main`, `git rev-list --left-right --count origin/main...HEAD`, `git diff --name-only 37e4dbd...HEAD`, `md5sum` |
 
+| **Branch relationship (Round 3.4 verified starting baseline)** | Review branch `review/phase-0-28-2-architecture-decisions-20261210`; starting HEAD `dc3855a6a9475679756a21fd74dee698b9a4e686`, equal to `origin/review/phase-0-28-2-architecture-decisions-20261210`. `git rev-list --left-right --count origin/main...HEAD` → `0 13` (0 behind, 13 ahead of pinned main `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`). Exactly one tracked path differs from pinned main: `review-artifacts/phase-0.28.2-architecture-decisions.md`. The pre-existing untracked `docs/phase-0.28.2-architecture-decisions.md` is unmodified, MD5 `BA8B12F798D370E74532379247E80518`. | `git fetch origin`, `git status --short --branch`, `git rev-parse HEAD`, `git rev-parse origin/review/...`, `git rev-parse origin/main`, `git rev-list --left-right --count origin/main...HEAD`, `git diff --name-only 37e4dbd...HEAD`, `md5sum` |
+
 | **No PR created for review branch** | The branch itself is the review handoff; no pull request was opened | GitHub API verification |
 
 
@@ -73,6 +75,8 @@ OD-1 and OD-4 are listed as separate rows because they are separately recorded o
 
 
 **Round 3.3 scope (authorized artifact set)**: This revision is the Round 3.3 Integrity Closure Addendum. It modifies **only** `review-artifacts/phase-0.28.2-architecture-decisions.md` on the already-existing review branch and closes exactly two targeted defects — **R3.3-A** (the persisted idempotency payload hash is not bound to the exact intent inside its linked, validated proposal) and **R3.3-B** (persisted source-snapshot retrieval does not validate every stored body-hash/format-version projection and does not re-run the original Phase 0.25–0.27 digest validation against the stored bodies). Section 3.13 records the dispositions; the normative corrections are in Section 4.2/4.3, Section 5.1/5.2/5.3, and Section 6.1/6.3/6.4/6.5, with the Section 8 future-test matrix, the Section 9/10/11 statements, and Appendix B updated to match. Round 3.3 does not reopen R3-A through R3-F, R3.1-A through R3.1-C, or R3.2-A through R3.2-D; it does not change `requires-python`, does not adopt a project-wide SQLite minimum, and adds no API, route, table, column, event literal, dependency, serialization version, or owner decision. No database was opened, no DDL was executed, and no product test was run.
+
+**Round 3.4 scope (authorized artifact set)**: This revision is the Round 3.4 Source-Body Identity Binding Addendum. It modifies **only** `review-artifacts/phase-0.28.2-architecture-decisions.md` on the already-existing review branch and closes exactly one targeted defect — **R3.4-A**: Round 3.3 proved that each stored source body is internally valid and that the proposal reference matches its row, but never required the validated Phase 0.25 evidence, Phase 0.26 investigation, and Phase 0.27 remediation-plan bodies to describe the same incident identity and captured metadata as the persisted `source_snapshots` row. Section 3.14 records the disposition; the normative corrections are in Section 4.2/4.3, Section 5.1/5.2/5.3, and Section 6.1/6.2/6.3/6.4/6.5, with the Section 8 future-test matrix, the Section 9/10/11 statements, and Appendix B updated to match. Round 3.4 does not reopen R3-A through R3-F, R3.1-A through R3.1-C, R3.2-A through R3.2-D, R3.3-A, or R3.3-B; it does not change `requires-python`, does not adopt a project-wide SQLite minimum, and adds no API, route, table, column, event literal, dependency, serialization version, or owner decision. No database was opened, no DDL was executed, and no product test was run.
 
 **Baseline correction from previous addendum**: The previous document claimed main was `fd8ad12ec1e46d7ae2ced437aeae44afc6760a73` and that PR #18 was unmerged. That claim is **false**: `fd8ad12...` returns "No commit found for SHA" from GitHub. The live remote main is `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`, which is the PR #18 merge commit. (Historical correction record; current publication state is Section 1.)
 
@@ -160,7 +164,7 @@ OD-1 and OD-4 are listed as separate rows because they are separately recorded o
 
 - **Previous defect**: The existing source_snapshots proposal stored digests and reference metadata but omitted the actual Phase 0.25 evidence body, Phase 0.26 investigation body, and Phase 0.27 remediation-plan body.
 
-- **Resolution**: The revised addendum defines the exact storage representation that durably preserves the immutable bodies needed for round-trip, auditability, and recomputation. Each body is stored with its original serialization format and per-phase digest. The aggregate `source_snapshot_sha256` envelope binds the snapshot reference and the exact persisted bodies (or byte-level hashes computed over the exact persisted bytes) as well as the three legacy source digests and format versions. On read, the server reconstructs each body using its original format/serializer/hash function and recomputes the aggregate snapshot digest. If stored content is malformed, has a format version mismatch, or a digest mismatch, the record is rejected. The exact ordered read checks — additive body hashes, persisted format versions, legacy phase digests, complete reference comparison, then the aggregate envelope — are normative in Section 4.3 (R3.3-B).
+- **Resolution**: The revised addendum defines the exact storage representation that durably preserves the immutable bodies needed for round-trip, auditability, and recomputation. Each body is stored with its original serialization format and per-phase digest. The aggregate `source_snapshot_sha256` envelope binds the snapshot reference and the exact persisted bodies (or byte-level hashes computed over the exact persisted bytes) as well as the three legacy source digests and format versions. On read, the server reconstructs each body using its original format/serializer/hash function and recomputes the aggregate snapshot digest. If stored content is malformed, has a format version mismatch, a digest mismatch, or describes a different incident or captured incident metadata than the persisted row, the record is rejected. The exact ordered read checks — additive body hashes, persisted format versions, original phase body contracts and legacy digests, semantic body-to-snapshot identity and captured-metadata bindings, complete reference comparison, then the aggregate envelope — are normative in Section 4.3 (R3.3-B; the semantic stage is R3.4-A).
 
 
 
@@ -370,11 +374,11 @@ request_payload_sha256 = canonical_contract_sha256(intent, record_type="request-
 
 
 
-  2. **Same scope + same key + same payload (historical replay, Remediation B2)**: Return the original linked proposal and the original persisted `response_reference` (returned unchanged, `BoundedText` only) only after persisted-integrity checks pass: the key-digest, exact-expected-scope, and linked-resource-type binding (R3.1-B), then proposal body/hash/projections, the proposal-to-expected-scope incident binding (`proposal.incident_id == expected_scope.resource_scope`, R3.2-C), the record-to-proposal payload binding (`record.request_payload_sha256 == canonical_contract_sha256(validated_proposal.intent, record_type="request-payload")`, R3.3-A), and the full snapshot validation — all three stored body-hash projections against the exact retrieved TEXT (R3.3-B A), all three format-version projections against the proposal reference (R3.3-B B), each stored body re-validated and re-digested with its original Phase 0.25/0.26/0.27 contract and hash semantics (R3.3-B C), every reference field compared against its stored row (R3.3-B D), and only then the aggregate envelope — never against the incident's current version/status. Do not rebuild the source chain if the fast lookup finds it; do not create a second snapshot, proposal, or `proposal_created` event.
+  2. **Same scope + same key + same payload (historical replay, Remediation B2)**: Return the original linked proposal and the original persisted `response_reference` (returned unchanged, `BoundedText` only) only after persisted-integrity checks pass: the key-digest, exact-expected-scope, and linked-resource-type binding (R3.1-B), then proposal body/hash/projections, the proposal-to-expected-scope incident binding (`proposal.incident_id == expected_scope.resource_scope`, R3.2-C), the record-to-proposal payload binding (`record.request_payload_sha256 == canonical_contract_sha256(validated_proposal.intent, record_type="request-payload")`, R3.3-A), and the full snapshot validation — all three stored body-hash projections against the exact retrieved TEXT (R3.3-B A), all three format-version projections against the proposal reference (R3.3-B B), each stored body re-validated and re-digested with its original Phase 0.25/0.26/0.27 contract and hash semantics (R3.3-B C), the semantic body-to-snapshot bindings for every embedded incident ID, the evidence captured incident version/status, all embedded format versions against the persisted row and the pinned supported constants (R3.4-A D), every reference field compared against its stored row (R3.3-B E), and only then the aggregate envelope (R3.3-B F) — never against the incident's current version/status. Do not rebuild the source chain if the fast lookup finds it; do not create a second snapshot, proposal, or `proposal_created` event.
 
 
 
-  3. **Same scope + same key + different payload**: Stable 409-style conflict result (`IdempotencyConflictResult`, code `IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST`); do not modify the original resource or idempotency record; do NOT return the existing proposal ID as if it were a successful replay/creation. Append `request_idempotency_conflict` inside the same bounded write transaction (fast pre-check re-enters a write transaction and re-reads under `BEGIN IMMEDIATE`; race path appends inside the already-open transaction — never a nested write transaction). A different incoming payload is classified as this ordinary conflict **only after** the record-to-proposal payload binding of path 2 has passed (R3.3-A): if the stored row's `request_payload_sha256` does not describe the intent inside its own linked proposal, the row is corrupt and the request fails closed instead — never as a conflict, never as a replay.
+  3. **Same scope + same key + different payload**: Stable 409-style conflict result (`IdempotencyConflictResult`, code `IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_REQUEST`); do not modify the original resource or idempotency record; do NOT return the existing proposal ID as if it were a successful replay/creation. Append `request_idempotency_conflict` inside the same bounded write transaction (fast pre-check re-enters a write transaction and re-reads under `BEGIN IMMEDIATE`; race path appends inside the already-open transaction — never a nested write transaction). A different incoming payload is classified as this ordinary conflict **only after** the record-to-proposal payload binding of path 2 has passed (R3.3-A) and the linked source chain has passed the complete A–F validation including the R3.4-A semantic binding: if the stored row's `request_payload_sha256` does not describe the intent inside its own linked proposal, or any stored body does not describe the persisted snapshot's incident and captured metadata, the row is corrupt and the request fails closed instead — never as a conflict, never as a replay.
 
 
 
@@ -404,7 +408,7 @@ request_payload_sha256 = canonical_contract_sha256(intent, record_type="request-
 
   **Replay vs. conflict audit events**: `request_idempotency_replay` is emitted when the same scope/key/payload replays the original proposal (no new resource created). `request_idempotency_conflict` is emitted when the same scope/key has a different payload (conflict result returned — never the existing proposal ID in a success-shaped result). Both events are appended transactionally on EVERY replay/conflict path (fast pre-check re-read under write transaction, and race path inside the already-open transaction), without creating a new proposal/snapshot or changing the original idempotency row. If audit append/commit fails, the transaction rolls back and the operation fails; no event is claimed recorded.
 
-  **Persisted-integrity failures emit neither event (R3.3-A/R3.3-B)**: a failed key/scope/linked-type binding, a failed proposal or canonical-body check, a failed record-to-proposal payload binding, or any failed stored-source-hash/version/legacy-digest/reference/envelope check raises the existing bounded `StoreError` and rolls the transaction back. It is never downgraded to `IdempotencyConflictResult`, never returned as a replay, and appends **no** `request_idempotency_replay` and **no** `request_idempotency_conflict` event.
+  **Persisted-integrity failures emit neither event (R3.3-A/R3.3-B)**: a failed key/scope/linked-type binding, a failed proposal or canonical-body check, a failed record-to-proposal payload binding, or any failed stored-source-hash/version/legacy-digest/semantic-body-binding/reference/envelope check raises the existing bounded `StoreError` and rolls the transaction back. It is never downgraded to `IdempotencyConflictResult`, never returned as a replay, and appends **no** `request_idempotency_replay` and **no** `request_idempotency_conflict` event.
 
 
 
@@ -747,9 +751,25 @@ Round 3.3 is a narrow corrective supplement to the published Round 3.2 document.
 
 - **Previous defect 1**: Section 5.1 declares `evidence_format_version`, `investigation_format_version`, `remediation_plan_format_version`, `evidence_body_sha256`, `investigation_body_sha256`, and `remediation_plan_body_sha256`, but the Section 6.3 replay `SELECT` read none of them. The pseudocode recomputed the three body hashes and injected literal format versions of `1` into the aggregate-envelope builder, so the recomputed body hashes were never compared with the persisted body-hash projections and no persisted format-version projection was ever read or compared with the proposal's `SourceSnapshotReference.digests`.
 - **Previous defect 2**: Section 4.3 required the original Phase 0.25–0.27 digest checks to be preserved, but the replay algorithm never specified how each stored body is validated against its original phase contract/serializer/hash rules. Comparing the three legacy digest columns with the proposal reference alone does not prove that a digest describes its corresponding stored body.
-- **Resolution**: the replay read now selects every `source_snapshots` column through a named projection type (`PersistedSourceSnapshotRow`, exact DDL names, DDL order) and validates in this order: (A) each additive body hash recomputed over the exact `str` returned by SQLite, UTF-8 encoded, and compared with its persisted `*_body_sha256` column — no parse or reserialize before this additive check; (B) all three persisted format-version columns read and compared with the corresponding fields of the validated proposal's `SourceSnapshotReference.digests`; (C) each stored body parsed and validated against its original phase contract and re-digested with that phase's pinned hash semantics, then compared with both its persisted legacy digest column and the proposal reference; (D) every `SourceSnapshotReference` field compared with its stored row; and only then the Section 4.2 aggregate envelope recomputed and compared. Any missing, unsupported, or mismatched version, any failing body hash, legacy digest, cross-link, projection, or envelope fails closed as the bounded `StoreError` with no audit event and no replay. Bodies are never silently repaired, reserialized, normalized, or replaced, and no new column, serializer version, or digest format is introduced.
+- **Resolution**: the replay read now selects every `source_snapshots` column through a named projection type (`PersistedSourceSnapshotRow`, exact DDL names, DDL order) and validates in this order: (A) each additive body hash recomputed over the exact `str` returned by SQLite, UTF-8 encoded, and compared with its persisted `*_body_sha256` column — no parse or reserialize before this additive check; (B) all three persisted format-version columns read and compared with the corresponding fields of the validated proposal's `SourceSnapshotReference.digests`; (C) each stored body parsed and validated against its original phase contract and re-digested with that phase's pinned hash semantics, then compared with both its persisted legacy digest column and the proposal reference; (E) every `SourceSnapshotReference` field compared with its stored row; and only then (F) the Section 4.2 aggregate envelope recomputed and compared. (Round 3.4-A inserts the semantic body-to-snapshot stage as D between C and E; that insertion is recorded in Section 3.14 and changes nothing else in this R3.3-B rule.) Any missing, unsupported, or mismatched version, any failing body hash, legacy digest, cross-link, projection, or envelope fails closed as the bounded `StoreError` with no audit event and no replay. Bodies are never silently repaired, reserialized, normalized, or replaced, and no new column, serializer version, or digest format is introduced.
 
 **Preservation statement**: R3-A (historical replay integrity; no source reconstruction for a known key; no current-incident freshness comparison on a historical replay), R3-B (trusted actor plus server-derived scope), R3-C (separate blocked-event transaction only after confirmed rollback), R3-D (coordinator-local freshness sentinel, result union, canonical proposal body), R3-E (exact schema recognition, explicit `integrity_check` policy), R3-F (Python 3.10 exception-metadata fallback, `SQLITE_BUSY` versus `SQLITE_LOCKED` semantics, rollback confirmation), R3.1-A (`main.sqlite_master` catalog, capability-probed compatibility, no raised project minimum), R3.1-B (expected-scope binding, `response_reference` boundary), R3.1-C (in-transaction blocked-event FK parent re-query, mandatory actor attribution), R3.2-A (`scope` as the single idempotency scope column), R3.2-B (both index-inspection paths complete and compatible), R3.2-C (validated proposal bound to `expected_scope.resource_scope`), and R3.2-D (every compatibility helper/type contracted) are retained unchanged apart from the two corrections recorded above. All four owner decisions remain **UNAPPROVED** and implementation remains unauthorized.
+
+
+
+### 3.14 Round 3.4 source-body identity binding (Resolved)
+
+Round 3.4 is a narrow corrective supplement to the published Round 3.3 document. It does **not** reopen R3-A through R3-F, R3.1-A through R3.1-C, R3.2-A through R3.2-D, R3.3-A, or R3.3-B, and it closes exactly one persisted-integrity gap: Round 3.3 validated each stored source body against its own phase contract and bound the proposal reference to the row, but it never required the three validated bodies to describe the same incident identity and captured incident metadata as the persisted `source_snapshots` row. The normative correction is a new semantic stage D in Section 4.2/4.3 and its insertion into Section 6.3, with Section 3.2/3.7, Section 5.1/5.2/5.3, Sections 6.1/6.2/6.4/6.5, the Section 8 future-test matrix, the Section 9/10/11 statements, and Appendix B updated to match. Round 3.4 adds no API, route, table, column, event literal, dependency, serialization version, or owner decision; no database was opened, no DDL was executed, and no product test was run.
+
+**R3.4-A — Validated source bodies bound to the persisted snapshot identity and captured metadata (Resolved)**
+
+- **Previous defect**: the Round 3.3 checks are necessary but not sufficient. They prove that each stored body is internally hash-consistent, that each legacy digest describes its body, that the bodies' digest fields cross-link to one another, that the persisted format-version and body-hash columns match the proposal's `SourceSnapshotReference.digests`, and that the row matches that reference. They never compare any embedded body field with the row's own incident identity or captured metadata. A body can therefore be replaced by a different incident's body and re-sealed — all three additive body hashes recomputed, every legacy digest recomputed, every cross-link updated, and the aggregate envelope rebuilt — and every Round 3.3 gate still passes. The proposal-to-row check (`proposal.incident_id == srow.incident_id`) binds the proposal to the row, not the embedded bodies, so replay could return a historically plausible but semantically wrong proposal.
+- **Resolution**: Section 4.3 gains a distinct mandatory stage **D** between the original phase body validation (C) and the complete reference comparison (E). After parsing and validating all three bodies and after the original legacy digest checks and cross-links pass, the replay validator requires every embedded incident ID (`evidence.incident.incident_id`, `investigation.incident_id`, `remediation_plan.incident_id`) to equal the single persisted `srow.incident_id`; the evidence body's captured `incident.version` and `incident.status` to equal `srow.incident_version` and `srow.incident_status`; every embedded format-version field to equal the corresponding persisted column; and every embedded version to equal the pinned supported constant (`EVIDENCE_FORMAT_VERSION`, `INVESTIGATION_FORMAT_VERSION`, `REMEDIATION_PLAN_FORMAT_VERSION`, all currently `1`). The investigation→evidence and plan→evidence/investigation digest equalities already required by C are restated in D's binding table so the identity contract is complete in one place. The exact comparisons, the enum-representation rule, and the helper contract are in Section 4.3; the algorithm placement is Section 6.3 step 11.
+- **Historical replay preserved**: D compares the evidence body's captured `incident.version`/`incident.status` with the persisted snapshot row, never with the current mutable `incidents` row. D reads no `incidents` table, re-reads no current evidence, and reconstructs nothing. A previously valid proposal therefore remains replayable after the live incident changes status, version, or evidence, exactly as R3-A requires.
+- **Failure semantics**: any body-to-row identity, captured-metadata, embedded-version, or supported-version mismatch is a persisted-integrity failure. It raises the existing bounded `StoreError`, appends neither `request_idempotency_replay` nor `request_idempotency_conflict`, returns no replay or conflict result, and rolls back under the existing transaction rules. No body is repaired, normalized, rewritten, or re-sealed. No new error code, event literal, table, column, contract field, serializer, dependency, or product behavior is introduced.
+- **What this does not claim**: a matching hash chain is an integrity checksum, not authentication. D establishes that the stored bodies are semantically bound to the persisted snapshot identity; it does not prove who produced them and is not a signature or provenance proof.
+
+**Preservation statement**: R3-A, R3-B, R3-C, R3-D, R3-E, R3-F, R3.1-A, R3.1-B, R3.1-C, R3.2-A, R3.2-B, R3.2-C, R3.2-D, R3.3-A, and R3.3-B are retained unchanged apart from the stage relabeling required by the new D stage (the Round 3.3 reference comparison is now E and its aggregate envelope is now F). All four owner decisions remain **UNAPPROVED** and implementation remains unauthorized.
 
 
 
@@ -819,7 +839,7 @@ source_snapshot_sha256 = canonical_sha256(
 
 Requirements: `digests` is the complete `SourceSnapshotDigests` (all three format versions and the three original legacy digest fields). `hashes_computed_by` is explicitly `"server"`. The three body hashes use exactly the field names shown. `source_snapshot_sha256` is omitted (self-hash). Do not hand-build the domain prefix or reimplement canonical serialization — use `canonical_sha256()` from `execution_canonical.py`.
 
-**Aggregate-versus-component precedence (R3.3-B)**: matching the aggregate proves only that the envelope is consistent with the values handed to the builder. It proves nothing about whether those values describe the stored bodies or agree with the proposal reference. The envelope is therefore computed in replay **only after** the stored body-hash columns (A), the persisted format-version columns (B), and the legacy digest recomputations (C) have each independently passed, and it is built from the persisted projections rather than from literal constants or freshly normalized values. See Section 4.3 for the normative order.
+**Aggregate-versus-component precedence (R3.3-B)**: matching the aggregate proves only that the envelope is consistent with the values handed to the builder. It proves nothing about whether those values describe the stored bodies or agree with the proposal reference. The envelope is therefore computed in replay **only after** the stored body-hash columns (A), the persisted format-version columns (B), the legacy digest recomputations (C), the R3.4-A semantic body-to-snapshot bindings (D), and the complete reference comparison (E) have each independently passed, and it is built from the persisted projections rather than from literal constants or freshly normalized values. See Section 4.3 for the normative order.
 
 
 
@@ -827,9 +847,9 @@ Body-hash encoding: `hashlib.sha256(evidence_body.encode("utf-8")).hexdigest()` 
 
 
 
-### 4.3 Retrieval recomputation (R3.3-B, normative order)
+### 4.3 Retrieval recomputation (R3.3-B / R3.4-A, normative order)
 
-The checks below are independent gates in this exact order. Each must pass on its own; a later pass never excuses an earlier failure, and the aggregate envelope is not evidence that its components passed. The first failure raises the existing bounded `StoreError` and writes nothing.
+The checks below are independent gates in this exact order — A, B, C, D (R3.4-A), E, F. Each must pass on its own; a later pass never excuses an earlier failure, and the aggregate envelope is not evidence that its components passed. The first failure raises the existing bounded `StoreError` and writes nothing.
 
 **A — exact stored-body SHA projections.** Read the three body `TEXT` values with the three `*_body_sha256` columns. For each body, compute the additive text-integrity hash over the exact `str` returned by SQLite, encoded as UTF-8:
 
@@ -841,25 +861,56 @@ remediation_plan_body_sha256 = hashlib.sha256(srow.remediation_plan_body.encode(
 
 Compare each value with its corresponding persisted column (`evidence_body_sha256`, `investigation_body_sha256`, `remediation_plan_body_sha256`). A mismatch is a persisted-integrity failure. Do **not** parse or reserialize a body first for this additive check: it is a byte-preserving check over the stored TEXT, and it is not a physical-page-byte check.
 
-**B — exact format-version projections.** Read all three persisted columns — `evidence_format_version`, `investigation_format_version`, `remediation_plan_format_version` — and compare each with the corresponding field of the validated proposal's `SourceSnapshotReference.digests` (`digests.evidence_format_version`, `digests.investigation_format_version`, `digests.remediation_plan_format_version`). Never hard-code `1` in replay reconstruction while ignoring the stored projections. The DDL `CHECK (... = 1)` constraints stay useful, but they do not replace these read-time cross-record comparisons; a missing, unsupported, or mismatched version fails closed.
+**B — exact format-version projections.** Read all three persisted columns — `evidence_format_version`, `investigation_format_version`, `remediation_plan_format_version` — and compare each with the corresponding field of the validated proposal's `SourceSnapshotReference.digests` (`digests.evidence_format_version`, `digests.investigation_format_version`, `digests.remediation_plan_format_version`). Never hard-code `1` in replay reconstruction while ignoring the stored projections. The DDL `CHECK (... = 1)` constraints stay useful, but they do not replace these read-time cross-record comparisons; a missing or mismatched version fails closed. B compares the persisted columns only with the proposal reference; whether the embedded bodies carry those same versions, and whether any of them is a supported version, is stage D.
 
-**C — original Phase 0.25–0.27 digest validation.** Parse each stored body against its original phase contract and recompute its legacy digest with that phase's exact pinned serialization/hash semantics (below), then compare the recomputed digest with **both** (1) the corresponding digest column in `source_snapshots` and (2) the same field in the proposal's `SourceSnapshotReference.digests`. Also require the bodies' own embedded cross-links to agree: the `InvestigationReport` body's `evidence_sha256` must equal the recomputed evidence digest, and the `RemediationPlan` body's `evidence_sha256` and `investigation_sha256` must equal the recomputed evidence and investigation digests. These cross-links are the Phase 0.26/0.27 construction invariants (`investigation.py:939-944`, `remediation_planning.py:388-397`), not new contracts. No legacy hash is replaced by ARES-CANONICAL-JSON-V1, no differently normalized body is hashed, and no new serialization version is invented.
+**C — original Phase 0.25–0.27 digest validation.** Parse each stored body against its original phase contract and recompute its legacy digest with that phase's exact pinned serialization/hash semantics (below), then compare the recomputed digest with **both** (1) the corresponding digest column in `source_snapshots` and (2) the same field in the proposal's `SourceSnapshotReference.digests`. Also require the bodies' own embedded cross-links to agree: the `InvestigationReport` body's `evidence_sha256` must equal the recomputed evidence digest, and the `RemediationPlan` body's `evidence_sha256` and `investigation_sha256` must equal the recomputed evidence and investigation digests. These cross-links are the Phase 0.26/0.27 construction invariants (`investigation.py:939-944`, `remediation_planning.py:388-397`), not new contracts. No legacy hash is replaced by ARES-CANONICAL-JSON-V1, no differently normalized body is hashed, and no new serialization version is invented. C proves that each stored body is internally valid and that each digest describes that body; it proves nothing about which incident or captured state the body describes — that is stage D.
 
 | Body | Original contract | Exact pinned legacy digest recomputation |
 |---|---|---|
 | `evidence_body` | `IncidentEvidenceSnapshot` (`schemas.py:551-558`) | `main.evidence_sha256(snapshot.model_dump(mode="json"))` — public helper (`main.py:730`); its `canonical_evidence_json()` strips the `evidence_sha256` key, then hashes compact sorted UTF-8 JSON with `ensure_ascii=False`. This is exactly the creation-time `evidence_sha256(body.model_dump(mode="json"))` of `IncidentEvidenceBody` (`main.py:1014`), because the stripped key makes the two dumps identical. |
-| `investigation_body` | `InvestigationReport` (`schemas.py:675-693`) | Validate with the pinned **private** `remediation_planning._validate_investigation(report)` (`remediation_planning.py:126-166`; checks both format versions, the required/format-valid digests, summary/report gap agreement, and the recomputed hash), then recompute `remediation_planning._sha256(report.model_dump(mode="json", exclude={"investigation_sha256"}))` (`remediation_planning.py:95-101`). This equals the creation-time `investigation._investigation_sha256(report_body)` (`investigation.py:48-59`, called at `investigation.py:951`): both encode the same logical body with `sort_keys=True`, `separators=(",", ":")`, `ensure_ascii=False`, and every leaf of the version-1 schema is a JSON scalar, so `model_dump()` and `model_dump(mode="json")` agree. |
-| `remediation_plan_body` | `RemediationPlan` (`schemas.py:734-752`) | `remediation_planning._sha256(plan.model_dump(mode="json", exclude={"remediation_plan_sha256"}))` — **private** helper (`remediation_planning.py:100`), same canonical encoding, exactly the creation-time `_sha256(body)` of `remediation_planning.py:387-403` because that `body` dict has the identical key set and its `steps` are already `model_dump(mode="json")`. There is no existing standalone plan validator, so this recomputation **is** the validator: it must also be compared with `plan.remediation_plan_sha256`. |
+| `investigation_body` | `InvestigationReport` (`schemas.py:675-693`) | Validate with the pinned **private** `remediation_planning._validate_investigation(report)` (`remediation_planning.py:129-164`; checks both format versions, the required/format-valid digests, summary/report gap agreement, and the recomputed hash), then recompute `remediation_planning._sha256(report.model_dump(mode="json", exclude={"investigation_sha256"}))` (`remediation_planning.py:95-101`). This equals the creation-time `investigation._investigation_sha256(report_body)` (`investigation.py:48-59`, called at `investigation.py:951`): both encode the same logical body with `sort_keys=True`, `separators=(",", ":")`, `ensure_ascii=False`, and every leaf of the version-1 schema is a JSON scalar, so `model_dump()` and `model_dump(mode="json")` agree. |
+| `remediation_plan_body` | `RemediationPlan` (`schemas.py:724-752`) | `remediation_planning._sha256(plan.model_dump(mode="json", exclude={"remediation_plan_sha256"}))` — **private** helper (`remediation_planning.py:100`), same canonical encoding, exactly the creation-time `_sha256(body)` of `remediation_planning.py:387-403` because that `body` dict has the identical key set and its `steps` are already `model_dump(mode="json")`. There is no existing standalone plan validator, so this recomputation **is** the validator: it must also be compared with `plan.remediation_plan_sha256`. |
 
 Private-helper reuse is explicit: `_validate_investigation` and `_sha256` are private source functions, not public API. A read-only replay validator may call them directly or delegate to them, but must not reimplement a different encoding; import direction (for example, whether the pinned `evidence_sha256` in `main.py` is reached through delegation) is an implementation concern deferred to implementation and does not change these equivalence requirements.
 
-**D — complete source-reference projection comparison.** After A, B, and C pass, compare **every** field of the validated proposal's `SourceSnapshotReference` against its stored row: `snapshot_id`, `incident_id`, `incident_version`, `incident_status`, all three format versions, all three legacy digest fields, `source_snapshot_sha256`, `captured_at` (compared through `format_canonical_timestamp`), and `hashes_computed_by`. The three `*_body_sha256` projections were already proven to describe the exact retrieved bodies in A and are not part of the reference model. Any reference-to-row mismatch fails closed.
+**D — semantic body-to-snapshot identity and captured-metadata binding (R3.4-A).** A, B, and C prove internal consistency, not identity. A body set belonging to a different incident can be re-sealed — all three additive body hashes recomputed, every legacy digest recomputed, every cross-link updated, and the aggregate envelope rebuilt — and still pass A, B, and C. Stage D therefore compares the three validated bodies returned by `validate_stored_source_bodies` with the same persisted `srow`, using these exact comparisons:
 
-**E — aggregate envelope, only now.** Build the exact Section 4.2 envelope from the A/B/C-proven components (persisted versions, persisted legacy digests, and the body hashes recomputed in A) and recompute it with `canonical_sha256(..., record_type="source-snapshot-reference", contract_version=1)`. Compare with the stored `source_snapshot_sha256` and with the reference's own `source_snapshot_sha256`; reject any mismatch. Building the aggregate before A passed, or feeding it literal `1` versions instead of the stored projections, is prohibited.
+| Validated body field | Must equal | Rule |
+|---|---|---|
+| `bodies.evidence.incident.incident_id` | `srow.incident_id` | Exact `str` equality |
+| `bodies.evidence.incident.version` | `srow.incident_version` | Exact `int` equality; **never** the current `incidents.version` |
+| `bodies.evidence.incident.status` | `srow.incident_status` | Exact `str` equality under the representation rule below; **never** the current `incidents.status` |
+| `bodies.evidence.evidence_format_version` | `srow.evidence_format_version` | Exact `int` equality |
+| `bodies.evidence.evidence_format_version` | `EVIDENCE_FORMAT_VERSION` (`1`) | Pinned supported-version check; fails closed even when body, row, and reference agree on an unsupported value |
+| `bodies.investigation.incident_id` | `srow.incident_id` | Exact `str` equality |
+| `bodies.investigation.evidence_format_version` | `srow.evidence_format_version` | Exact `int` equality |
+| `bodies.investigation.evidence_format_version` | `EVIDENCE_FORMAT_VERSION` (`1`) | Pinned supported-version check |
+| `bodies.investigation.investigation_format_version` | `srow.investigation_format_version` | Exact `int` equality |
+| `bodies.investigation.investigation_format_version` | `INVESTIGATION_FORMAT_VERSION` (`1`) | Pinned supported-version check |
+| `bodies.investigation.evidence_sha256` | `bodies.evidence_sha256` (recomputed in C) | Investigation→evidence cross-link already enforced by C; restated here |
+| `bodies.remediation_plan.incident_id` | `srow.incident_id` | Exact `str` equality |
+| `bodies.remediation_plan.evidence_format_version` | `srow.evidence_format_version` | Exact `int` equality |
+| `bodies.remediation_plan.investigation_format_version` | `srow.investigation_format_version` | Exact `int` equality |
+| `bodies.remediation_plan.remediation_plan_format_version` | `srow.remediation_plan_format_version` | Exact `int` equality |
+| the three plan version fields | `EVIDENCE_FORMAT_VERSION` / `INVESTIGATION_FORMAT_VERSION` / `REMEDIATION_PLAN_FORMAT_VERSION` (all `1`) | Pinned supported-version check; the model also types them `Literal[1]`, so parse rejects other values first, but D still asserts the constants and never relies on that parse side effect |
+| `bodies.remediation_plan.evidence_sha256` | `bodies.evidence_sha256` (recomputed in C) | Plan→evidence cross-link already enforced by C; restated here |
+| `bodies.remediation_plan.investigation_sha256` | `bodies.investigation_sha256` (recomputed in C) | Plan→investigation cross-link already enforced by C; restated here |
 
-**Failure semantics.** The retrieval validator fails closed on an additive body-hash column that differs from the recomputed exact-text hash; any missing, unsupported, or mismatched source format version; any legacy digest that fails the original phase-specific body validation; any body cross-link disagreement; any reference-to-row projection mismatch; any aggregate-envelope mismatch; and any malformed source body or unsupported body format. It never silently repairs, reserializes, normalizes, replaces, or prefers one representation over another, and it never compares a historically valid snapshot with the incident's current mutable version/status.
+**Status representation (exact, no coercion).** `IncidentStatus` is `Literal["OPEN", "INVESTIGATING", "ESCALATED", "RESOLVED"]` (`schemas.py:34`), which is a plain runtime `str`, and the SQLite column is `TEXT`. The comparison is therefore the direct `bodies.evidence.incident.status == srow.incident_status` — one literal-valued string against one TEXT value. `str(...)` would be an identity on this type but is not used; there is no `casefold()`, `lower()`, whitespace trimming, enum re-construction, or defaulting. The persisted TEXT must itself be one of the four literal values; a value outside that set fails closed and is never coerced into a valid status.
 
-**Helper contracts (R3.3-B).** The replay path uses exactly one source-row reader and one body validator.
+**Why the version checks are not redundant.** `IncidentEvidenceBody.evidence_format_version` and `InvestigationReport.investigation_format_version`/`evidence_format_version` are typed `int` (`schemas.py:541`, `schemas.py:684-686`), so an unsupported value parses successfully; the explicit constants in D are the normative gate that a body, row, and reference consistently set to an unsupported value must fail. The three `RemediationPlan` version fields are `Literal[1]` (`schemas.py:727-731`), so the model rejects other values at parse; D still asserts the constants so the rule does not depend on a parse side effect.
+
+**No current-state read.** D reads only `srow` and the validated bodies. It performs no `incidents` query, no current-evidence read, and no source reconstruction, and it never compares captured metadata with the incident's current version/status. Historical replay after a live incident mutation therefore remains valid (R3-A).
+
+**Failure semantics for D.** Any mismatch in the table above is a persisted-integrity failure: the existing bounded `StoreError` is raised, neither audit event is appended, no result is returned, the transaction rolls back, and no body is repaired, normalized, or re-sealed. A different-payload conflict remains reachable only after D — and the rest of A–F — has passed.
+
+**E — complete source-reference projection comparison.** After A, B, C, and D pass, compare **every** field of the validated proposal's `SourceSnapshotReference` against its stored row: `snapshot_id`, `incident_id`, `incident_version`, `incident_status`, all three format versions, all three legacy digest fields, `source_snapshot_sha256`, `captured_at` (compared through `format_canonical_timestamp`), and `hashes_computed_by`. The three `*_body_sha256` projections were already proven to describe the exact retrieved bodies in A and are not part of the reference model. Any reference-to-row mismatch fails closed.
+
+**F — aggregate envelope, only now.** Build the exact Section 4.2 envelope from the A–D-proven components (persisted versions, persisted legacy digests, and the body hashes recomputed in A) and recompute it with `canonical_sha256(..., record_type="source-snapshot-reference", contract_version=1)`. Compare with the stored `source_snapshot_sha256` and with the reference's own `source_snapshot_sha256`; reject any mismatch. Building the aggregate before A–D passed, or feeding it literal `1` versions instead of the stored projections, is prohibited.
+
+**Failure semantics.** The retrieval validator fails closed on an additive body-hash column that differs from the recomputed exact-text hash; any missing, unsupported, or mismatched source format version; any legacy digest that fails the original phase-specific body validation; any body cross-link disagreement; any body-to-row incident identity, captured incident version/status, or embedded-version mismatch; any unsupported embedded format version; any reference-to-row projection mismatch; any aggregate-envelope mismatch; and any malformed source body or unsupported body format. It never silently repairs, reserializes, normalizes, replaces, or prefers one representation over another, and it never compares a historically valid snapshot with the incident's current mutable version/status.
+
+**Helper contracts (R3.3-B / R3.4-A).** The replay path uses exactly one source-row reader, one body validator, and one identity-binding validator.
 
 ```python
 class PersistedSourceSnapshotRow(NamedTuple):
@@ -912,11 +963,25 @@ def build_source_snapshot_envelope(
 def validate_stored_source_bodies(srow: PersistedSourceSnapshotRow) -> ValidatedSourceBodies:
     # Implements C only: validates each body against its original phase contract, recomputes its
     # legacy digest, and checks the body cross-links. Returns the validated bodies and digests.
-    # Raises StoreError on any failure; performs no write, no repair, and no normalization.
+    # Does NOT implement D: it derives nothing from srow's incident identity or captured metadata
+    # and compares nothing with the proposal. Raises StoreError on any failure; performs no write,
+    # no repair, and no normalization.
+    ...
+
+def validate_source_body_bindings(
+    srow: PersistedSourceSnapshotRow,
+    bodies: ValidatedSourceBodies,
+) -> None:
+    # Implements D only: every comparison in the Section 4.3 D table, plus the pinned
+    # supported-version constants. Purely compares validated model fields with the persisted
+    # row. Reads no database row, reconstructs nothing, coerces nothing, defaults nothing,
+    # writes nothing, and repairs nothing. Raises StoreError on any mismatch.
     ...
 ```
 
-`validate_stored_source_bodies` derives nothing from the proposal: it proves that each stored body is internally valid and that each digest describes that body. The proposal reference is compared separately (B and D), which is what makes the two checks independent rather than mutually corroborating.
+`validate_stored_source_bodies` derives nothing from the proposal: it proves that each stored body is internally valid and that each digest describes that body. The proposal reference is compared separately (B and E), which is what makes those checks independent rather than mutually corroborating.
+
+`validate_source_body_bindings` implements D only. It is called after C, consumes the models and recomputed digests returned by `validate_stored_source_bodies`, and derives nothing from the proposal: it binds the bodies to the persisted snapshot row, while B/E bind the persisted row to the proposal reference. That separation is deliberate — a single helper comparing body fields against the proposal would make two mutually corroborating objects look like independent evidence.
 
 
 
@@ -1008,20 +1073,20 @@ CREATE INDEX IF NOT EXISTS idx_source_snapshots_incident ON source_snapshots (in
 
 `incident_id` is required in `SourceSnapshotReference` and is NOT NULL here; it is never nullable. No `UNIQUE(incident_id, incident_version)` (snapshots may differ while version is unchanged); identity is `snapshot_id` only (the PK already ensures uniqueness — no redundant `UNIQUE(snapshot_id)`). The three `*_body_sha256` columns are exactly the `body_sha256` members of the Section 4.2 envelope.
 
-**Source-row projection contract (R3.3-B).** The replay read selects the complete row, by name, in this documented DDL order, and binds it to `PersistedSourceSnapshotRow` (defined in Section 4.3) so no positional index can shift silently. The DDL is unchanged by Round 3.3: this is a read-validation correction, not a request for new columns.
+**Source-row projection contract (R3.3-B / R3.4-A).** The replay read selects the complete row, by name, in this documented DDL order, and binds it to `PersistedSourceSnapshotRow` (defined in Section 4.3) so no positional index can shift silently. The DDL is unchanged by Round 3.3 and Round 3.4: this is a read-validation correction, not a request for new columns. Each persisted format-version column is tied both to the proposal reference (stage B) and to the embedded body's own version field plus the pinned supported constant (stage D).
 
 | SQL column | Authoritative value | Exact read-time comparison |
 |---|---|---|
 | `snapshot_id` | `SourceSnapshotReference.snapshot_id` | Exact string equality; also the `WHERE` key |
-| `incident_id` | `SourceSnapshotReference.incident_id` | Exact string equality; also `OperationProposal.incident_id` |
-| `incident_version` | `SourceSnapshotReference.incident_version` | Exact integer equality; **never** compared with the incident's current version |
-| `incident_status` | `SourceSnapshotReference.incident_status` | Exact string equality with the reference's `IncidentStatus` literal; **never** compared with the incident's current status |
-| `evidence_format_version` | `digests.evidence_format_version` | Exact equality with the persisted projection (read, not assumed `1`) |
-| `investigation_format_version` | `digests.investigation_format_version` | Exact equality with the persisted projection (read, not assumed `1`) |
-| `remediation_plan_format_version` | `digests.remediation_plan_format_version` | Exact equality with the persisted projection (read, not assumed `1`) |
-| `evidence_body` | Phase 0.25 body text | Additive UTF-8 hash vs `evidence_body_sha256`, then legacy digest validation (Section 4.3 A/C) |
-| `investigation_body` | Phase 0.26 body text | Additive UTF-8 hash vs `investigation_body_sha256`, then legacy digest validation (Section 4.3 A/C) |
-| `remediation_plan_body` | Phase 0.27 body text | Additive UTF-8 hash vs `remediation_plan_body_sha256`, then legacy digest validation (Section 4.3 A/C) |
+| `incident_id` | `SourceSnapshotReference.incident_id` | Exact string equality; also `OperationProposal.incident_id`; also all three embedded bodies' `incident_id` (D) |
+| `incident_version` | `SourceSnapshotReference.incident_version` | Exact integer equality with `evidence.incident.version` (D); **never** compared with the incident's current version |
+| `incident_status` | `SourceSnapshotReference.incident_status` | Exact string equality with the reference's `IncidentStatus` literal and with `evidence.incident.status` (D); **never** compared with the incident's current status |
+| `evidence_format_version` | `digests.evidence_format_version` | Exact equality with the reference (B), with `evidence.evidence_format_version` (D), and with `EVIDENCE_FORMAT_VERSION` (D); never assumed `1` |
+| `investigation_format_version` | `digests.investigation_format_version` | Exact equality with the reference (B), with `investigation.investigation_format_version` (D), and with `INVESTIGATION_FORMAT_VERSION` (D); never assumed `1` |
+| `remediation_plan_format_version` | `digests.remediation_plan_format_version` | Exact equality with the reference (B), with `remediation_plan.remediation_plan_format_version` (D), and with `REMEDIATION_PLAN_FORMAT_VERSION` (D); never assumed `1` |
+| `evidence_body` | Phase 0.25 body text | Additive UTF-8 hash vs `evidence_body_sha256` (A), legacy digest validation (C), then semantic body-to-row binding (D) |
+| `investigation_body` | Phase 0.26 body text | Additive UTF-8 hash vs `investigation_body_sha256` (A), legacy digest validation (C), then semantic body-to-row binding (D) |
+| `remediation_plan_body` | Phase 0.27 body text | Additive UTF-8 hash vs `remediation_plan_body_sha256` (A), legacy digest validation (C), then semantic body-to-row binding (D) |
 | `evidence_sha256` | `digests.evidence_sha256` | Exact equality, and recomputed Phase 0.25 digest |
 | `investigation_sha256` | `digests.investigation_sha256` | Exact equality, and recomputed Phase 0.26 digest |
 | `remediation_plan_sha256` | `digests.remediation_plan_sha256` | Exact equality, and recomputed Phase 0.27 digest |
@@ -1032,7 +1097,7 @@ CREATE INDEX IF NOT EXISTS idx_source_snapshots_incident ON source_snapshots (in
 | `captured_at` | `SourceSnapshotReference.captured_at` | Exact equality with `format_canonical_timestamp(ref.captured_at)`; no implicit coercion |
 | `hashes_computed_by` | `SourceSnapshotReference.hashes_computed_by` | Exact equality with `"server"` |
 
-**Read rule:** one read-only `query_source_snapshot(connection, snapshot_id)` call, inside the caller's already-open transaction, selecting these 19 columns under their exact names in this order. No alias, no `SELECT *`, no partial projection, and no second source-row reader. Missing row, malformed body, failing body hash, failing legacy digest, version mismatch, reference mismatch, or envelope mismatch is rejected as the bounded `StoreError`; nothing is repaired or preferred.
+**Read rule:** one read-only `query_source_snapshot(connection, snapshot_id)` call, inside the caller's already-open transaction, selecting these 19 columns under their exact names in this order. No alias, no `SELECT *`, no partial projection, and no second source-row reader. Missing row, malformed body, failing body hash, failing legacy digest, body-to-row identity or captured-metadata mismatch, unsupported embedded version, version mismatch, reference mismatch, or envelope mismatch is rejected as the bounded `StoreError`; nothing is repaired or preferred. Stages B/D bind the version columns in both directions (reference and embedded body) and against the pinned supported constants; neither direction may be skipped.
 
 
 
@@ -1068,7 +1133,7 @@ CREATE INDEX IF NOT EXISTS idx_operation_proposals_snapshot ON operation_proposa
 
 
 
-`proposal_body` is the complete canonical `OperationProposal` (full nested `OperationIntent`, source reference, timestamp, `proposal_sha256`). No lifecycle fields: `ProposalLifecycleState` stays a separate contract and its persistence is deferred. On read: reconstruct/Pydantic-validate the full proposal, recompute `proposal_sha256`, verify `proposal.incident_id == proposal.source_snapshot.incident_id`, and verify source-row identity/agreement.
+`proposal_body` is the complete canonical `OperationProposal` (full nested `OperationIntent`, source reference, timestamp, `proposal_sha256`). No lifecycle fields: `ProposalLifecycleState` stays a separate contract and its persistence is deferred. On read: reconstruct/Pydantic-validate the full proposal, recompute `proposal_sha256`, verify `proposal.incident_id == proposal.source_snapshot.incident_id`, and verify source-row identity/agreement, including the full Section 4.3 A–F chain and the R3.4-A body-to-row semantic bindings.
 
 ### 5.2 Proposal SQL-projection inventory (Remediation D)
 
@@ -1083,7 +1148,7 @@ CREATE INDEX IF NOT EXISTS idx_operation_proposals_snapshot ON operation_proposa
 
 **Write rule:** Construct a fully validated/sealed `OperationProposal`; serialize the complete model including materialized defaults with `canonical_json_body(model.model_dump(mode="python"))`; populate every SQL projection only from that same sealed model; ensure the row is inserted once and treated immutable. Do not build projection values from separate unvalidated request fields.
 
-**Read rule:** Fetch all projections and body in one coherent transaction; `OperationProposal.model_validate_json(proposal_body)`. Rely on its validator to recompute the proposal hash while excluding `proposal_sha256`. Compute canonical serialization from the validated model and compare it **unconditionally** with stored `proposal_body` (`canonical_json_body(proposal.model_dump(mode="python")) == row["proposal_body"]`). Derive each projection from the validated model and compare exactly, including no implicit string/date coercion and no NULL substitutions. Verify source row identity and hashes as R2-A specifies. The validated `proposal.intent` is the **only** permitted input to the R3.3-A idempotency payload binding: the stored `request_payload_sha256` must equal `canonical_contract_sha256(proposal.intent, record_type="request-payload")`, recomputed from this fully validated model, before any replay or payload-conflict classification.
+**Read rule:** Fetch all projections and body in one coherent transaction; `OperationProposal.model_validate_json(proposal_body)`. Rely on its validator to recompute the proposal hash while excluding `proposal_sha256`. Compute canonical serialization from the validated model and compare it **unconditionally** with stored `proposal_body` (`canonical_json_body(proposal.model_dump(mode="python")) == row["proposal_body"]`). Derive each projection from the validated model and compare exactly, including no implicit string/date coercion and no NULL substitutions. Verify source row identity and hashes as R2-A specifies, and complete the Section 4.3 A–F source validation including the R3.4-A semantic binding. The validated `proposal.intent` is the **only** permitted input to the R3.3-A idempotency payload binding: the stored `request_payload_sha256` must equal `canonical_contract_sha256(proposal.intent, record_type="request-payload")`, recomputed from this fully validated model, before any replay or payload-conflict classification.
 
 Reject malformed body, invalid hash, canonical-body mismatch, projection mismatch, missing snapshot, or proposal/snapshot cross-reference mismatch. Never silently repair, prefer one representation, or return a partial object.
 
@@ -1145,7 +1210,7 @@ CREATE INDEX IF NOT EXISTS idx_request_idempotency_linked ON request_idempotency
 
 **Read helper contract — `query_idempotency_record(connection, key_sha256)`:** defined normatively in Section 6.3 (locked re-read). It selects the DDL column `scope` under that exact name, exposes it as `row.scope`, and performs no alias, rename, or attribute translation; every replay validates that value with `RequestIdempotencyScope.model_validate_json(row.scope)`.
 
-**Payload-hash linkage (R3.3-A, normative).** `request_payload_sha256` is not only a fingerprint of the incoming request: for an ACTIVE row it must describe the exact intent inside the proposal named by `linked_resource_id`. The replay path therefore recomputes `canonical_contract_sha256(proposal.intent, record_type="request-payload")` from the fully validated `OperationProposal` and requires it to equal the persisted column before classifying the request. A row whose stored payload hash belongs to a different intent than its linked proposal is a persisted-integrity failure, not a conflict, and is never replayed. Because `linked_resource_id` is the FK to `operation_proposals(proposal_id)` and no update path exists, the binding is stable for the lifetime of the row.
+**Payload-hash linkage (R3.3-A, normative).** `request_payload_sha256` is not only a fingerprint of the incoming request: for an ACTIVE row it must describe the exact intent inside the proposal named by `linked_resource_id`. The replay path therefore recomputes `canonical_contract_sha256(proposal.intent, record_type="request-payload")` from the fully validated `OperationProposal` and requires it to equal the persisted column before classifying the request — and only after the linked source chain has passed the complete Section 4.3 A–F validation, including the R3.4-A body-to-row semantic bindings. A row whose stored payload hash belongs to a different intent than its linked proposal is a persisted-integrity failure, not a conflict, and is never replayed. Because `linked_resource_id` is the FK to `operation_proposals(proposal_id)` and no update path exists, the binding is stable for the lifetime of the row.
 
 
 
@@ -1287,7 +1352,7 @@ request_payload_sha256 = canonical_contract_sha256(intent, record_type="request-
 
 `request_idempotency_key_sha256(*, raw_key, scope)` is keyword-only and hashes raw key + `RequestIdempotencyScope` (`actor_id`, `request_operation`, `resource_scope`) only — never the payload. The raw key must never be persisted, logged, traced, returned, or copied into audit details. `canonical_contract_sha256(model, *, record_type, exclude=())` derives `contract_version` from the validated model; do not pass `contract_version=`. Key and payload hashes are independent; never combine them.
 
-**Persisted payload binding (R3.3-A, normative)**: the same helper, called as `canonical_contract_sha256(validated_proposal.intent, record_type="request-payload")`, is also the replay-time re-derivation of the stored `request_payload_sha256`. The stored value must equal this recomputation for the linked proposal before any replay or conflict decision. No alternate record type, partial intent dict, or additional fields are used for this binding.
+**Persisted payload binding (R3.3-A, normative)**: the same helper, called as `canonical_contract_sha256(validated_proposal.intent, record_type="request-payload")`, is also the replay-time re-derivation of the stored `request_payload_sha256`. The stored value must equal this recomputation for the linked proposal before any replay or conflict decision, and only after the complete Section 4.3 A–F source validation including the R3.4-A semantic binding has passed. No alternate record type, partial intent dict, or additional fields are used for this binding.
 
 
 
@@ -1317,7 +1382,7 @@ ProposalRequestResult = (
 
 This is illustrative design pseudocode only. Do not add a stable HTTP status, response body, public API contract, or invented ExecutionErrorCode for blocked freshness. Keep the existing conflict status/code only if already explicitly described and supported.
 
-Same scope/key/same payload → `ProposalReplayResult` (original proposal). Same scope/key/different payload → `IdempotencyConflictResult`. A conflict never returns the existing proposal ID in a success-shaped result. Both classifications are reached **only after** the persisted record-to-proposal payload binding (R3.3-A) and the complete stored-source validation (R3.3-B) have passed; a corrupt row or chain fails closed instead of being classified as either.
+Same scope/key/same payload → `ProposalReplayResult` (original proposal). Same scope/key/different payload → `IdempotencyConflictResult`. A conflict never returns the existing proposal ID in a success-shaped result. Both classifications are reached **only after** the persisted record-to-proposal payload binding (R3.3-A) and the complete stored-source validation A–F — R3.3-B plus the R3.4-A semantic body-to-snapshot bindings — have passed; a corrupt row or chain fails closed instead of being classified as either.
 
 
 
@@ -1577,17 +1642,20 @@ def query_idempotency_record(connection, key_sha256: str) -> PersistedIdempotenc
 
 Contract: the projection list is the complete set of Section 5.3 columns in DDL order, selected under their exact names (`scope` — never `scope_json`, never `scope AS scope_json`); the returned tuple is positionally bound to same-named fields, so a renamed, added, or removed column fails at construction instead of silently shifting attributes. `None` is returned only when no row exists for that primary key, which is distinct from a row that is later rejected by validation. Storage errors propagate as the existing bounded `StoreError`. The helper performs no validation, coercion, defaulting, or repair; the `scope` text is validated by the replay helper with `RequestIdempotencyScope.model_validate_json(...)`.
 
-**Replay validation helper (R3-A / R3.1-B / R3.2-C / R3.3-A / R3.3-B)** — `validate_and_resolve_existing(...)` runs inside the already-open write transaction and never reconstructs current source data. Its single call site sits inside the sole `BEGIN IMMEDIATE` block and therefore serves **both** routes: the fast-hit route (fast lookup hit, row re-read under the lock) and the locked re-read/race route (fast lookup missed, a concurrent winner inserted the row). Every caller must pass both `looked_up_key_sha256` and `expected_scope`; a future second call site may not omit either.
+**Replay validation helper (R3-A / R3.1-B / R3.2-C / R3.3-A / R3.3-B / R3.4-A)** — `validate_and_resolve_existing(...)` runs inside the already-open write transaction and never reconstructs current source data. Its single call site sits inside the sole `BEGIN IMMEDIATE` block and therefore serves **both** routes: the fast-hit route (fast lookup hit, row re-read under the lock) and the locked re-read/race route (fast lookup missed, a concurrent winner inserted the row). Every caller must pass both `looked_up_key_sha256` and `expected_scope`; a future second call site may not omit either.
 
 The helper reads exactly two persisted rows: the idempotency row through `query_idempotency_record(...)` and the referenced source row through `query_source_snapshot(...)` (defined with `PersistedSourceSnapshotRow` and `validate_stored_source_bodies` in Section 4.3). Its gates run in this fixed order, and every gate is fail-closed:
 
 1. `1a`–`1c`: key fingerprint, expected scope, linked resource type.
 2. `2a`: tombstone classification (before ACTIVE-record validation, for the reason stated inline).
 3. `3`–`6`: proposal row presence, model validation (self-excluded `proposal_sha256`), unconditional canonical-body equality, projection equality.
-4. `7`–`12`: source row read, R3.3-B(A) body hashes, (B) format versions, (C) legacy phase digests, (D) complete reference comparison, then (E) the aggregate envelope.
-5. `13`–`13a`: cross-record identity and the R3.2-C expected-incident binding.
-6. `13b`: the R3.3-A record-to-proposal payload binding.
-7. `14`–`16`: ordinary replay-versus-conflict classification, no freshness comparison, exactly one audit event, and the unchanged persisted `response_reference` on replay.
+4. `7`–`10`: source row read, R3.3-B(A) body hashes, (B) format versions, (C) legacy phase digests.
+5. `11`: the R3.4-A(D) semantic body-to-snapshot identity and captured-metadata bindings.
+6. `12`: R3.3-B(E) complete source-reference projection comparison.
+7. `13`: R3.3-B(F) aggregate envelope.
+8. `14`–`14a`: cross-record identity and the R3.2-C expected-incident binding.
+9. `14b`: the R3.3-A record-to-proposal payload binding.
+10. `15`–`17`: ordinary replay-versus-conflict classification, no freshness comparison, exactly one audit event, and the unchanged persisted `response_reference` on replay.
 
 ```python
 def validate_and_resolve_existing(
@@ -1644,8 +1712,8 @@ def validate_and_resolve_existing(
 
     # 2b. R3.3-A — the incoming-versus-record payload comparison is NOT decided here. The
     #     stored payload hash must first be proven to describe the intent inside the linked,
-    #     validated proposal (step 11b). Only then may the incoming payload decide replay versus
-    #     ordinary conflict (step 12). A mismatch at 11b is a persisted-integrity failure.
+    #     validated proposal (step 14b). Only then may the incoming payload decide replay versus
+    #     ordinary conflict (step 15). A mismatch at 14b is a persisted-integrity failure.
 
     # 3. Load the persisted proposal row. Missing row is an integrity failure.
     prow = connection.execute(
@@ -1715,10 +1783,19 @@ def validate_and_resolve_existing(
             or bodies.remediation_plan_sha256 != ref.digests.remediation_plan_sha256):
         raise StoreError("recomputed legacy digest does not match the proposal reference")
 
-    # 11. R3.3-B(D) — every SourceSnapshotReference field against its stored row projection.
+    # 11. R3.4-A(D) — semantic body-to-snapshot binding. A, B, and C can all pass while the
+    #     three validated bodies describe a DIFFERENT incident or different captured metadata,
+    #     because an attacker who rewrites the bodies can re-seal every body hash, legacy digest,
+    #     cross-link, and the aggregate envelope consistently. Compare the bodies with the
+    #     persisted row (the captured values), never with the incident's current mutable state.
+    validate_source_body_bindings(srow, bodies)  # Section 4.3 helper; reads no database row
+
+    # 12. R3.3-B(E) — every SourceSnapshotReference field against its stored row projection.
+    #     IncidentStatus is a plain str Literal at runtime, so this is exact string equality with
+    #     no str() coercion, no casefolding, and no trimming.
     if (ref.snapshot_id != srow.snapshot_id or ref.incident_id != srow.incident_id
             or ref.incident_version != srow.incident_version
-            or str(ref.incident_status) != srow.incident_status
+            or ref.incident_status != srow.incident_status
             or ref.digests.evidence_format_version != srow.evidence_format_version
             or ref.digests.investigation_format_version != srow.investigation_format_version
             or ref.digests.remediation_plan_format_version != srow.remediation_plan_format_version
@@ -1730,7 +1807,7 @@ def validate_and_resolve_existing(
             or ref.hashes_computed_by != srow.hashes_computed_by):
         raise StoreError("source snapshot reference projection mismatch")
 
-    # 12. R3.3-B(E) — the Section 4.2 aggregate envelope is rebuilt ONLY NOW, from the persisted
+    # 13. R3.3-B(F) — the Section 4.2 aggregate envelope is rebuilt ONLY NOW, from the persisted
     #     projections proven above, and compared with the stored value and the reference.
     envelope = build_source_snapshot_envelope(
         snapshot_id=srow.snapshot_id, incident_id=srow.incident_id,
@@ -1753,7 +1830,7 @@ def validate_and_resolve_existing(
             or recomputed_snapshot_sha256 != ref.source_snapshot_sha256):
         raise StoreError("source_snapshot_sha256 aggregate envelope mismatch")
 
-    # 13. Enforce cross-record identity.
+    # 14. Enforce cross-record identity.
     if record.linked_resource_id != proposal.proposal_id:
         raise StoreError("idempotency linked id != proposal id")
     if proposal.incident_id != srow.incident_id:
@@ -1761,10 +1838,10 @@ def validate_and_resolve_existing(
     if proposal.source_snapshot.snapshot_id != srow.snapshot_id:
         raise StoreError("embedded proposal snapshot id != source row snapshot id")
 
-    # 13a. R3.2-C — bind the validated proposal to the expected incident scope of THIS request.
+    # 14a. R3.2-C — bind the validated proposal to the expected incident scope of THIS request.
     #      A scope-correct idempotency record can still link to a fully valid proposal/snapshot
-    #      chain that belongs to a DIFFERENT incident: steps 11-13 would pass because the
-    #      proposal and the snapshot agree with each other. The persisted-integrity binding is
+    #      chain that belongs to a DIFFERENT incident: the preceding A–F chain gates and the
+    #      cross-record identity checks would pass because the proposal and the snapshot agree. The persisted-integrity binding is
     #      therefore `proposal.incident_id == expected_scope.resource_scope`, checked BEFORE any
     #      replay audit append and before any replay return. This mismatch is a persisted-
     #      integrity failure: it is never a replay and never a payload conflict, and no
@@ -1775,9 +1852,9 @@ def validate_and_resolve_existing(
             "persisted-integrity failure"
         )
 
-    # 13b. R3.3-A — bind the persisted payload hash to the exact intent inside the linked,
+    # 14b. R3.3-A — bind the persisted payload hash to the exact intent inside the linked,
     #      validated proposal. proposal_sha256 proves the proposal is internally consistent;
-    #      steps 1a-13a prove the row and chain agree with each other; only this check proves
+    #      steps 1a–14a prove the row and chain agree with each other; only this check proves
     #      that the row's payload hash describes THIS proposal's intent.
     #      Exact pinned signature: no contract_version argument (derived from the model), no
     #      partial dict, no reconstructed field subset, and no raw key in this payload hash.
@@ -1791,8 +1868,8 @@ def validate_and_resolve_existing(
             "persisted-integrity failure"
         )
 
-    # 14. R3.3-A — only now may the incoming request be classified. `bound_payload_sha256`
-    #     equals `record.request_payload_sha256` (13b), and the incoming value was computed by
+    # 15. R3.3-A — only now may the incoming request be classified. `bound_payload_sha256`
+    #     equals `record.request_payload_sha256` (14b), and the incoming value was computed by
     #     the coordinator with the same helper from the validated request intent (Section 6.1).
     #     A different incoming payload is the documented ordinary conflict, never a replay, and
     #     never returns the existing proposal id in a success shape.
@@ -1800,15 +1877,15 @@ def validate_and_resolve_existing(
         append_audit(connection, "request_idempotency_conflict", actor, now, looked_up_key_sha256)
         return IdempotencyConflictResult()
 
-    # 15. Do NOT compare the historical snapshot's incident version/status to the incident's
+    # 16. Do NOT compare the historical snapshot's incident version/status to the incident's
     # current version/status. That is a creation-time freshness check only and must not
     # invalidate a historically sound stored proposal.
 
-    # 16. Validation passed: append exactly one replay event (FK parent now exists) and return.
+    # 17. Validation passed: append exactly one replay event (FK parent now exists) and return.
     #     R3.1-B response_reference boundary: the contract type is BoundedText only — no URI,
     #     URL, or proposal-ID encoding is defined by the pinned contract. It was validated by the
     #     RequestIdempotencyRecord field constraints and the linked resource is proven to be this
-    #     exact validated proposal (steps 13-15). Return the EXACT persisted value unchanged:
+    #     exact validated proposal (steps 14–16). Return the EXACT persisted value unchanged:
     #     do not parse it as a proposal ID, do not require it to contain one, and do not rewrite
     #     or normalize it into an invented scheme.
     append_audit(connection, "request_idempotency_replay", actor, now, looked_up_key_sha256)
@@ -1848,9 +1925,9 @@ Do not invent a URI scheme, do not parse the value as a proposal ID, and do not 
 
 
 
-- Fast pre-check hit → re-enter a bounded write transaction, re-read/revalidate under `BEGIN IMMEDIATE`, bind the row to this request (key digest, `expected_scope`, linked resource type — R3.1-B) before any classification, then validate the persisted idempotency → proposal → snapshot chain in full: proposal body/hash/projections, R3.3-B(A) exact stored-body hashes, (B) persisted format versions against the reference, (C) original Phase 0.25–0.27 digest recomputation against both the columns and the reference, (D) every reference field, and only then (E) the aggregate envelope; require the validated proposal's `incident_id` to equal `expected_scope.resource_scope` (R3.2-C), then require `record.request_payload_sha256 == canonical_contract_sha256(validated_proposal.intent, record_type="request-payload")` (R3.3-A), and only after that classify the incoming payload as replay or conflict and append exactly one event before commit. No source reconstruction occurs on a known replay. The unlocked fast lookup is never the authority; the locked re-read repeats every check.
+- Fast pre-check hit → re-enter a bounded write transaction, re-read/revalidate under `BEGIN IMMEDIATE`, bind the row to this request (key digest, `expected_scope`, linked resource type — R3.1-B) before any classification, then validate the persisted idempotency → proposal → snapshot chain in full: proposal body/hash/projections, R3.3-B(A) exact stored-body hashes, (B) persisted format versions against the reference, (C) original Phase 0.25–0.27 digest recomputation against both the columns and the reference, (D) the R3.4-A semantic body-to-snapshot identity and captured-metadata bindings, (E) every reference field, and only then (F) the aggregate envelope; require the validated proposal's `incident_id` to equal `expected_scope.resource_scope` (R3.2-C), then require `record.request_payload_sha256 == canonical_contract_sha256(validated_proposal.intent, record_type="request-payload")` (R3.3-A), and only after that classify the incoming payload as replay or conflict and append exactly one event before commit. No source reconstruction occurs on a known replay. The unlocked fast lookup is never the authority; the locked re-read repeats every check.
 
-- Persisted-integrity failure → no replay event, no conflict event, no success-shaped result. A failed R3.3-A payload/proposal binding, a failed R3.3-B body-hash, version, legacy-digest, reference, or envelope check, or any earlier binding failure raises the bounded `StoreError` and rolls the transaction back. An inner-payload mismatch is therefore an ordinary conflict **only** when the stored row and its linked chain are themselves intact.
+- Persisted-integrity failure → no replay event, no conflict event, no success-shaped result. A failed R3.3-A payload/proposal binding, a failed R3.3-B body-hash, version, legacy-digest, reference, or envelope check, a failed R3.4-A body-to-row identity, captured-metadata, or supported-version check, or any earlier binding failure raises the bounded `StoreError` and rolls the transaction back. An inner-payload mismatch is therefore an ordinary conflict **only** when the stored row and its linked chain are themselves intact.
 
 - Race path (another request won) → append matching replay/conflict event inside the already-open transaction; never a nested `_write()`.
 
@@ -1874,7 +1951,7 @@ Do not invent a URI scheme, do not parse the value as a proposal ID, and do not 
 
 - Same scope/key/payload replays the original proposal even if source state changed; no duplicate snapshot/proposal/row.
 
-- Same scope/key/different payload → stable conflict; no existing proposal ID in a success-shaped return. This classification is available only after the R3.3-A record-to-proposal payload binding and the R3.3-B stored-source checks pass; a corrupt row or chain fails closed instead.
+- Same scope/key/different payload → stable conflict; no existing proposal ID in a success-shaped return. This classification is available only after the R3.3-A record-to-proposal payload binding and the complete A–F stored-source checks, including the R3.4-A semantic bindings, pass; a corrupt row or chain fails closed instead.
 
 - Different scope → different key hash (`s1` ≠ `s2`); key hash independent of payload hash.
 
@@ -1891,6 +1968,8 @@ Do not invent a URI scheme, do not parse the value as a proposal ID, and do not 
 - **Payload/proposal binding (R3.3-A):** an ACTIVE record is replay-eligible only when `record.request_payload_sha256 == canonical_contract_sha256(validated_proposal.intent, record_type="request-payload")`. The recomputation uses the fully validated intent, the exact pinned helper signature, and no extra arguments. A mismatch fails closed with no replay event and no conflict event, and no incoming payload is compared before this binding passes.
 
 - **Snapshot projection integrity (R3.3-B):** replay is permitted only after all three persisted `*_body_sha256` values equal `hashlib.sha256(<exact stored TEXT>.encode("utf-8")).hexdigest()`, all three persisted format-version columns equal the corresponding `SourceSnapshotReference.digests` fields, all three legacy digests were recomputed with their original Phase 0.25/0.26/0.27 semantics and match both the columns and the reference, every reference field matches its stored row, and only then the aggregate envelope matches. No literal version is injected, no body is reserialized for the additive check, and no aggregate pass substitutes for a component check.
+
+- **Source-body identity binding (R3.4-A):** replay is permitted only after the three validated bodies also agree with the persisted snapshot row: every embedded `incident_id` equals `srow.incident_id`; `evidence.incident.version` and `evidence.incident.status` equal the captured `srow.incident_version`/`srow.incident_status`; every embedded format version equals its persisted column and the pinned supported constant (`EVIDENCE_FORMAT_VERSION`, `INVESTIGATION_FORMAT_VERSION`, `REMEDIATION_PLAN_FORMAT_VERSION`); and the investigation→evidence and plan→evidence/investigation digest cross-links hold. These comparisons use the persisted capture only — never the incident's current version/status, and never a fresh `incidents` read. A re-sealed body set belonging to another incident fails closed with no replay and no conflict.
 
 - **Blocked-event FK parent (R3.1-C):** the blocked event's `incident_id` is derived from an `incidents` re-query executed inside the same transaction that inserts the event; no existence fact observed in an earlier transaction is reused.
 
@@ -2900,6 +2979,30 @@ These are future acceptance-test specifications only. **No product tests were ru
 128. **R3.3-B7 — fully valid snapshot.** Setup: valid bodies, all three body-hash projections, all three format versions, all three legacy digests, the complete reference projection, and the aggregate envelope. Operation: replay. Expected: successful `ProposalReplayResult` with exactly one replay event.
 129. **R3.3-B8 — exact TEXT hashing without serializer changes.** Setup: store bodies whose canonical JSON contains non-ASCII characters and no insignificant whitespace. Operation: replay. Expected: each additive body hash equals `hashlib.sha256(<exact retrieved str>.encode("utf-8")).hexdigest()`; the Phase 0.25/0.26/0.27 serializers and digests are unchanged, and no ARES-CANONICAL-JSON-V1 substitution occurs.
 
+### Round 3.4 source-body identity binding (FUTURE SPECIFICATION — NOT RUN)
+
+**These are architecture specifications only. They are NOT RUN in this documentation task.** Every negative scenario below assumes an attacker who can rewrite the stored bodies and then recompute every hash and digest link the design permits: the Phase 0.25 evidence digest, the Phase 0.26 investigation digest, the Phase 0.27 plan digest, both body cross-links, all three additive `*_body_sha256` columns, the persisted digest/version projections, the proposal reference fields it can rewrite, and the aggregate `source_snapshot_sha256`. Without that re-sealing the scenario merely reproduces R3.3-B and would not test R3.4-A. The persisted `source_snapshots.incident_id` and the proposal's incident identity stay bound to the original incident.
+
+130. **R3.4-A1 — evidence incident ID mismatch, fully re-sealed.** Setup: a valid snapshot, proposal, and ACTIVE idempotency record. Tamper: change `evidence.incident.incident_id` to a different incident; recompute `evidence_sha256` with the pinned Phase 0.25 helper, the investigation body's `evidence_sha256` and `investigation_sha256`, the plan body's `evidence_sha256`, `investigation_sha256`, and `remediation_plan_sha256`, all three `*_body_sha256` columns, every digest projection, and the aggregate envelope, so stages A, B, C, E, and F pass. Operation: replay the original intent. Expected: stage D rejects the evidence body's incident ID against `srow.incident_id`; bounded `StoreError`; no `request_idempotency_replay`; no `request_idempotency_conflict`; no success-shaped result; transaction rolled back; no source reconstruction and no current-incident lookup.
+
+131. **R3.4-A2 — investigation incident ID mismatch, fully re-sealed.** Setup: a valid snapshot set. Tamper: change `InvestigationReport.incident_id` to a different incident; recompute its `investigation_sha256`, update the plan's `investigation_sha256`, recompute the plan digest, all enclosing additive hashes, and the aggregate. Operation: replay. Expected: stage D rejects the investigation body's `incident_id` against `srow.incident_id`; bounded `StoreError`; no replay event; no conflict event; no success-shaped result; rollback; no source reconstruction or current-incident lookup.
+
+132. **R3.4-A3 — remediation-plan incident ID mismatch, fully re-sealed.** Setup: a valid snapshot set. Tamper: change `RemediationPlan.incident_id` to a different incident; recompute `remediation_plan_sha256`, its additive body hash, and the aggregate envelope. Operation: replay. Expected: stage D rejects the plan body's `incident_id` against `srow.incident_id`; bounded `StoreError`; no replay event; no conflict event; no success-shaped result; rollback; no source reconstruction or current-incident lookup.
+
+133. **R3.4-A4 — evidence captured version mismatch, fully re-sealed.** Setup: a valid snapshot set. Tamper: change `evidence.incident.version` while leaving `srow.incident_version` unchanged; recompute the evidence digest, both downstream bodies' digest cross-links, the plan digest, the additive hashes, and the aggregate. Operation: replay. Expected: stage D rejects the captured version against `srow.incident_version`; the current `incidents.version` is never consulted; bounded `StoreError`; no replay event; no conflict event; no success-shaped result; rollback.
+
+134. **R3.4-A5 — evidence captured status mismatch, fully re-sealed.** Setup: a valid snapshot set. Tamper: change `evidence.incident.status` while leaving `srow.incident_status` unchanged; recompute all dependent digests, additive hashes, and the aggregate. Operation: replay. Expected: stage D rejects the captured status by exact string equality against `srow.incident_status`; the current `incidents.status` is never consulted; bounded `StoreError`; no replay event; no conflict event; no success-shaped result; rollback.
+
+135. **R3.4-A6 — evidence embedded format version mismatch, fully re-sealed.** Setup: a valid snapshot set with persisted `evidence_format_version = 1`. Tamper: set only `evidence.evidence_format_version = 2`, recompute the evidence digest and all enclosing hashes and projections so the body is self-consistent and A/B/C pass. Operation: replay. Expected: stage D rejects the evidence body's version against the persisted column/`EVIDENCE_FORMAT_VERSION`; bounded `StoreError`; no replay event; no conflict event; no success-shaped result; rollback.
+
+136. **R3.4-A7 — unsupported evidence format version, consistent body/row/reference.** Setup: build the projection and body so the evidence body, the persisted row, and the proposal reference all declare an unsupported evidence version (for example `2`), with a valid-looking recomputed hash chain. Note: Section 5.1's DDL `CHECK (evidence_format_version = 1)` normally makes such a row unrepresentable by a DDL-validated insert; the test therefore exercises the read validator on a constructed `PersistedSourceSnapshotRow` and separately asserts the DDL rejects the insert. Operation: replay. Expected: fail closed before any replay even though body, row, and reference agree — by D's `EVIDENCE_FORMAT_VERSION` check, or by an earlier pinned Phase 0.26 version validator if it rejects first; bounded `StoreError`; no replay event; no conflict event; no success-shaped result; rollback. No schema change is requested or permitted by this test.
+
+137. **R3.4-A8 — investigation/plan version cross-binding, internally hash-consistent.** Setup: a valid snapshot set. Tamper: alter `investigation.investigation_format_version` (or the plan's equivalent) to a value that disagrees with the persisted version bundle, recomputing the affected digests and hashes so the body set is internally consistent. Operation: replay. Expected: fail closed at the earliest applicable gate — C's pinned `_validate_investigation` rejects an unsupported investigation version, and the plan model's `Literal[1]` fields reject an unsupported plan version at parse; the specification also exercises `validate_source_body_bindings` directly to prove D independently rejects the same disagreement when C/parse do not examine it. In every variant: bounded `StoreError`; no replay event; no conflict event; no success-shaped result; rollback.
+
+138. **R3.4-A9 — valid historical replay after live incident mutation.** Setup: a fully valid, correctly bound snapshot set (bodies, versions, cross-links, projections, reference, aggregate, proposal). After capture, mutate the live incident's current version/status and its current evidence. Operation: replay the identical intent. Expected: `ProposalReplayResult` with exactly one `request_idempotency_replay` event and the exact persisted `response_reference`; no freshness comparison against current incident state; no `incidents` query and no source reconstruction on the replay path. Positive scenario: this test asserts success, not a failure.
+
+139. **R3.4-A10 — fully valid end-to-end snapshot binding.** Setup: a valid source row, evidence body, investigation body, plan body, all embedded identities and versions, both digest cross-links, the complete reference projection, the aggregate envelope, and the linked proposal/idempotency record. Operation: replay the identical intent. Expected: all stages A–F pass; exactly one `request_idempotency_replay` event; `ProposalReplayResult` carrying the original `proposal_id` and the exact persisted `response_reference`; no conflict event and no second snapshot/proposal.
+
 
 
 Non-goals asserted by test design (future): no new proposal/approval/execute/run/cancel/recovery/reconciliation HTTP routes; no operation adapter, executable registry entry, or real-world mutation path (`REGISTERED_OPERATIONS` stays empty in the relevant phase).
@@ -2932,7 +3035,11 @@ Non-goals asserted by test design (future): no new proposal/approval/execute/run
 
 
 
-5. **Source body format drift**: If the original Phase 0.25–0.27 serialization helpers are modified in a future phase, the stored bodies and their digests may become inconsistent. The format version fields (`evidence_format_version`, etc.) provide some protection, but the application must ensure backward compatibility. As of R3.3-B the replay path detects this class of drift: each stored body is re-validated with its pinned phase contract and re-digested with its original phase helper, and a changed helper produces a persisted-integrity failure instead of a silent replay. That detection is only as good as the pinned helpers being retained unchanged; three of the four reusable functions (`remediation_planning._validate_investigation`, `remediation_planning._sha256`, and the `_sha256`-style canonical encoding it shares with `investigation._investigation_sha256`) are private/internal today, so a future refactor could move them. Moving or renaming them is safe only while their byte-for-byte canonical encoding and hash exclusions are preserved; replacement by a different serializer is a Phase 0.25–0.27 semantic change and out of scope for Phase 0.28.2.
+5. **Source body format drift**: If the original Phase 0.25–0.27 serialization helpers are modified in a future phase, the stored bodies and their digests may become inconsistent. The format version fields (`evidence_format_version`, etc.) provide some protection, but the application must ensure backward compatibility. As of R3.3-B the replay path detects this class of drift: each stored body is re-validated with its pinned phase contract and re-digested with its original phase helper, and a changed helper produces a persisted-integrity failure instead of a silent replay. That detection is only as good as the pinned helpers being retained unchanged; three of the four reusable functions (`remediation_planning._validate_investigation`, `remediation_planning._sha256`, and the `_sha256`-style canonical encoding it shares with `investigation._investigation_sha256`) are private/internal today, so a future refactor could move them. Moving or renaming them is safe only while their byte-for-byte canonical encoding and hash exclusions are preserved; replacement by a different serializer is a Phase 0.25–0.27 semantic change and out of scope for Phase 0.28.2. R3.4-A does not change this risk: it adds identity binding, not serializer portability.
+
+
+
+6. **Semantically re-sealed source bodies (R3.4-A scope)**: before Round 3.4, a stored body belonging to a different incident could pass every check if its author recomputed that body's digest, the downstream digest cross-links, the additive body hashes, the version projections, the proposal reference fields, and the aggregate envelope. Every hash was internally consistent, so the record replayed successfully even though the bodies no longer described the captured incident. R3.4-A closes that class on the replay path by binding every embedded incident ID, the evidence captured version/status, and every embedded format version to the persisted snapshot row and the pinned supported constants. Two limits remain and are not converted into a pass: the check is an integrity check over data the application already stores, so an actor able to rewrite the database and the pinned constants could still forge a consistent record; and it depends on the supported-version constants being extended deliberately if a future phase bumps a source format version, rather than coercing or silently accepting older bodies.
 
 
 
@@ -3054,9 +3161,17 @@ Non-goals asserted by test design (future): no new proposal/approval/execute/run
 
 - ✅ Each stored body is re-validated against its original Phase 0.25/0.26/0.27 contract and re-digested with that phase's pinned helper, then compared with both the persisted column and the proposal reference; private-helper reuse is stated explicitly (R3.3-B)
 
-- ✅ Every `SourceSnapshotReference` field is compared with its stored row, and the aggregate envelope is recomputed only after the component checks pass (R3.3-B)
+- ✅ Every `SourceSnapshotReference` field is compared with its stored row (E), and the aggregate envelope is recomputed last (F) only after A–E pass (R3.3-B)
 
-- ✅ A persisted-integrity failure appends neither `request_idempotency_replay` nor `request_idempotency_conflict` and is never downgraded to a conflict or replay (R3.3-A/R3.3-B)
+- ✅ Every validated source body is bound to the persisted snapshot row's incident identity and captured metadata: all three embedded `incident_id`s, `evidence.incident.version`/`incident.status`, and every embedded format version (R3.4-A D)
+
+- ✅ Each embedded format version is additionally checked against the pinned supported constant, so bodies, row, and reference that consistently declare an unsupported version still fail closed (R3.4-A)
+
+- ✅ The semantic binding compares the persisted capture only — no current `incidents` query, no current-evidence read, and no source reconstruction on the historical replay path (R3.4-A)
+
+- ✅ A hash remains an integrity checksum, not authentication: R3.4-A claims no provenance or authenticity proof (R3.4-A)
+
+- ✅ A persisted-integrity failure appends neither `request_idempotency_replay` nor `request_idempotency_conflict` and is never downgraded to a conflict or replay (R3.3-A/R3.3-B/R3.4-A)
 
 - ✅ Every §7.6 helper/type has an explicit contract, including `application_tables`, `parse_create_index_sql`, `quote_identifier`, `IndexDefinition`, `SchemaObject`, and `ForeignKeyViolation` (R3.2-D)
 
@@ -3148,7 +3263,11 @@ Before committing the revised Markdown, perform a self-audit against this checkl
 
 - [ ] The replay source query selects all 19 `source_snapshots` columns by name in DDL order through a named projection type; no column is omitted and no positional index is used (R3.3-B).
 
-- [ ] All three additive body hashes are compared with their persisted columns over the exact retrieved TEXT (R3.3-B A); all three format versions are read and compared with the proposal reference (R3.3-B B); all three legacy digests are recomputed with their pinned phase semantics and compared with both the columns and the reference (R3.3-B C); every reference field is compared with its row (R3.3-B D); the aggregate envelope is computed last (R3.3-B E).
+- [ ] All three additive body hashes are compared with their persisted columns over the exact retrieved TEXT (R3.3-B A); all three format versions are read and compared with the proposal reference (R3.3-B B); all three legacy digests are recomputed with their pinned phase semantics and compared with both the columns and the reference (R3.3-B C); every reference field is compared with its row (R3.3-B E); the aggregate envelope is computed last (R3.3-B F).
+
+- [ ] The validated bodies are bound to the persisted row before the reference comparison: every embedded `incident_id`, `evidence.incident.version` and `incident.status` against the captured row values, every embedded format version against its persisted column and the pinned supported constant, and the investigation/plan digest cross-links (R3.4-A D).
+
+- [ ] No historical replay path queries the mutable `incidents` row or reconstructs current source state to satisfy the semantic binding (R3.4-A).
 
 - [ ] A persisted-integrity failure produces no replay event and no conflict event and is never returned as a conflict result (R3.3-A/R3.3-B).
 
@@ -3299,6 +3418,12 @@ After the document passes Section 11:
   - Django 5.2.18 SQLite introspection, documenting the three-column `index_list` shape on older SQLite and the five-column shape from 3.8.9 onward: <https://fossies.org/linux/www/django-5.2.18.tar.gz/django-5.2.18/django/db/backends/sqlite3/introspection.py>
 
   - Python 3.10 `sqlite3` documentation, SQLite **3.7.15** minimum (same reference as above): <https://docs.python.org/3.10/library/sqlite3.html>
+
+- **Pinned Phase 0.25–0.27 identity, captured-metadata, and version anchors used by R3.4-A** — all verified at pinned main `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`; they establish model facts only and approve no design change:
+
+  - `services/incident_service/schemas.py` (blob `107e68fd81d30bdab2ad21a24d678b14dfc9257f`) — `IncidentStatus = Literal["OPEN", "INVESTIGATING", "ESCALATED", "RESOLVED"]` at line 34; `EVIDENCE_FORMAT_VERSION = 1` at line 53; `EvidenceIncident` (lines 379–394) with `status: IncidentStatus` at line 389 and `version: int` at line 394; `IncidentEvidenceBody` (lines 538–548) with `evidence_format_version: int` at line 541; `IncidentEvidenceSnapshot` (lines 551–558); `INVESTIGATION_FORMAT_VERSION = 1` at line 565; `InvestigationReport` (lines 675–693) with `investigation_format_version: int` at 684, `evidence_format_version: int` at 686, and `investigation_sha256: str | None = None` at 693; `REMEDIATION_PLAN_FORMAT_VERSION = 1` at line 699; `RemediationPlan` (lines 724–752) with `remediation_plan_format_version: Literal[1]` at 727, `evidence_format_version: Literal[1]` at 729, and `investigation_format_version: Literal[1]` at 731. (The earlier `RemediationPlan` citation of 734–752 is corrected to the verified class range 724–752; `_validate_investigation` is verified at 129–164.)
+
+  - `services/incident_service/main.py` (blob `d32bfd97e568500b3731039f185adcf9faee6f4f`) — `canonical_evidence_json(body)` at 718 (strips `evidence_sha256`, then sorted compact UTF-8 JSON with `ensure_ascii=False`), `evidence_sha256(body)` at 730, and the creation call at 1014. `services/incident_service/investigation.py` (blob `833390d697f381bca171674e031ec889d1c3c834`) — `investigate(snapshot)` at 820 rejects an unsupported evidence version before interpretation, builds `report_body` with `incident_id=snapshot.incident.incident_id` at 938–948, and computes `investigation_hash` at 951. `services/incident_service/remediation_planning.py` (blob `9361bf09e2eba912612093f195d682e8e19336a5`) — `_validate_investigation` at 129–164, `plan_remediation` at 256, plan `body` at 387–402 copying the report's `incident_id` and version/digest fields, `plan_hash = _sha256(body)` at 403.
 
 - **Pinned Phase 0.25–0.27 digest helpers used by R3.3-B** — all quoted at pinned main `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`; these establish helper semantics only and approve no design change:
 
