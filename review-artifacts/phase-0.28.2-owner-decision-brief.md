@@ -10,7 +10,7 @@ authorize implementation. Each decision was made and recorded separately.
 
 - Product source: main `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`.
 - Architecture addendum: `review-artifacts/phase-0.28.2-architecture-decisions.md`
-  (baseline `476286544d664cef4b9ec250015796c41c3b3cd1`), Owner Decision Register
+  (baseline `abb611042bccb89b12b532609b03eac1b41153f0`), Owner Decision Register
   lines 19–33 (now recording the same four owner selections; OD-1/OD-4
   explicitly separate, line 33).
 
@@ -91,7 +91,7 @@ of scope for this decision and must not be inferred from options (A)–(C).
 
 **Evidence.** `store.py:49-127` (current four tables, no versioning),
 `store.py:288-350`; addendum §3.8 lines 439–543, §7.5 lines 2094–2120 at
-`4762865…`. External: [SQLite PRAGMA `user_version`](https://www.sqlite.org/pragma.html#pragma_user_version);
+`abb6110…`. External: [SQLite PRAGMA `user_version`](https://www.sqlite.org/pragma.html#pragma_user_version);
 [SQLite transactions](https://www.sqlite.org/lang_transaction.html).
 
 **Owner choice — OD-1: OWNER-APPROVED — RECORDED (Option A).** `PRAGMA
@@ -195,7 +195,7 @@ implementation is included in this phase.
 
 **Evidence.** `execution_contracts.py:14-16, 174, 524-559, 1821-1826`;
 `execution_capabilities.py:1-5, 62-81`;
-`test_execution_capabilities.py:30-35, 62-67`; addendum at `4762865…` lines
+`test_execution_capabilities.py:30-35, 62-67`; addendum at `abb6110…` lines
 25, 1431–1439, 1464–1484. External: [OWASP Authorization Cheat
 Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html)
 (server-side enforcement, never client-side); [NIST SP
@@ -305,7 +305,7 @@ treatment.** At pinned main no ledger exists (`store.py:49-127` declares the
 only four tables).
 
 **Evidence.** `store.py:49-127` at main `37e4dbd…`; addendum lines 23, 29, 33
-at `4762865…`.
+at `abb6110…`.
 
 **Owner choice — OD-4: OWNER-APPROVED — RECORDED (Option A).** No separate
 migration-ledger table. **B-authoritative and B-audit-only rejected.**

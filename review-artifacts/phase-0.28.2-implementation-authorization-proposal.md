@@ -97,7 +97,7 @@ No evidence, test result, or trust mechanism is invented.
   2026-12-12) — resolved-version compatibility must be re-verified for
   any chosen floor. This is **Owner Choice 6** (§3), separate from the
   SQLite minimum (Choice 2); no runtime file is changed by this proposal.
-- **[Design requirement]** Addendum §8 items 1–139 are future acceptance
+- **[Design requirement]** Addendum §8 items 1–143 are future acceptance
   specifications. **None have been run.** No DDL has been executed and no
   database migrated for Phase 0.28.2. Addendum §10 ticks record design
   review, not executed tests (see §7 below).
@@ -127,7 +127,7 @@ No evidence, test result, or trust mechanism is invented.
    trusted `actor_id`, B0 existence probe + locked re-read, creation
    freshness inside the write transaction, blocked-event transaction only
    after confirmed rollback, exactly-one audit event per outcome class.
-6. **Acceptance suite** implementing §8 items 1–139 as future tests
+6. **Acceptance suite** implementing §8 items 1–143 as future tests
    (NOT RUN at proposal time), plus the additions in §6 below.
 
 ### 2.2 Explicit non-goals (unchanged; require separate design + authorization)
@@ -556,7 +556,7 @@ authorization; not applied by this proposal or this task):
   envelope, proposal canonical-body rule, audit projections/triggers
   (items 12–30, 42–46, 62–64). Gate: independent review.
 - **Phase 3 — Coordinator (internal-only):** §6 flow incl. replay binding,
-  blocked path, busy classification (items 31–61, 90–105, 117–139).
+  blocked path, busy classification (items 31–61, 90–105, 117–143).
   Gate: independent review + full §8 suite green.
 - **Phase 4 — (only if Choice 1-B selected, after its trust-mechanism
   prerequisite)** producer/`test_identity`/production-expiry safeguards
@@ -630,10 +630,11 @@ authorization; not applied by this proposal or this task):
 
 Authorization, if granted, is conditional on the implementation demonstrating:
 
-1. **§8 items 1–139 executed and passing**, grouped: migration (1–11,
+1. **§8 items 1–143 executed and passing**, grouped: migration (1–11,
    65–78), snapshot hashes/envelope (12–18, 122–129), DDL/audit
    (19–30, 62–64), idempotency core (31–41, 47–52), trusted scope
-   (49–52), blocked path (53–61, 96–101), replay scope/payload bindings
+   (49–52), blocked path (53–61, 96–101), coordinator SQLite error-handling
+   coverage (140–143), replay scope/payload bindings
    (90–95, 102–105, 112–121), compatibility/fallbacks (79–92, 106–116),
    stage-D identity binding incl. A7a-1…3 / A7b / A7c / A8a / A8b /
    A8c-1…5 split-by-boundary cases and A9/A10 positive paths (130–139).

@@ -1514,165 +1514,220 @@ def handle_idempotent_request(
     key_sha256 = request_idempotency_key_sha256(raw_key=raw_key, scope=scope)
     request_payload_sha256 = canonical_contract_sha256(intent, record_type="request-payload")
 
-    # ---- B0 — Bounded read-only existence probe (do NOT open a long-lived transaction) ----
-    # R3.2-A — B0 needs one fact only: does a row for this key exist? It therefore selects the
-    # constant 1 from the declared DDL table and names no other column. It never selects,
-    # caches, or trusts the scope (or any other column) outside the write lock: every persisted
-    # value is read exactly once, under BEGIN IMMEDIATE, through query_idempotency_record(...).
-    # A fast hit never reconstructs current source data; a fast miss does.
+    # ---- Outer SQLite error-handling structure (M1, normative) ----
+    # ONE outer `try` — inside the single coordinator-connection `with` below — encloses
+    # the COMPLETE database lifecycle: the B0 probe, the B1 scope check, the creation
+    # transaction (BEGIN IMMEDIATE, body, COMMIT), rollback confirmation after a
+    # freshness rejection, and the separate blocked-event transaction (BEGIN IMMEDIATE,
+    # body, COMMIT). Its `except sqlite3.OperationalError` is therefore NOT a sibling of
+    # the creation `try`: a sibling handler can never catch failures raised inside the
+    # `except _CreationFreshnessFailure` handler (the blocked-event transaction) or B0
+    # failures raised before that `try` existed. The handler must run INSIDE the
+    # `with self._connect()` block, while the connection is still open, so it can inspect
+    # `connection.in_transaction`; on discard paths the connection is closed by the
+    # `with` exit and never reused. Classification is the shared §7.4 rule: primary
+    # `errorcode & 0xFF` == 5 (SQLITE_BUSY) / 6 (SQLITE_LOCKED) / otherwise generic
+    # `StoreError`; missing Python 3.11+ error metadata falls through to the generic
+    # branch and is never guessed from exception type or message text.
     with self._connect() as connection:
-        fast_row = connection.execute(
-            "SELECT 1 FROM request_idempotency WHERE idempotency_key_sha256 = :k",
-            {"k": key_sha256},
-        ).fetchone()
-    fast_hit = fast_row is not None
-
-    # ---- B1 — Reconstruct the source bundle only when the fast lookup misses ----
-    # R3-A: a known replay must NOT reconstruct today's evidence. Reconstruct only on the
-    # creation path, outside the write lock, preserving original Phase 0.25–0.27 serializers
-    # and digests. Bind the resolved incident identifier.
-    source_bundle = None
-    if not fast_hit:
-        source_bundle = reconstruct_source_chain(intent)  # outside the write lock
-        if source_bundle.incident_id != resolved_incident_id:
-            raise StoreError("resolved incident id does not match reconstructed source bundle")
-
-    # ---- Single write transaction owner ----
-    with self._connect() as connection:
-        # The blocked-event transaction is only attempted after a confirmed rollback (R3-C/R3-F).
         try:
-            with self._write(connection):  # sole BEGIN IMMEDIATE owner (store.py:311); never nested
-                # B1-3 — Re-read the idempotency row under the write lock (race resolution).
-                existing = query_idempotency_record(connection, key_sha256)
+            # ---- B0 — Bounded read-only existence probe (do NOT open a long-lived transaction) ----
+            # R3.2-A — B0 needs one fact only: does a row for this key exist? It therefore selects the
+            # constant 1 from the declared DDL table and names no other column. It never selects,
+            # caches, or trusts the scope (or any other column) outside the write lock: every persisted
+            # value is read exactly once, under BEGIN IMMEDIATE, through query_idempotency_record(...).
+            # A fast hit never reconstructs current source data; a fast miss does. On this
+            # autocommit connection (`isolation_level=None`) the bare SELECT opens no
+            # transaction (`connection.in_transaction` stays False), so a B0
+            # OperationalError reaches the outer handler with nothing to roll back.
+            fast_row = connection.execute(
+                "SELECT 1 FROM request_idempotency WHERE idempotency_key_sha256 = :k",
+                {"k": key_sha256},
+            ).fetchone()
+            fast_hit = fast_row is not None
 
-                if existing is not None:
-                    # A fast miss followed by a locked present row is a concurrent winner:
-                    # take the validated replay/conflict path, never continue to creation.
-                    return validate_and_resolve_existing(
-                        connection, existing, key_sha256, expected_scope,
-                        request_payload_sha256, actor, now
-                    )  # ProposalReplayResult | IdempotencyConflictResult
+            # ---- B1 — Reconstruct the source bundle only when the fast lookup misses ----
+            # R3-A: a known replay must NOT reconstruct today's evidence. Reconstruct only on the
+            # creation path, outside the write lock, preserving original Phase 0.25–0.27 serializers
+            # and digests. Bind the resolved incident identifier.
+            source_bundle = None
+            if not fast_hit:
+                source_bundle = reconstruct_source_chain(intent)  # outside the write lock
+                if source_bundle.incident_id != resolved_incident_id:
+                    raise StoreError("resolved incident id does not match reconstructed source bundle")
 
-                if fast_hit and existing is None:
-                    # A fast hit followed by a missing locked row violates the retention
-                    # invariant. Phase 0.28.2 defines no GC and no deletion path; fail closed
-                    # and never turn the vanished historical key into a new create.
+            # ---- Single write transaction owner ----
+
+            # The blocked-event transaction is only attempted after a confirmed rollback (R3-C/R3-F).
+            try:
+                with self._write(connection):  # sole BEGIN IMMEDIATE owner (store.py:311); never nested
+                    # B1-3 — Re-read the idempotency row under the write lock (race resolution).
+                    existing = query_idempotency_record(connection, key_sha256)
+
+                    if existing is not None:
+                        # A fast miss followed by a locked present row is a concurrent winner:
+                        # take the validated replay/conflict path, never continue to creation.
+                        return validate_and_resolve_existing(
+                            connection, existing, key_sha256, expected_scope,
+                            request_payload_sha256, actor, now
+                        )  # ProposalReplayResult | IdempotencyConflictResult
+
+                    if fast_hit and existing is None:
+                        # A fast hit followed by a missing locked row violates the retention
+                        # invariant. Phase 0.28.2 defines no GC and no deletion path; fail closed
+                        # and never turn the vanished historical key into a new create.
+                        raise StoreError(
+                            "persisted idempotency record vanished under lock; retention invariant violated"
+                        )
+
+                    # B1-4 — Creation freshness: re-read the incident's current material state
+                    # inside the write transaction and compare to the captured snapshot.
+                    incident_row = connection.execute(
+                        "SELECT incident_id, version, status FROM incidents WHERE incident_id = :iid",
+                        {"iid": resolved_incident_id},
+                    ).fetchone()
+                    if incident_row is None:
+                        raise _CreationFreshnessFailure(
+                            reason="incident_missing",
+                            incident_id=resolved_incident_id,
+                        )
+                    if (incident_row[0] != source_bundle.incident_id
+                            or incident_row[1] != source_bundle.incident_version
+                            or incident_row[2] != source_bundle.incident_status):
+                        raise _CreationFreshnessFailure(
+                            reason="material_state_changed",
+                            incident_id=resolved_incident_id,
+                        )
+
+                    # B1-6 — Fresh state: atomic creation of snapshot, proposal, idempotency row,
+                    # and proposal_created event in this one transaction.
+                    snapshot_id, proposal_id, proposal, response_reference = persist_new_proposal(
+                        connection, source_bundle, intent, actor, now
+                    )
+                    insert_idempotency_record(
+                        connection, key_sha256, scope, request_payload_sha256,
+                        proposal_id, response_reference, now,
+                    )
+                    append_audit(connection, "proposal_created", actor, now, key_sha256, proposal)
+                    return ProposalCreatedResult(proposal_id, response_reference)
+
+            except _CreationFreshnessFailure as freshness:
+                # R3-F: the creation transaction owner must have rolled back and confirmed it
+                # (connection.in_transaction is False) before the blocked event may be written on
+                # this connection. If rollback failed or its status is uncertain, do not reuse the
+                # connection, do not start a second transaction, and do not claim the event exists.
+                # `_rollback_confirmed` returns `(confirmed, rollback_failure)`, retaining any
+                # rollback `OperationalError` in a separate variable before leaving its `except`
+                # block, so neither failure is lost. On the discard path the `StoreError` is
+                # chained `from` the rollback failure (when one occurred) while this handler is
+                # still active, so the freshness sentinel remains accessible as its implicit
+                # `__context__`; both exceptions stay available for internal diagnosis.
+                rollback_confirmed, rollback_failure = _rollback_confirmed(connection)
+                if not rollback_confirmed:
+                    connection.close()
+                    if rollback_failure is not None:
+                        raise StoreError(
+                            "creation transaction rollback could not be confirmed; "
+                            "blocked event not written; transaction outcome uncertain"
+                        ) from rollback_failure
                     raise StoreError(
-                        "persisted idempotency record vanished under lock; retention invariant violated"
+                        "creation transaction rollback could not be confirmed; "
+                        "blocked event not written; transaction outcome uncertain"
+                    ) from freshness
+
+                # R3-C — Separate, independent proposal_blocked transaction AFTER confirmed rollback.
+                # Actor attribution stays mandatory here: `actor` was rejected as unavailable at
+                # coordinator entry, so this path can never write an unattributed blocked event.
+                with self._write(connection):
+                    # R3.1-C — Re-query the incident parent INSIDE this transaction, on the same
+                    # connection and transaction that will insert the event. freshness.incident_id is
+                    # used only as the identifier to look up; the sentinel carries no existence claim.
+                    # The second writer transaction is what makes the check-and-insert atomic, so a
+                    # concurrent delete cannot invalidate the parent in between.
+                    blocked_parent_row = connection.execute(
+                        "SELECT incident_id FROM incidents WHERE incident_id = :iid",
+                        {"iid": freshness.incident_id},
+                    ).fetchone()
+                    # Row present -> its canonical stored incident ID becomes AuditEvent.incident_id.
+                    # Row absent  -> AuditEvent.incident_id = None, and the attempted identifier is
+                    #                kept only as the bounded, non-relational requested_incident_id
+                    #                detail (never as a dangling FK).
+                    audit_incident_id = None if blocked_parent_row is None else blocked_parent_row[0]
+
+                    # Blocked path persists no snapshot/proposal/idempotency rows. FK projections:
+                    # - proposal_id = None           (no proposal row exists)
+                    # - source_snapshot_id = None    (failed-attempt snapshot was never persisted)
+                    # - request_idempotency_key_sha256 = None (no request_idempotency parent row)
+                    # - incident_id = audit_incident_id, i.e. the value derived from the in-transaction
+                    #   re-query above — never freshness.incident_existed, which no longer exists.
+                    # append_audit() seals ONE AuditEvent and derives every SQL projection from that
+                    # same model, so a body/projection pair is never constructed independently. A
+                    # non-secret request-key fingerprint (if wanted) is stored only via a valid
+                    # bounded detail key, never the raw key.
+                    append_audit(
+                        connection,
+                        "proposal_blocked",
+                        actor,
+                        now,
+                        incident_id=audit_incident_id,
+                        proposal_id=None,
+                        source_snapshot_id=None,
+                        request_idempotency_key_sha256=None,
+                        details=(
+                            ("freshness_reason", freshness.reason),
+                            ("requested_incident_id", freshness.incident_id),
+                        ),
                     )
-
-                # B1-4 — Creation freshness: re-read the incident's current material state
-                # inside the write transaction and compare to the captured snapshot.
-                incident_row = connection.execute(
-                    "SELECT incident_id, version, status FROM incidents WHERE incident_id = :iid",
-                    {"iid": resolved_incident_id},
-                ).fetchone()
-                if incident_row is None:
-                    raise _CreationFreshnessFailure(
-                        reason="incident_missing",
-                        incident_id=resolved_incident_id,
-                    )
-                if (incident_row[0] != source_bundle.incident_id
-                        or incident_row[1] != source_bundle.incident_version
-                        or incident_row[2] != source_bundle.incident_status):
-                    raise _CreationFreshnessFailure(
-                        reason="material_state_changed",
-                        incident_id=resolved_incident_id,
-                    )
-
-                # B1-6 — Fresh state: atomic creation of snapshot, proposal, idempotency row,
-                # and proposal_created event in this one transaction.
-                snapshot_id, proposal_id, proposal, response_reference = persist_new_proposal(
-                    connection, source_bundle, intent, actor, now
-                )
-                insert_idempotency_record(
-                    connection, key_sha256, scope, request_payload_sha256,
-                    proposal_id, response_reference, now,
-                )
-                append_audit(connection, "proposal_created", actor, now, key_sha256, proposal)
-                return ProposalCreatedResult(proposal_id, response_reference)
-
-        except _CreationFreshnessFailure as freshness:
-            # R3-F: the creation transaction owner must have rolled back and confirmed it
-            # (connection.in_transaction is False) before the blocked event may be written on
-            # this connection. If rollback failed or its status is uncertain, do not reuse the
-            # connection, do not start a second transaction, and do not claim the event exists.
-            if not _rollback_confirmed(connection):
-                connection.close()
-                raise StoreError(
-                    "creation transaction rollback could not be confirmed; "
-                    "blocked event not written; transaction outcome uncertain"
-                ) from freshness
-
-            # R3-C — Separate, independent proposal_blocked transaction AFTER confirmed rollback.
-            # Actor attribution stays mandatory here: `actor` was rejected as unavailable at
-            # coordinator entry, so this path can never write an unattributed blocked event.
-            with self._write(connection):
-                # R3.1-C — Re-query the incident parent INSIDE this transaction, on the same
-                # connection and transaction that will insert the event. freshness.incident_id is
-                # used only as the identifier to look up; the sentinel carries no existence claim.
-                # The second writer transaction is what makes the check-and-insert atomic, so a
-                # concurrent delete cannot invalidate the parent in between.
-                blocked_parent_row = connection.execute(
-                    "SELECT incident_id FROM incidents WHERE incident_id = :iid",
-                    {"iid": freshness.incident_id},
-                ).fetchone()
-                # Row present -> its canonical stored incident ID becomes AuditEvent.incident_id.
-                # Row absent  -> AuditEvent.incident_id = None, and the attempted identifier is
-                #                kept only as the bounded, non-relational requested_incident_id
-                #                detail (never as a dangling FK).
-                audit_incident_id = None if blocked_parent_row is None else blocked_parent_row[0]
-
-                # Blocked path persists no snapshot/proposal/idempotency rows. FK projections:
-                # - proposal_id = None           (no proposal row exists)
-                # - source_snapshot_id = None    (failed-attempt snapshot was never persisted)
-                # - request_idempotency_key_sha256 = None (no request_idempotency parent row)
-                # - incident_id = audit_incident_id, i.e. the value derived from the in-transaction
-                #   re-query above — never freshness.incident_existed, which no longer exists.
-                # append_audit() seals ONE AuditEvent and derives every SQL projection from that
-                # same model, so a body/projection pair is never constructed independently. A
-                # non-secret request-key fingerprint (if wanted) is stored only via a valid
-                # bounded detail key, never the raw key.
-                append_audit(
-                    connection,
-                    "proposal_blocked",
-                    actor,
-                    now,
-                    incident_id=audit_incident_id,
-                    proposal_id=None,
-                    source_snapshot_id=None,
-                    request_idempotency_key_sha256=None,
-                    details=(
-                        ("freshness_reason", freshness.reason),
-                        ("requested_incident_id", freshness.incident_id),
-                    ),
-                )
-            # Because blocked creation writes no idempotency row, repeated client attempts can
-            # each produce one blocked event. No global exactly-once blocked-event emission is
-            # claimed; achieving that needs persistent idempotency state and owner approval.
-            return ProposalBlockedResult()
+                # Because blocked creation writes no idempotency row, repeated client attempts can
+                # each produce one blocked event. No global exactly-once blocked-event emission is
+                # claimed; achieving that needs persistent idempotency state and owner approval.
+                # Reached ONLY after the `with self._write(connection)` block above exits
+                # without raising — i.e. after its COMMIT succeeded. A blocked INSERT or
+                # COMMIT OperationalError propagates to the OUTER handler instead; this
+                # result is never returned for a failed or uncertain commit.
+                return ProposalBlockedResult()
 
         except sqlite3.OperationalError as exc:
-            # Shared classifier (§7.4). Python 3.10 lacks sqlite_errorcode/sqlite_errorname;
-            # fall through to the generic branch. Never infer BUSY from type or message text.
+            # OUTER handler (M1) — reached from B0, from the creation transaction
+            # (BEGIN IMMEDIATE, body writes, or COMMIT on `with self._write` exit), from
+            # a rollback failure propagated out of `_write` (§6.3 rollback helper), and
+            # from inside the `except _CreationFreshnessFailure` handler (blocked-event
+            # BEGIN / re-query / INSERT, or its COMMIT). Shared classifier (§7.4):
+            # Python 3.10 lacks sqlite_errorcode/sqlite_errorname; fall through to the
+            # generic branch. Never infer BUSY from type or message text.
             primary_code = None
             if hasattr(exc, "sqlite_errorcode") and exc.sqlite_errorcode is not None:
                 primary_code = exc.sqlite_errorcode & 0xFF
             if primary_code == 5:  # SQLITE_BUSY (incl. extended BUSY values)
-                if connection.in_transaction:
-                    connection.execute("ROLLBACK")
-                raise StoreError("idempotent request blocked by database busy/lock contention; timeout exhausted") from exc
+                message = "idempotent request blocked by database busy/lock contention; timeout exhausted"
             elif primary_code == 6:  # SQLITE_LOCKED (incl. extended LOCKED values)
                 # same-connection or shared-cache contention; NOT a busy timeout, not another
                 # independent connection.
-                if connection.in_transaction:
-                    connection.execute("ROLLBACK")
-                raise StoreError("idempotent request blocked by SQLITE_LOCKED (same-connection/shared-cache contention)") from exc
+                message = "idempotent request blocked by SQLITE_LOCKED (same-connection/shared-cache contention)"
             else:
-                if connection.in_transaction:
+                message = "idempotent request failed with an operational storage error"
+            # Roll back ONLY when a transaction is active. A B0 autocommit read and a
+            # failed BEGIN IMMEDIATE normally leave `in_transaction` False (no ROLLBACK
+            # attempted); a failed COMMIT may leave it True (roll back only now, after
+            # inspecting state). A rollback failure never overwrites the primary
+            # failure: both stay in the exception chain (`from` cause + implicit
+            # context) for internal diagnosis.
+            rollback_failure = None
+            if connection.in_transaction:
+                try:
                     connection.execute("ROLLBACK")
-                raise StoreError("idempotent request failed with an operational storage error") from exc
+                except sqlite3.OperationalError as rollback_exc:
+                    rollback_failure = rollback_exc
+            # Always raise: a failed/uncertain COMMIT is never reported as success, no
+            # Created/Blocked result is returned after this point, and the connection
+            # is discarded (closed, never reused) by the surrounding `with` exit. If
+            # rollback itself failed, the transaction outcome is uncertain.
+            if rollback_failure is not None:
+                raise StoreError(message) from rollback_failure
+            raise StoreError(message) from exc
 ```
+
+**Outer SQLite error-handling structure (M1, normative)** — The pseudocode above has exactly one `except sqlite3.OperationalError` for the coordinator, and it is the OUTER handler: its `try` starts before B0 and encloses B0, the creation transaction, freshness-rollback confirmation, and the blocked-event transaction, all inside the single `with self._connect() as connection:` block (the handler runs while the connection is still open, because inspecting `connection.in_transaction` on a closed connection is itself an error). Coverage is exhaustive over the coordinator's database lifecycle: (a) **B0** — the preliminary idempotency `SELECT` executes inside the outer `try`, so its failure is classified like any other, with no rollback attempted (autocommit read, `in_transaction` False) and zero mutation; (b) **creation transaction** — its `BEGIN IMMEDIATE`, body statements, locked re-read, freshness checks, inserts, and COMMIT on `with self._write(...)` exit are all inside the outer `try` (a `return` inside that `with` body executes only after COMMIT succeeds, so a COMMIT failure can never produce a created/replay/conflict result); (c) **freshness rollback** — a rollback failure propagated out of `_write`'s own unguarded `ROLLBACK` reaches the outer handler, while a rollback failure inside `_rollback_confirmed(...)` is retained by that helper and returned as `(False, rollback_failure)`, takes the discard path below (connection discarded, blocked-event transaction never attempted), and is preserved alongside the freshness sentinel in the exception chain: the caller raises `StoreError` chained `from` the rollback failure while still inside `except _CreationFreshnessFailure`, so the sentinel remains the `StoreError`'s implicit `__context__`; and (d) **blocked-event transaction** — begun only after confirmed rollback, entirely inside the freshness `except` handler but still inside the outer `try`, so its `BEGIN IMMEDIATE`, in-transaction re-query, `proposal_blocked` INSERT, and COMMIT failures — which no sibling `except` attached to the creation `try` could ever catch — all reach the same outer classifier. The classifier preserves the §7.4 rule unchanged: primary code `errorcode & 0xFF` == 5 is `SQLITE_BUSY`, == 6 is `SQLITE_LOCKED`, anything else (including missing Python 3.11+ `sqlite_errorcode` metadata) is a generic bounded `StoreError`, never inferred from exception type or message text, and no new exception class is introduced. On any `OperationalError` the handler rolls back **only if** `connection.in_transaction` is true at that moment, preserves the primary failure and any rollback failure together in the exception chain for diagnosis, and always raises the classified `StoreError` — in particular after a failed COMMIT it inspects `in_transaction`, rolls back only if still active, and never treats an uncertain commit as success. An uncertain rollback (rollback attempted and failed, or outcome otherwise unconfirmed) means the connection is discarded (closed by the `with` exit, never reused) and the blocked-event transaction is **never** attempted. `ProposalBlockedResult` is returned only after the blocked-event `with self._write(...)` block exits without raising, i.e. only after that audit transaction's COMMIT succeeds; no blocked result and no blocked-event persistence is ever claimed on a failure path. Acceptance specifications: §8 items 140–143.
 
 **Locked record read helper (R3.2-A, normative)** — `query_idempotency_record(connection, key_sha256)` is the only place a persisted idempotency row is read. It runs inside the already-open `BEGIN IMMEDIATE` transaction, is strictly read-only, opens no transaction, and never writes.
 
@@ -1953,24 +2008,29 @@ def validate_and_resolve_existing(
     return ProposalReplayResult(record.linked_resource_id, record.response_reference)
 ```
 
-**Rollback confirmation helper (R3-F)** — returns `True` only when the connection has no active transaction and any required rollback already succeeded:
+**Rollback confirmation helper (R3-F)** — returns `(confirmed, rollback_failure)`: `confirmed` is `True` only when the connection has no active transaction and any required rollback already succeeded; `rollback_failure` is the retained rollback `sqlite3.OperationalError`, or `None` when no rollback attempt failed:
 
 ```python
-def _rollback_confirmed(connection) -> bool:
+def _rollback_confirmed(connection) -> tuple[bool, sqlite3.OperationalError | None]:
     # Attempt rollback only when a transaction is actually active.
     if connection.in_transaction:
         try:
             connection.execute("ROLLBACK")
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as rollback_exc:
             # Rollback itself failed: transaction outcome is uncertain. Do NOT reuse the
-            # connection and do NOT claim success. The primary failure stays identifiable
-            # (chained via `from` at the raise site); this rollback failure is retained as the
-            # active exception while returning False.
-            return False
-    return not connection.in_transaction
+            # connection and do NOT claim success. Retain the rollback exception in a
+            # separate variable before leaving this `except` block (Python deletes the
+            # `except ... as` target at block exit; copying it here preserves it beyond
+            # that block, whereas merely returning `False` would discard it) and return
+            # it to the caller.
+            rollback_failure = rollback_exc
+            return False, rollback_failure
+    return not connection.in_transaction, None
 ```
 
-The future implementation requirement is explicit: the pinned `_write()` (`store.py:311`) issues `ROLLBACK` inside its body-exception handler and does **not** guard against a rollback that itself raises, so a rollback failure can mask the primary exception; it also does not catch a failed `COMMIT`, leaving the caller to inspect `connection.in_transaction`. Because the existing helper cannot guarantee both failures are retained on Python 3.10 (no `ExceptionGroup`, no `BaseException.add_note`), the transaction owner — or a narrowly revised `_write()` — must be responsible for: (a) attempting rollback only when `in_transaction` is true; (b) preserving both the primary and rollback exceptions for internal diagnosis; (c) never claiming a rollback that was not confirmed; and (d) after a failed `COMMIT`, checking `in_transaction` and rolling back only if still active. This is a **pre-implementation requirement**, not permission to modify `store.py` in this documentation task.
+At the §6.3 call site the caller unpacks `rollback_confirmed, rollback_failure = _rollback_confirmed(connection)`. If `rollback_confirmed` is `False` and `rollback_failure is not None`, it discards the connection and raises `StoreError(...) from rollback_failure` while still inside `except _CreationFreshnessFailure as freshness:`, so the rollback failure is the `StoreError`'s `__cause__` and the freshness sentinel remains accessible as its implicit `__context__` — both exceptions are preserved for internal diagnosis. If `rollback_confirmed` is `False` with `rollback_failure is None` (a rollback was attempted but the connection still reports an active transaction), it discards the connection and raises `StoreError(...) from freshness` as before. In neither unconfirmed case is the blocked-event transaction started.
+
+The future implementation requirement is explicit: the pinned `_write()` (`store.py:311`) issues `ROLLBACK` inside its body-exception handler and does **not** guard against a rollback that itself raises, so a rollback failure can mask the primary exception; it also does not catch a failed `COMMIT`, leaving the caller to inspect `connection.in_transaction`. Because the existing helper cannot guarantee both failures are retained on Python 3.10 (no `ExceptionGroup`, no `BaseException.add_note`), the transaction owner — or a narrowly revised `_write()` — must be responsible for: (a) attempting rollback only when `in_transaction` is true; (b) preserving both the primary and rollback exceptions for internal diagnosis; (c) never claiming a rollback that was not confirmed; and (d) after a failed `COMMIT`, checking `in_transaction` and rolling back only if still active. This is a **pre-implementation requirement**, not permission to modify `store.py` in this documentation task. In the §6.3 pseudocode these duties are discharged by the M1 outer `except sqlite3.OperationalError` handler (which is also where a `_write` rollback failure that masks the freshness sentinel lands, and where a failed `COMMIT` is inspected via `in_transaction` before any rollback), together with the `_rollback_confirmed(...)` discard path for a rollback failure handled inside the freshness handler, which returns `(False, rollback_failure)` so the caller can chain `StoreError` `from` the rollback failure with the freshness sentinel preserved as its implicit `__context__`; neither path attempts the blocked-event transaction on an uncertain rollback.
 
 **Response-reference contract boundary (R3.1-B, normative)**: The pinned `RequestIdempotencyRecord.response_reference` type is `BoundedText`. The current contract defines **no** URI, URL, proposal-ID encoding, or any other semantic format for this value (Section 2). The following rules are therefore mandatory on both the creation path that writes it and the replay path that returns it:
 
@@ -1994,13 +2054,13 @@ Do not invent a URI scheme, do not parse the value as a proposal ID, and do not 
 
 - Fresh request → snapshot, proposal, idempotency record, and `proposal_created` event atomically.
 
-- Freshness mismatch → creation transaction rolls back; a **separate** `proposal_blocked` write transaction runs only after rollback is confirmed (`connection.in_transaction` is false). If rollback fails or its state is uncertain, the connection is discarded and no blocked event or blocked result is claimed (R3-C/R3-F).
+- Freshness mismatch → creation transaction rolls back; a **separate** `proposal_blocked` write transaction runs only after rollback is confirmed (`connection.in_transaction` is false). If rollback fails or its state is uncertain, the connection is discarded and no blocked event or blocked result is claimed (R3-C/R3-F). A rollback `sqlite3.OperationalError` propagated out of `_write` reaches the §6.3 OUTER handler (M1) with the primary and rollback failures preserved in the exception chain; a rollback failure inside `_rollback_confirmed(...)` is returned as `(False, rollback_failure)` and takes the same discard outcome there, with the caller's `StoreError` chained `from` the rollback failure and the freshness sentinel preserved as its implicit `__context__`. In neither sub-case is the blocked-event transaction attempted (§8 item 143).
 
 - Blocked event FK parent → inside that second `BEGIN IMMEDIATE` transaction the incident row is re-queried on the same connection/transaction, and `AuditEvent.incident_id` is taken from that in-transaction result: the canonical stored ID when present, `None` when absent, in which case the attempted identifier survives only in the bounded non-relational `requested_incident_id` detail (R3.1-C). The stale creation-time existence fact is never used. The same sealed `AuditEvent` remains the single source of every projection, and the blocked event is always attributed to the mandatory trusted `ActorContext`.
 
 - Blocked actor → attribution is mandatory. A missing trusted actor fails closed at coordinator entry: no fallback actor is synthesized, no unattributed event is written, and no blocked-event commit is claimed (R3.1-C).
 
-- If audit append/commit fails → roll back, fail the operation; never claim an event was recorded.
+- If audit append/commit fails → roll back, fail the operation; never claim an event was recorded. This applies on every path, under the single §6.3 OUTER `sqlite3.OperationalError` handler (M1), whose `try` encloses B0, the creation transaction, and the blocked-event transaction — so it also catches failures a sibling handler on the creation `try` could never catch: a B0 preliminary-SELECT failure (§8 item 140; autocommit read, `in_transaction` false, no rollback attempted, zero mutation) and failures inside the `proposal_blocked` recovery transaction (§8 items 141–142). Classification is the §7.4 rule throughout (primary 5 `SQLITE_BUSY` / 6 `SQLITE_LOCKED` / otherwise generic `StoreError`; missing Python 3.11+ metadata never guessed from message text); rollback is attempted only when `connection.in_transaction` is true; primary and rollback failures are both preserved for diagnosis; an uncertain rollback discards the connection and never attempts the blocked-event transaction. A blocked result is returned **only** after the blocked audit transaction's COMMIT succeeds; on a blocked COMMIT failure the handler inspects `in_transaction`, rolls back only if still active, raises the classified `StoreError`, and never claims the uncertain commit succeeded (§8 item 142).
 
 - Prose (Sections 3.5/3.7), this pseudocode, the Section 5.4 event inventory, and Section 8 agree: replay and conflict events ARE emitted on every replay/conflict path. There is no replay-or-conflict path that omits its event. A persisted-integrity failure is not a replay/conflict path: it emits neither event and fails the transaction.
 
@@ -2087,6 +2147,8 @@ Primary code = `errorcode & 0xFF` (extended codes carry the primary code in the 
 - Missing result-code metadata: conservative generic classification only; never infer `BUSY` from the exception class or message text.
 
 The migration pseudocode's outer handler and the Section 6 coordinator handler must both apply this classification instead of unconditionally reporting a "busy timeout".
+
+**Coordinator application (M1).** The §6.3 coordinator handler that applies this classification is a single OUTER `except sqlite3.OperationalError` whose `try` encloses the complete coordinator database lifecycle inside the one `with self._connect()` block: the B0 preliminary idempotency SELECT, the creation transaction (`BEGIN IMMEDIATE`, body, COMMIT), freshness-rollback confirmation, and the separate blocked-event transaction (`BEGIN IMMEDIATE`, body, COMMIT). It is deliberately not a sibling of the creation `try`, because a sibling handler cannot catch B0 failures raised before that `try` or failures raised inside the `except _CreationFreshnessFailure` handler that runs the blocked-event transaction. For every `sqlite3.OperationalError` reaching it — B0, creation, rollback, blocked INSERT, or any COMMIT — the handler: classifies by primary code (`errorcode & 0xFF`: 5 `SQLITE_BUSY`, 6 `SQLITE_LOCKED`, otherwise generic `StoreError`; missing Python 3.11+ metadata is never guessed from exception type or message text, and no new exception class is introduced); attempts `ROLLBACK` only when `connection.in_transaction` is true at that moment (so a B0 autocommit read or a failed `BEGIN IMMEDIATE` normally triggers no rollback attempt, while a failed COMMIT is inspected and rolled back only if the transaction is still active); preserves the primary failure and any rollback failure together in the exception chain for internal diagnosis; and always raises the classified `StoreError`, never returning a created/replay/conflict/blocked result on a failure path. An uncertain rollback discards the connection (closed, never reused) and the blocked-event transaction is never attempted on it. `ProposalBlockedResult` may be returned only after the blocked-event transaction's COMMIT has succeeded; a failed or uncertain COMMIT is never claimed as success. Acceptance specifications: §8 items 140–143.
 
 After applying DDL, the runner must validate:
 
@@ -3093,6 +3155,13 @@ These are future acceptance-test specifications only. **No product tests were ru
 138. **R3.4-A9 — valid historical replay after live incident mutation.** Setup: a fully valid, correctly bound snapshot set (bodies, versions, cross-links, projections, reference, aggregate, proposal). After capture, mutate the live incident's current version/status and its current evidence. Operation: replay the identical intent. Expected: `ProposalReplayResult` with exactly one `request_idempotency_replay` event and the exact persisted `response_reference`; no freshness comparison against current incident state; no `incidents` query and no source reconstruction on the replay path. Positive scenario: this test asserts success, not a failure.
 
 139. **R3.4-A10 — fully valid end-to-end snapshot binding.** Setup: a valid source row, evidence body, investigation body, plan body, all embedded identities and versions, both digest cross-links, the complete reference projection, the aggregate envelope, and the linked proposal/idempotency record. Operation: replay the identical intent. Expected: all stages A–F pass; exactly one `request_idempotency_replay` event; `ProposalReplayResult` carrying the original `proposal_id` and the exact persisted `response_reference`; no conflict event and no second snapshot/proposal.
+
+**Coordinator SQLite error-handling coverage (M1)**
+
+140. **FUTURE SPECIFICATION — NOT RUN — B0 SELECT failure.** Setup: a valid coordinator request whose preliminary B0 existence probe (`SELECT 1 FROM request_idempotency WHERE idempotency_key_sha256 = :k`) raises `sqlite3.OperationalError` (exercised with primary code 5, primary code 6, and a missing-metadata/other-primary variant). Operation: invoke the coordinator. Expected: the §6.3 OUTER handler (§7.4 classifier) raises the classified bounded `StoreError` — busy wording only for primary 5, locked wording only for primary 6, generic otherwise, never inferred from exception text; transaction state: B0 is an autocommit read, `connection.in_transaction` is false, and **no ROLLBACK is attempted**; mutation/audit guarantees: zero persisted mutation across `source_snapshots`, `operation_proposals`, `request_idempotency`, and `execution_audit_events` (no creation, replay, conflict, or blocked event), and no source reconstruction or later coordinator step runs; connection handling: the connection is closed by the surrounding `with` exit and never reused for this request. No result of any kind is returned.
+141. **FUTURE SPECIFICATION — NOT RUN — Blocked-event INSERT failure.** Setup: a freshness rejection whose creation transaction has rolled back with rollback confirmed, after which the separate `proposal_blocked` transaction's audit INSERT (`append_audit`) raises `sqlite3.OperationalError`. Operation: invoke the coordinator with a stale-incident intent. Expected: the §6.3 OUTER handler (not a sibling of the creation `try`) raises the §7.4-classified bounded `StoreError` and `ProposalBlockedResult` is **not** returned; transaction state: the creation transaction remains rolled back and the blocked transaction is rolled back by the handler only if `connection.in_transaction` is still true; mutation/audit guarantees: no snapshot, proposal, or idempotency row is persisted from the creation attempt, and **no** `proposal_blocked` event is persisted or claimed (the failed INSERT leaves no committed audit row); connection handling: the connection is discarded (closed, never reused, no blocked-transaction retry on it).
+142. **FUTURE SPECIFICATION — NOT RUN — Blocked-event COMMIT failure.** Setup: as in 141, except the blocked-event INSERT succeeds inside its transaction and the transaction's `COMMIT` (on `with self._write(...)` exit) raises `sqlite3.OperationalError` (e.g. busy at commit). Operation: invoke the coordinator with a stale-incident intent. Expected: `ProposalBlockedResult` is **not** returned and no blocked-event persistence is claimed; transaction state: the OUTER handler inspects `connection.in_transaction` after the failed COMMIT and rolls back **only if** still active — if the transaction is no longer active the handler still raises and never treats the uncertain commit as succeeded; mutation/audit guarantees: no creation rows are persisted, and the blocked event is not claimed as recorded (rolled back, or outcome uncertain and unclaimed — never reported as a committed blocked event); error outcome: the §7.4-classified bounded `StoreError` (primary 5/6/generic per metadata, with any rollback failure preserved alongside the primary in the exception chain); connection handling: discarded (closed, never reused). A later client retry is a new per-attempt invocation (item 60 semantics), not a continuation of this attempt.
+143. **FUTURE SPECIFICATION — NOT RUN — Rollback failure while handling freshness rejection.** Setup: a creation transaction that raises the freshness sentinel (`_CreationFreshnessFailure`), where rollback then fails with `sqlite3.OperationalError` — exercised in both sub-forms: (a) `_write`'s own unguarded `ROLLBACK` raises and masks the sentinel, reaching the OUTER handler; and (b) `_rollback_confirmed(...)`'s rollback attempt raises, the helper retains the `OperationalError` in a separate variable before leaving its `except` block and returns `(False, rollback_failure)`, and the caller takes the discard path. Operation: invoke the coordinator with a stale-incident intent. Expected: the blocked-event transaction is **never attempted** — no blocked re-query, no `proposal_blocked` INSERT, no `ProposalBlockedResult`; transaction state: outcome uncertain (`connection.in_transaction` may remain true; rollback is never claimed confirmed); error outcome: bounded `StoreError` with the **primary failure and the rollback failure both preserved** in the exception chain for diagnosis (sub-form (a): §7.4-classified `StoreError` from the OUTER handler; sub-form (b): `StoreError` chained `from` the retained rollback `OperationalError` (`__cause__`), raised while still inside `except _CreationFreshnessFailure` so the freshness sentinel remains accessible as the implicit `__context__` — both failures preserved for diagnosis — blocked event expressly not written); mutation/audit guarantees: no creation result is claimed committed, no snapshot/proposal/idempotency success is reported, and no audit event (blocked, replay, or conflict) is claimed persisted for this attempt; connection handling: the connection is discarded (closed, never reused for any transaction).
 
 
 
