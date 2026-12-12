@@ -154,10 +154,16 @@ checks are separately specified, implemented, and tested under a **separate
 future identity-enablement milestone** (separate design + separate owner
 authorization; named here so the deferral is auditable, not created by
 this proposal). **Required acceptance proof under Option A:** an automated
-production-composition test demonstrating that the production wiring
-contains no trusted producer and that privileged proposal creation fails
-closed — this test must stay green until the identity-enablement milestone
-deliberately replaces it under its own authorization. *Recommendation
+test of the **actual production composition** proving privileged proposal
+creation is unavailable and fails closed — including attempts that pass a
+**hand-constructed, otherwise-valid `ActorContext`** directly to the
+coordinator (the planned coordinator accepts `ActorContext` directly, so
+the mere absence of a registered `IdentityProvider` is **insufficient**
+proof), with **zero database mutation** asserted. Pydantic validation,
+`frozen=True`, Protocol conformance, or a missing provider registration
+alone are not authentication and not proof of disablement. This test must
+stay green until the identity-enablement milestone deliberately replaces
+it under its own authorization. *Recommendation
 basis:* OD-2(A) excludes a production IdP, and no valid non-IdP trust
 source is currently evidenced in the repository. This recommendation would
 change only if a concrete non-IdP trust source is evidenced — e.g., a named
@@ -187,11 +193,15 @@ designed (positive shape detection, fallbacks, fail-closed) pending a
 separate explicit minimum-version decision. **Nothing here invents a
 minimum, and nothing claims deployed SQLite versions or a 3.7.15 runtime
 were tested** — per §1, deployed versions are unattested and 3.7.15 has
-not been executed. Required regardless of deferral: future CI/container
-diagnostics must record the actual Python version and
-`sqlite3.sqlite_version` / `sqlite_version_info` of the runtime under test,
-simulated PRAGMA-shape tests must cover the fallback paths, and
-unprovable capabilities must fail closed.
+not been executed. Required regardless of deferral: future CI must execute
+runtime diagnostics **inside the built incident-manager image** (not only
+on the runner host — runner-only diagnostics are insufficient for the
+container runtime), recording Python version, `sqlite3.sqlite_version`,
+`sqlite3.sqlite_version_info`, and the tested image identity/digest;
+simulated PRAGMA-shape tests must cover the fallback paths; and
+unprovable capabilities must fail closed. This is a future acceptance
+requirement only: no CI/Dockerfile is modified now, no version is claimed
+tested, and no SQLite minimum is implied.
 
 **Option B (decide a minimum now, separately):** the owner decides a
 project-wide minimum SQLite version through its own decision record; only
@@ -277,16 +287,25 @@ authorization; not applied by this proposal or this task):
 - **No downgrade path is designed or claimed.** Reverting application code
   against a v2 database is untested behavior, not a rollback plan. Recovery
   therefore rests on a verified pre-migration backup.
-- **Backup (recommended primary mechanism):** Python
+- **Backup under maintenance mode (required sequence):** Python
   `sqlite3.Connection.backup()` — the online backup API, available since
-  Python 3.7 — producing a consistent single-file copy **without requiring
-  service quiescence** (unlike raw file copies, which are unsafe if a WAL
-  holds uncheckpointed commits). `VACUUM INTO` is an optional alternative
-  **only when SQLite ≥ 3.27.0 is attested** by runtime diagnostics (§3,
-  Choice 2); it must not be assumed on unattested runtimes.
-- **Backup verification & rehearsal (required):** verify the copy before
-  use (integrity check, exact schema/`user_version` inventory, key data
-  inventory); store it **outside the source volume**; and **rehearse
+  Python 3.7 — creates a consistent single-file snapshot of the database
+  as of the backup, **but it does not itself freeze later writes**. The
+  migration procedure must therefore: (1) enter maintenance mode — stop
+  accepting new writes and **drain active writers** before backup;
+  (2) create the backup **outside the source volume**; (3) verify it
+  (integrity check, exact schema/`user_version` inventory, required data
+  inventory); (4) **keep writes blocked through migration, verification,
+  and successful commit** — writes resume only after the migration has
+  verifiably committed, so no write can land against a half-migrated or
+  rolled-back schema. `VACUUM INTO` is an optional alternative **only
+  when SQLite ≥ 3.27.0 is attested** inside the built image (§3, Choice 2);
+  it must not be assumed on unattested runtimes. If the migration fails
+  and rolls back, recovery is the verified backup plus rehearsed restore —
+  **no automatic downgrade path is implied**.
+- **Backup verification & rehearsal (required, preserved):** verify the copy
+  before use (integrity check, exact schema/`user_version` inventory, key
+  data inventory); store it **outside the source volume**; and **rehearse
   restore + migration on a scratch copy before any production migration**.
   An unrehearsed restore is not a recovery plan.
 - **Restore:** stop the service, replace the database file (and remove any
@@ -311,18 +330,24 @@ Authorization, if granted, is conditional on the implementation demonstrating:
    (90–95, 102–105, 112–121), compatibility/fallbacks (79–92, 106–116),
    stage-D identity binding incl. A7a-1…3 / A7b / A7c / A8a / A8b /
    A8c-1…5 split-by-boundary cases and A9/A10 positive paths (130–139).
-2. **Choice 2 evidence:** CI/container diagnostics recording actual Python
-   version and `sqlite3.sqlite_version`/`sqlite_version_info`; simulated
-   PRAGMA-shape tests for fallback paths (no claim that 3.7.15 or any
-   deployed version was executed unless diagnostics prove it); no-row
-   `foreign_keys` raises bounded `StoreError` **before** any transaction
-   opens or DDL runs.
+2. **Choice 2 evidence:** future CI executes diagnostics **inside the built
+   incident-manager image**, recording Python version,
+   `sqlite3.sqlite_version`, `sqlite3.sqlite_version_info`, and the tested
+   image identity/digest (runner-only diagnostics are insufficient);
+   simulated PRAGMA-shape tests for fallback paths (no claim that 3.7.15
+   or any deployed version was executed unless in-image diagnostics prove
+   it); no-row `foreign_keys` raises bounded `StoreError` **before** any
+   transaction opens or DDL runs.
 3. **Choice 3 tests:** clock failure/untrusted/expired/missing-expiry,
    production `test_identity` rejection, and scope-mismatch rejection —
    each must fail closed with **zero database mutation** asserted.
-   **Plus, under Choice 1-A:** the automated production-composition test
-   proving privileged creation stays disabled (no trusted producer wired;
-   creation fails closed) until the separate identity-enablement milestone.
+   **Plus, under Choice 1-A:** the automated test of the actual production
+   composition proving privileged creation is unavailable/fails closed —
+   including a direct attempt with a hand-constructed otherwise-valid
+   `ActorContext` (mere absence of a registered `IdentityProvider` is not
+   proof, since the coordinator accepts `ActorContext` directly), with
+   zero database mutation asserted, until the separate
+   identity-enablement milestone.
 4. **Non-goal assertions:** no new routes, empty executable registry,
    existing routes unchanged (item 3059 note in §8), raw key absent from
    persistence/logs/audit/errors (item 52).
@@ -363,18 +388,22 @@ Authorization, if granted, is conditional on the implementation demonstrating:
 
 1. **Choice 1 (F1/OD-2):** A — production privileged creation disabled until
    the separate identity-enablement milestone (recommended; automated
-   production-composition proof required); B — safeguards as Phase 0.28.2
+   production-composition proof incl. hand-constructed-`ActorContext`
+   attempt with zero mutation required); B — safeguards as Phase 0.28.2
    deliverables under a separately specified non-IdP trust mechanism.
 2. **Choice 2 (F3/SQLite):** **defer the minimum decision** (recommended) —
-   retain §7.6, require runtime diagnostics + simulated-shape tests; or
+   retain §7.6, require in-image runtime diagnostics + simulated-shape
+   tests; or
    decide a minimum now via a separate record. Minimum remains UNAPPROVED
    until chosen; no deployed version and no 3.7.15 execution is claimed.
 3. **Choice 3 (F5):** accept injected-trusted-time, no-security-`assert`,
    and clock/scope failure tests as binding conditions (recommended).
-4. **Production rollback posture (§5):** confirm the `backup()`-based
-   verified-backup + rehearsal requirement or specify an owner-approved
-   alternative; retention/encryption/RPO/RTO are owner decisions; no
-   downgrade claimed.
+4. **Production rollback posture (§5):** confirm the maintenance-mode
+   `backup()` sequence (writes stopped/drained before backup, blocked
+   through migration + verification + successful commit; verified backup
+   outside the source volume; restore rehearsal) or specify an
+   owner-approved alternative; retention/encryption/RPO/RTO are owner
+   decisions; no automatic downgrade path claimed.
 5. **Deployment posture (§2.3):** confirm single-node/local-storage first
    deployment (shared/network FS and multi-host DB access prohibited) and
    the PostgreSQL evaluation triggers, or specify an alternative.
