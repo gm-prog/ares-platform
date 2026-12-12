@@ -1,0 +1,304 @@
+# Phase 0.28.2 — Owner Decision Brief (OD-1 … OD-4)
+
+**Status: all four decisions UNAPPROVED.** Every recommendation in this brief is
+non-binding. Nothing here records owner approval, grants architecture approval,
+or authorizes Phase 0.28.2 implementation. Each decision requires an explicit
+owner answer (approve recommendation / choose alternative / defer), recorded
+separately per decision.
+
+**Evidence baselines (pinned, read-only):**
+
+- Product source: main `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`.
+- Architecture addendum: `review-artifacts/phase-0.28.2-architecture-decisions.md`
+  at `476286544d664cef4b9ec250015796c41c3b3cd1`, Owner Decision Register lines
+  19–33 (all four rows **UNAPPROVED**; OD-1/OD-4 explicitly separate, line 33).
+
+**Reading guide.** Claims are tagged **[Verified]** (confirmed at the pinned
+sources), **[Required future safeguard]** (design requirement with no
+implementation at the pins), or **[Unresolved]** (owner/deployment choice still
+open). Unverified deployment assumptions are stated plainly and never presented
+as facts.
+
+---
+
+## OD-1 — Schema-version authority
+
+**Exact question.** Shall `PRAGMA user_version` be the sole schema-version
+authority (1 = validated Phase 0.27 baseline, 2 = Phase 0.28.2 schema), guarded
+by exact schema-shape validation, with no migration-ledger table (see OD-4)?
+
+**Options.**
+
+- (A) `user_version` sole authority + exact shape validation *(recommendation)*.
+- (B) Migration-ledger table as the authority.
+- (C) Hybrid — both stored; coherent only with an explicit precedence rule.
+
+**Version-0 semantics [Verified].** `user_version = 0` means **unversioned**,
+not necessarily empty. It is the value for a brand-new database and for any
+pre-versioning legacy database — which is what today's code produces, since
+`initialize()` runs `CREATE TABLE IF NOT EXISTS` statements and stamps no
+version (`services/incident_service/store.py:341-350` at main `37e4dbd…`; no
+`user_version` anywhere in `services/` at that pin). The design classifies a
+`0` database by exact shape, inside the single migration transaction
+(addendum §3.8 lines 491–519; §7.5 lines 2094–2120):
+
+- **Truly empty** (no application tables, indexes, views, or triggers in
+  `main.sqlite_master`, with defined treatment of SQLite-internal objects;
+  ambiguous internal state fails closed): bootstrap the pinned baseline
+  statements, validate the baseline shape, stamp `1` (lines 493–507).
+- **Recognized populated Phase 0.27 schema** (whole schema exactly matches the
+  pinned baseline inventory — tables, column order/types, CHECK/UNIQUE/FK
+  definitions, indexes): validate, stamp `1`, then migrate to `2` in the same
+  invocation (lines 501–515; §7.5 lines 2116–2120).
+- **Partial/corrupt schema** (anything else): `StoreError` — “partial/corrupt
+  unversioned database; cannot auto-upgrade” (line 503). No repair, no blind
+  acceptance.
+
+Because the second step is a separate `if current_version == 1` (not `elif`,
+line 509), both empty and recognized-legacy databases reach v2 in **one
+migration invocation**, atomically, with verification before COMMIT (lines
+509–543). Preserved behaviours: an existing validated **v1** migrates to `2`;
+an existing **v2** takes no migration branch and is validation-only (returns
+2); any **unsupported version** (future `>2`, or any value other than 0/1/2)
+fails closed (lines 517–519).
+
+**Shape validation is not tamper protection [Verified].** Exact schema-shape
+validation detects drift between the stamped version and the actual schema; it
+does not protect against database-file tampering. `user_version` is a 4-byte
+header integer (offset 60) that SQLite itself never uses, so anyone with
+database write access can set it. File-integrity/anti-tamper controls are out
+of scope for this decision and must not be inferred from options (A)–(C).
+
+**Consequences.**
+
+- *Security:* `user_version` is a routing signal, not integrity proof; shape
+  validation is the guard. A ledger (option B/C) adds a second writable source
+  of truth and its own tamper/bootstrap surface (see OD-4).
+- *Operational:* stamp and DDL share one `BEGIN IMMEDIATE` transaction
+  (the underlying primitives exist today at `store.py:288-320`); SQLite
+  `BEGIN…COMMIT` transactions do not nest (savepoints are used instead), so
+  the stamp-1 → migrate → stamp-2 sequence must run in a single transaction.
+- *Compatibility:* no engine-version coupling; `requires-python = ">=3.10"`
+  (`pyproject.toml:10` at main) is not raised.
+
+**Evidence.** `store.py:49-127` (current four tables, no versioning),
+`store.py:288-350`; addendum §3.8 lines 439–543, §7.5 lines 2094–2120 at
+`4762865…`. External: [SQLite PRAGMA `user_version`](https://www.sqlite.org/pragma.html#pragma_user_version);
+[SQLite transactions](https://www.sqlite.org/lang_transaction.html).
+
+**Owner choice — OD-1 (UNAPPROVED):** approve recommendation (A) / choose
+alternative (B or C, with precedence rule per OD-4) / defer.
+
+---
+
+## OD-2 — Trusted actor identity
+
+**Exact question.** Shall Phase 0.28.2 accept an actor only as a server-side
+trusted internal `ActorContext`, never trust client-supplied identity, and
+include no production identity-provider implementation? **UNAPPROVED.**
+
+**Options.** (A) Trusted internal `ActorContext` only, no production IdP
+*(recommendation)*. (B) Trust client-supplied identity. (C) Build a production
+IdP now. **No production IdP implementation is included in this phase under
+any option decided here.**
+
+**Trust boundary.**
+
+- **[Verified] `ActorContext` is data, not authentication proof.** It is “a
+  trusted actor *record*” whose `authenticated=True` / `identity_source`
+  fields are validated contract values, “not evidence that a trusted provider
+  created the object”; Pydantic validation and `frozen=True` “do not
+  authenticate a caller and cannot turn client-controlled JSON into trusted
+  identity” (`services/incident_service/execution_contracts.py:524-531` at
+  main `37e4dbd…`). Identity in this model is *claimed* and must be resolved
+  through a trusted server-side provider; client JSON must never be treated as
+  authenticated (`execution_contracts.py:14-16`).
+- **[Verified] Coordinator role.** The coordinator does not authenticate
+  callers and does not derive identity from client input, but it **does
+  consume trusted `ActorContext.actor_id`** for server-derived idempotency
+  scope and audit attribution: addendum §6.1 derives the scope exclusively
+  from `ActorContext.actor_id`, a server-owned operation constant, and a
+  server-resolved incident id (addendum lines 1431–1436; pseudocode
+  `actor_id=actor.actor_id`, lines 1478–1484). Actor attribution is mandatory
+  on every path, with fail-closed behaviour and no synthesized fallback actor
+  if a trusted context is unavailable (line 1439; lines 1475–1476). The scope
+  contract itself carries `actor_id`
+  (`execution_contracts.py:1821-1826`).
+- **[Verified] `IdentityProvider` and `ExecutionClock` are Protocols, not
+  production implementations.** The capabilities module is “contracts only”
+  with no identity provider implemented
+  (`services/incident_service/execution_capabilities.py:1-5`); `IdentityProvider`
+  declares `resolve_actor() -> ActorContext | None`
+  (`execution_capabilities.py:73-81`) and `ExecutionClock.now_utc()` is
+  documented as “the authoritative UTC time for expiry and freshness
+  decisions” (`execution_capabilities.py:62-67`). Phase 0.28.1 “contains no
+  `IdentityProvider` implementation” (`execution_contracts.py:537-539`). The
+  only implementation-shaped objects at pinned main are test doubles:
+  `DummyIdentityProvider.resolve_actor()` returns `None` and `DummyClock`
+  (`services/incident_service/test_execution_capabilities.py:30-35, 62-67`).
+  **Only a trusted server-side producer may supply production `ActorContext`
+  values**, constructed after its own authentication/authorization checks
+  (`execution_contracts.py:533-536`); client JSON must never create a
+  privileged context. **If no trusted producer is available, privileged
+  proposal creation fails closed.**
+- **[Verified] + [Required future safeguard] `test_identity` is test-only.**
+  `test_identity` is one of three `ActorType` literals
+  (`execution_contracts.py:174`), permitted only via a test-only provider “in
+  an isolated harness” (`execution_contracts.py:538-539`). No production guard
+  rejecting test identities exists in the inspected source. **Required
+  safeguard:** production composition must reject `test_identity` contexts
+  before coordinator use. This is a required future safeguard, not an
+  implemented feature.
+- **[Verified] + [Required future safeguard] Expiry.** Today the model only
+  checks window ordering when expiry is present (`expires_at` defaults to
+  `None`, `execution_contracts.py:553`; validator lines 555–559); no
+  production clock is wired. **Recommendation (pending OD-2 approval; design
+  recommendation only, not implementation authorization):** privileged use
+  requires `expires_at` to be present and later than trusted
+  `ExecutionClock.now_utc()`. Missing expiry, an expired context, or an
+  unavailable/untrusted clock fails closed before privileged use.
+
+**Consequences.**
+
+- *Security:* trust is exactly as strong as the trusted producer boundary;
+  option (B) lets any caller impersonate any actor and defeat actor-scoped
+  idempotency and audit attribution. Option (C) is the real fix but is
+  substantial deferred design.
+- *Operational:* no login/token machinery ships this phase; “trusted
+  internal” must never be read as “the current API authenticates callers”
+  (see OD-3).
+- *Compatibility:* contract shapes already exist at baseline; nothing changes
+  externally.
+
+**Evidence.** `execution_contracts.py:14-16, 174, 524-559, 1821-1826`;
+`execution_capabilities.py:1-5, 62-81`;
+`test_execution_capabilities.py:30-35, 62-67`; addendum at `4762865…` lines
+25, 1431–1439, 1464–1484. External: [OWASP Authorization Cheat
+Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html)
+(server-side enforcement, never client-side); [NIST SP
+800-63C](https://pages.nist.gov/800-63-4/sp800-63c.html) (access only after
+verifying a signed, audience-bound IdP assertion server-side — proof verified
+server-side, not asserted by the client).
+
+**Owner choice — OD-2 (UNAPPROVED):** approve recommendation (A) / choose
+alternative (B or C) / defer.
+
+---
+
+## OD-3 — No public proposal-creation endpoint
+
+**Exact question.** Shall Phase 0.28.2 add no public HTTP proposal-creation
+endpoint, keeping proposal creation internal-only? **UNAPPROVED.**
+
+**Options.** (A) Internal-only, no new route *(recommendation)*. (B) Public
+endpoint now.
+
+**Consequences of internal-only.** Proposal creation is then reachable only by
+trusted in-process coordinator code and test harnesses; no external caller can
+create proposals, and the idempotency/audit flow is exercisable only
+internally. The deferred endpoint work (authentication, transport validation,
+abuse controls) is avoided rather than retrofitted, and properly depends on
+OD-2's eventual resolution.
+
+**This does not secure existing HTTP routes [Verified].** OD-3 prevents adding
+a sensitive surface; it does not protect the existing API. The inspected
+FastAPI source has **no authentication middleware and no authentication
+dependency**: the app is constructed plainly
+(`services/incident_service/main.py:250` at main `37e4dbd…`), every route
+depends only on `get_store` (11 occurrences, lines 329–1149), there is no
+`add_middleware`/security dependency, and the code itself calls the telemetry
+endpoint “unauthenticated” (lines 111–114). No proposal route exists in the
+route inventory (`main.py:328-1155`). Proposal contracts exist without HTTP
+binding (`execution_contracts.py:748-771`).
+
+**[Unresolved / unverified]** Deployment-level controls (reverse proxy,
+network policy, mTLS) are **unverified** — nothing in the repository evidences
+them. They must not be assumed when answering OD-3.
+
+**Evidence.** `main.py:111-114, 226, 250, 328-1155` at main `37e4dbd…`;
+addendum line 27.
+
+**Owner choice — OD-3 (UNAPPROVED):** approve recommendation (A) / choose
+alternative (B) / defer.
+
+---
+
+## OD-4 — No separate migration-ledger table
+
+**Exact question.** Shall Phase 0.28.2 not add a separate migration-ledger
+table? **UNAPPROVED.** OD-4 is separately answerable from OD-1: OD-1 asks what
+is authoritative; OD-4 asks whether the table exists. Approving one never
+implies the other (addendum line 33).
+
+**Options.** (A) No ledger *(recommendation; the recommended pairing with
+OD-1(A))*. (B) Ledger table added, in any role.
+
+**Consequences.** A ledger is a second source of truth requiring bootstrap
+rules (creating the table that records its own creation), integrity rules,
+atomicity rules, and reconciliation/precedence rules against `user_version`
+and actual schema shape. Its only offsetting benefit is an audit trail
+`user_version` cannot provide — obtainable only if its role is defined. **Any
+ledger or hybrid option must define authority/precedence, bootstrap,
+atomicity, and reconciliation before it is coherent.** At pinned main no
+ledger exists (`store.py:49-127` declares the only four tables).
+
+**Evidence.** `store.py:49-127` at main `37e4dbd…`; addendum lines 23, 29, 33
+at `4762865…`.
+
+**Owner choice — OD-4 (UNAPPROVED):** approve recommendation (A) / choose
+alternative (B, with authority/precedence, bootstrap, atomicity, and
+reconciliation rules defined) / defer.
+
+---
+
+## OD-1 × OD-4 coherence matrix
+
+| OD-1 authority | OD-4 ledger? | Coherence |
+| --- | --- | --- |
+| `user_version` sole (A) | No (A) | Coherent — **recommended pairing** |
+| Ledger authoritative (B) | Yes (B) | Coherent, but needs full bootstrap/integrity/reconciliation design |
+| Both stored (C) | Yes (B) | Coherent **only** with an explicit precedence rule: which wins on disagreement, plus bootstrap and atomicity rules |
+| `user_version` sole (A) | Yes, audit-only (B) | Coherent **only** if “never an authority” is explicit — still requires a precedence rule |
+
+Any ledger/hybrid combination without an explicit authority/precedence rule
+is incomplete, however OD-1 and OD-4 are individually answered.
+
+---
+
+## Unresolved deployment questions
+
+1. **OD-2 producer mechanism [Unresolved].** Which trusted component
+   constructs production `ActorContext` values in a deployment, and how does
+   it authenticate/authorize before construction? No producer is invented by
+   this brief; where trust cannot be established, behaviour is fail-closed.
+2. **`test_identity` exclusion mechanism [Unresolved].** By what mechanism
+   does production composition reject test identities before coordinator use?
+   (Required safeguard; not implemented.)
+3. **Trusted-clock wiring [Unresolved].** What is the production
+   `ExecutionClock` source, and how is it wired? (Required for the expiry
+   recommendation; not implemented.) The expiry *policy* itself is resolved
+   as a recommendation — present and later than trusted `now_utc()`, else
+   fail closed — pending OD-2 approval.
+4. **OD-1/OD-4 precedence [Unresolved].** For any ledger/hybrid variant, which
+   source wins on disagreement, and what are the bootstrap, atomicity, and
+   reconciliation rules?
+5. **OD-3 sequencing and existing-route exposure [Unresolved/unverified].**
+   Is a future proposal endpoint gated on a production-IdP decision, and are
+   deployment-level controls for today's unauthenticated routes in scope
+   anywhere? Deployment-level controls are unverified in the repository.
+
+## Verified / required-future / unresolved — summary
+
+- **Verified facts:** pinned-main behaviour cited per decision (unversioned
+  `initialize()`, protocol-only identity/clock capabilities with test doubles
+  only, unauthenticated in-source FastAPI surface, addendum coordinator
+  consuming `actor.actor_id` with fail-closed attribution).
+- **Required future safeguards (design recommendations, not implemented, not
+  authorized):** production rejection of `test_identity`; expiry
+  present-and-future against a trusted clock with fail-closed defaults.
+- **Unresolved choices:** producer construction mechanism, test-identity
+  exclusion mechanism, clock wiring, OD-1/OD-4 precedence rule, future
+  endpoint sequencing and deployment-level controls.
+
+**All four decisions remain UNAPPROVED. No architecture approval and no
+implementation authorization has been granted.**
