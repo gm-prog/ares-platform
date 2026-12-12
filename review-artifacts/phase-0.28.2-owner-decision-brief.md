@@ -1,17 +1,18 @@
 # Phase 0.28.2 — Owner Decision Brief (OD-1 … OD-4)
 
-**Status: all four decisions UNAPPROVED.** Every recommendation in this brief is
-non-binding. Nothing here records owner approval, grants architecture approval,
-or authorizes Phase 0.28.2 implementation. Each decision requires an explicit
-owner answer (approve recommendation / choose alternative / defer), recorded
-separately per decision.
+**Status: OD-1 through OD-4 are OWNER-APPROVED — RECORDED (Option A each;
+see Owner choice lines). Phase 0.28.2 implementation is NOT AUTHORIZED —
+PENDING SEPARATE OWNER AUTHORIZATION.** Recording these four decisions does
+not grant architecture approval beyond the decisions themselves and does not
+authorize implementation. Each decision was made and recorded separately.
 
 **Evidence baselines (pinned, read-only):**
 
 - Product source: main `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`.
 - Architecture addendum: `review-artifacts/phase-0.28.2-architecture-decisions.md`
-  at `476286544d664cef4b9ec250015796c41c3b3cd1`, Owner Decision Register lines
-  19–33 (all four rows **UNAPPROVED**; OD-1/OD-4 explicitly separate, line 33).
+  (baseline `476286544d664cef4b9ec250015796c41c3b3cd1`), Owner Decision Register
+  lines 19–33 (now recording the same four owner selections; OD-1/OD-4
+  explicitly separate, line 33).
 
 **Reading guide.** Claims are tagged **[Verified]** (confirmed at the pinned
 sources), **[Required future safeguard]** (design requirement with no
@@ -86,8 +87,12 @@ of scope for this decision and must not be inferred from options (A)–(C).
 `4762865…`. External: [SQLite PRAGMA `user_version`](https://www.sqlite.org/pragma.html#pragma_user_version);
 [SQLite transactions](https://www.sqlite.org/lang_transaction.html).
 
-**Owner choice — OD-1 (UNAPPROVED):** approve recommendation (A) / choose
-alternative (B or C, with precedence rule per OD-4) / defer.
+**Owner choice — OD-1: OWNER-APPROVED — RECORDED (Option A).** `PRAGMA
+user_version` is the sole schema-version authority, guarded by exact
+schema-shape validation. Rationale: one authoritative source; avoid competing
+state; fail closed on unsupported versions and partial, corrupt, or mismatched
+schemas. Shape validation is not database-file tamper protection. This
+decision does not determine OD-4.
 
 ---
 
@@ -98,7 +103,7 @@ alternative (B or C, with precedence rule per OD-4) / defer.
 *(recommendation)*; (B) client-supplied identity; or (C) a scope-expanding
 production-IdP alternative requiring separate architecture/security design and
 explicit owner authorization (choosing C does not authorize implementation)?
-**UNAPPROVED.**
+**OWNER-APPROVED — RECORDED (Option A).**
 
 **Options.** (A) Trusted internal `ActorContext` only, no production IdP
 *(recommendation)*. (B) Trust client-supplied identity. (C) Build a production
@@ -158,8 +163,8 @@ implementation is included in this phase.
 - **[Verified] + [Required future safeguard] Expiry.** Today the model only
   checks window ordering when expiry is present (`expires_at` defaults to
   `None`, `execution_contracts.py:553`; validator lines 555–559); no
-  production clock is wired. **Recommendation (pending OD-2 approval; design
-  recommendation only, not implementation authorization):** privileged use
+  production clock is wired. **Required future safeguard under OD-2(A)
+  (not implemented; not implementation authorization):** privileged use
   requires `expires_at` to be present and later than trusted
   `ExecutionClock.now_utc()`. Missing expiry, an expired context, or an
   unavailable/untrusted clock fails closed before privileged use.
@@ -189,16 +194,25 @@ Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.
 verifying a signed, audience-bound IdP assertion server-side — proof verified
 server-side, not asserted by the client).
 
-**Owner choice — OD-2 (UNAPPROVED):** approve recommendation (A) / choose
-alternative (B, or C as a separately designed and separately authorized scope
-expansion — choosing C does not authorize implementation) / defer.
+**Owner choice — OD-2: OWNER-APPROVED — RECORDED (Option A).** Trusted,
+server-side internal `ActorContext` only; no production identity-provider
+implementation in this phase. **B rejected; C not selected.** Client identity
+is never trusted; `ActorContext` is data, not authentication proof; the
+coordinator may consume `actor.actor_id` for idempotency scoping and audit
+attribution but must not authenticate callers or derive trusted identity from
+client input; missing trusted context fails closed. Still unresolved and
+unimplemented: the production context producer, production rejection of
+`test_identity`, and trusted `ExecutionClock` wiring/expiry enforcement.
+Option C would require separate architecture/security design and explicit
+authorization.
 
 ---
 
 ## OD-3 — No public proposal-creation endpoint
 
 **Exact question.** Shall Phase 0.28.2 add no public HTTP proposal-creation
-endpoint, keeping proposal creation internal-only? **UNAPPROVED.**
+endpoint, keeping proposal creation internal-only? **OWNER-APPROVED —
+RECORDED (Option A).**
 
 **Options.** (A) Internal-only, no new route *(recommendation)*. (B) Public
 endpoint now.
@@ -230,15 +244,22 @@ them. They must not be assumed when answering OD-3.
 **Evidence.** `main.py:111-114, 226, 250, 328-1155` at main `37e4dbd…`;
 addendum line 27.
 
-**Owner choice — OD-3 (UNAPPROVED):** approve recommendation (A) / choose
-alternative (B) / defer.
+**Owner choice — OD-3: OWNER-APPROVED — RECORDED (Option A).** Proposal
+creation remains internal-only; no public HTTP proposal-creation endpoint.
+**B rejected.** Rationale: do not expose proposal creation externally before
+the required authentication, authorization, transport-validation, and
+abuse-control foundations are separately designed and authorized. Any future
+endpoint requires separate security/architecture design, including resolution
+of the outstanding OD-2 requirements, and explicit authorization. This
+decision does not secure, modify, or certify existing routes; deployment-level
+controls remain unverified.
 
 ---
 
 ## OD-4 — No separate migration-ledger table
 
 **Exact question.** Shall Phase 0.28.2 not add a separate migration-ledger
-table? **UNAPPROVED.** OD-4 is separately answerable from OD-1: OD-1 asks what
+table? **OWNER-APPROVED — RECORDED (Option A).** OD-4 is separately answerable from OD-1: OD-1 asks what
 is authoritative; OD-4 asks whether the table exists. Approving one never
 implies the other (addendum line 33).
 
@@ -273,10 +294,15 @@ only four tables).
 **Evidence.** `store.py:49-127` at main `37e4dbd…`; addendum lines 23, 29, 33
 at `4762865…`.
 
-**Owner choice — OD-4 (UNAPPROVED):** approve recommendation (A) / choose
-alternative (B-authoritative, with authority/precedence, bootstrap, atomicity,
-and reconciliation rules defined; or B-audit-only, with non-authority,
-consistency, and discrepancy treatment defined) / defer.
+**Owner choice — OD-4: OWNER-APPROVED — RECORDED (Option A).** No separate
+migration-ledger table. **B-authoritative and B-audit-only rejected.**
+Rationale: keep schema-version management minimal and unambiguous;
+`user_version` (OD-1(A)) remains the sole schema-version authority; avoid
+additional migration-state persistence, bootstrap complexity, consistency
+rules, and reconciliation requirements. Preserve transactional migrations,
+exact schema-shape validation, and fail-closed handling; no migration
+decision may depend on a ledger. This concerns migration-ledger persistence
+only; it does not remove or redefine ARES operational audit events.
 
 ---
 
@@ -294,6 +320,8 @@ authority/precedence rule are incomplete, however OD-1 and OD-4 are
 individually answered. Audit-only pairings need the different completeness
 condition in the last row — non-authority and discrepancy treatment — not a
 precedence rule, because no competing authority exists in that pairing.
+**Recorded pairing: OD-1(A) + OD-4(A) — no ledger and no competing authority,
+so no competing-authority precedence rule is needed.**
 
 ---
 
@@ -310,15 +338,15 @@ precedence rule, because no competing authority exists in that pairing.
    `ExecutionClock` source, and how is it wired? (Required for the expiry
    recommendation; not implemented.) The expiry *policy* itself is resolved
    as a recommendation — present and later than trusted `now_utc()`, else
-   fail closed — pending OD-2 approval.
-4. **OD-1/OD-4 authority and reconciliation [Unresolved].** For any
-   competing-authority ledger/hybrid variant, which source wins on
-   disagreement, and what are the bootstrap, atomicity, and reconciliation
-   rules? For an audit-only variant under OD-1(A) there is no competing
-   authority and no precedence rule to choose — `user_version` plus shape
-   govern — but the consistency mechanics and the discrepancy/reconciliation
-   treatment for audit-vs-authority mismatches still must be defined if that
-   variant is chosen.
+   fail closed — recorded as a required future safeguard under OD-2(A),
+   still unimplemented.
+4. **OD-1/OD-4 authority and reconciliation [Resolved by the recorded
+   pairings].** OD-1(A) + OD-4(A) are recorded: no ledger, no competing
+   authority, and therefore no competing-authority precedence, bootstrap,
+   atomicity, or reconciliation rule is needed. (For completeness: the
+   rejected competing-authority variants would have required a precedence
+   rule, and a rejected audit-only variant would have required defined
+   consistency/discrepancy treatment instead.)
 5. **OD-3 sequencing and existing-route exposure [Unresolved/unverified].**
    Is a future proposal endpoint gated on a production-IdP decision, and are
    deployment-level controls for today's unauthenticated routes in scope
@@ -334,10 +362,13 @@ precedence rule, because no competing authority exists in that pairing.
   authorized):** production rejection of `test_identity`; expiry
   present-and-future against a trusted clock with fail-closed defaults.
 - **Unresolved choices:** producer construction mechanism, test-identity
-  exclusion mechanism, clock wiring, OD-1/OD-4 authority/precedence for
-  competing-authority variants (or audit-only discrepancy treatment for the
-  non-authoritative variant), future endpoint sequencing and deployment-level
-  controls.
+  exclusion mechanism, clock wiring, future endpoint sequencing and
+  deployment-level controls. (OD-1/OD-4 authority is resolved by the recorded
+  OD-1(A) + OD-4(A) pairing: sole `user_version` authority, no ledger, no
+  competing-authority precedence rule.)
 
-**All four decisions remain UNAPPROVED. No architecture approval and no
-implementation authorization has been granted.**
+**OD-1 through OD-4 are OWNER-APPROVED — RECORDED (Option A each), as
+recorded at each Owner choice above. Phase 0.28.2 implementation is NOT
+AUTHORIZED — PENDING SEPARATE OWNER AUTHORIZATION.** Recording these
+decisions does not authorize implementation, and the unresolved safeguards
+above remain unimplemented.

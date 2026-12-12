@@ -2,17 +2,17 @@
 
 
 
-*Design-only documentation task. No product code, product tests, runtime migrations, or database DDL were implemented or executed. This document is a design deliverable only. **No architecture approval and no implementation authorization has been granted.** The four owner decisions in the Owner Decision Register below are all **UNAPPROVED**; publication of this document does not approve them or authorize Phase 0.28.2 implementation. A review branch, commits, and pushes were created as part of the documentation publication process.*
+*Design-only documentation task. No product code, product tests, runtime migrations, or database DDL were implemented or executed. This document is a design deliverable only. **Phase 0.28.2 implementation is NOT AUTHORIZED — PENDING SEPARATE OWNER AUTHORIZATION.** The four owner decisions in the Owner Decision Register below are now **OWNER-APPROVED — RECORDED (Option A each)**; recording them does not authorize Phase 0.28.2 implementation. A review branch, commits, and pushes were created as part of the documentation publication process.*
 
 
 
 ---
 
-## Owner Decision Register — Decisions Required Before Architecture Approval
+## Owner Decision Register — Owner Decisions Recorded; Implementation Not Authorized
 
 
 
-This register is the single authoritative inventory of the four owner decisions. Recommendations below are the document author's recommendations only; they are **not** approved decisions and must not be treated as settled, accepted, or authorized. No approval is inferred from existing code, a published document, a review comment, a commit, or a prior recommendation. For each entry, approval requires an explicit owner decision recorded in the project review/decision process.
+This register is the single authoritative inventory of the four owner decisions. The recommendations below were the document author's recommendations only; the owner has now explicitly selected **Option A for each of OD-1 through OD-4**, as recorded in the Status column and the paragraph following the table. No approval was inferred from existing code, a published document, a review comment, a commit, or a prior recommendation. Recording these decisions does not authorize implementation (see the implementation gate below).
 
 
 
@@ -20,17 +20,17 @@ This register is the single authoritative inventory of the four owner decisions.
 
 |---|---|---|---|---|
 
-| OD-1 | Use PRAGMA user_version as the sole schema-version authority; do not introduce a migration-ledger table. | Adopt `PRAGMA user_version` as the sole authority (Sections 3.8/7.2), with exact schema-shape validation as the guard against drift. | Alternative: introduce a migration-ledger table recording applied versions. That adds a second source of truth that can disagree with the schema actually present, and would require its own consistency/migration rules. | **UNAPPROVED** |
+| OD-1 | Use PRAGMA user_version as the sole schema-version authority; do not introduce a migration-ledger table. | Adopt `PRAGMA user_version` as the sole authority (Sections 3.8/7.2), with exact schema-shape validation as the guard against drift. | Alternative: introduce a migration-ledger table recording applied versions. That adds a second source of truth that can disagree with the schema actually present, and would require its own consistency/migration rules. | **OWNER-APPROVED — RECORDED (Option A)** |
 
-| OD-2 | Use a trusted internal ActorContext; never trust client-supplied actor identity; do not include a production identity-provider implementation in this phase. | Accept `actor` only as a server-side trusted internal `ActorContext` (Section 6.0); no production IdP in Phase 0.28.2. | Alternative: trust client-supplied identity, or build a production IdP now. Trusting client identity would let a caller impersonate any actor and defeat idempotency scoping; building a production IdP expands Phase 0.28.2 well beyond its stated scope. | **UNAPPROVED** |
+| OD-2 | Use a trusted internal ActorContext; never trust client-supplied actor identity; do not include a production identity-provider implementation in this phase. | Accept `actor` only as a server-side trusted internal `ActorContext` (Section 6.0); no production IdP in Phase 0.28.2. | Alternative: trust client-supplied identity, or build a production IdP now. Trusting client identity would let a caller impersonate any actor and defeat idempotency scoping; building a production IdP expands Phase 0.28.2 well beyond its stated scope. | **OWNER-APPROVED — RECORDED (Option A)** |
 
-| OD-3 | Do not add a public HTTP proposal-creation endpoint in Phase 0.28.2. | Keep proposal creation internal-only (no route) in this phase (Sections 6, 9.2). | Alternative: expose a public HTTP proposal-creation endpoint now. That would require authentication/transport/authorization design that this phase explicitly defers, and would widen the attack surface before OD-2 is approved. | **UNAPPROVED** |
+| OD-3 | Do not add a public HTTP proposal-creation endpoint in Phase 0.28.2. | Keep proposal creation internal-only (no route) in this phase (Sections 6, 9.2). | Alternative: expose a public HTTP proposal-creation endpoint now. That would require authentication/transport/authorization design that this phase explicitly defers, and would widen the attack surface before OD-2 is approved. | **OWNER-APPROVED — RECORDED (Option A)** |
 
-| OD-4 | Do not add a separate migration-ledger table. | Do not add a separate migration-ledger table; version authority is `PRAGMA user_version` per OD-1. | Alternative: add a migration-ledger table. It overlaps OD-1 but is a separately listed owner decision: a ledger table would need its own bootstrap, integrity, and reconciliation rules against `user_version` and actual schema shape. | **UNAPPROVED** |
+| OD-4 | Do not add a separate migration-ledger table. | Do not add a separate migration-ledger table; version authority is `PRAGMA user_version` per OD-1. | Alternative: add a migration-ledger table. It overlaps OD-1 but is a separately listed owner decision: a ledger table would need its own bootstrap, integrity, and reconciliation rules against `user_version` and actual schema shape. | **OWNER-APPROVED — RECORDED (Option A)** |
 
 
 
-OD-1 and OD-4 are listed as separate rows because they are separately recorded owner decisions in this project, even though they overlap conceptually; neither row's status implies the other's. **All four decisions remain UNAPPROVED. No architecture approval and no implementation authorization has been granted.**
+OD-1 and OD-4 are listed as separate rows because they are separately recorded owner decisions in this project, even though they overlap conceptually; neither row's status implies the other's. **Recorded owner decisions (Option A each): OD-1** — `PRAGMA user_version` is the sole schema-version authority, guarded by exact schema-shape validation (rationale: one authoritative source; avoid competing state; fail closed on unsupported versions and partial, corrupt, or mismatched schemas; shape validation is not database-file tamper protection; OD-1 does not determine OD-4). **OD-2** — trusted, server-side internal `ActorContext` only; no production IdP in this phase; B rejected, C not selected; client identity is never trusted; `ActorContext` is data, not authentication proof; the coordinator may consume `actor.actor_id` for idempotency and audit attribution but must not authenticate callers or derive trusted identity from client input; missing trusted context fails closed; still unresolved and unimplemented: production context producer, production rejection of `test_identity`, trusted `ExecutionClock` wiring and expiry enforcement; Option C would require separate architecture/security design and explicit authorization. **OD-3** — proposal creation remains internal-only; no public HTTP proposal-creation endpoint; B rejected; any future endpoint requires separate security/architecture design, including resolution of the outstanding OD-2 requirements, and explicit authorization; this decision does not secure, modify, or certify existing routes, and deployment controls remain unverified. **OD-4** — no separate migration-ledger table; B-authoritative and B-audit-only rejected; `user_version` remains the sole schema-version authority; preserve transactional migrations, exact shape validation, and fail-closed handling; no migration decision may depend on a ledger; this does not remove or redefine operational audit events. The recorded OD-1(A) + OD-4(A) pairing is coherent: no ledger and no competing authority, so no competing-authority precedence rule is needed. **All four decisions are OWNER-APPROVED — RECORDED (Option A each). Phase 0.28.2 implementation is NOT AUTHORIZED — PENDING SEPARATE OWNER AUTHORIZATION.** Recording these decisions does not authorize implementation, and the unresolved safeguards above remain unimplemented.
 
 
 
@@ -1372,7 +1372,7 @@ END;
 
 
 
-Derived from `request_idempotency_key_sha256()` and `canonical_contract_sha256()` in `execution_contracts.py` / `execution_canonical.py` at baseline `37e4dbd…`. The normalized request intent is the existing typed `OperationIntent` (Section 3.5); there is no undefined `normalized_request_intent` variable and no partial dict. The actor is a trusted internal `ActorContext` parameter — client-supplied identity is never trusted (owner decision 2, unapproved).
+Derived from `request_idempotency_key_sha256()` and `canonical_contract_sha256()` in `execution_contracts.py` / `execution_canonical.py` at baseline `37e4dbd…`. The normalized request intent is the existing typed `OperationIntent` (Section 3.5); there is no undefined `normalized_request_intent` variable and no partial dict. The actor is a trusted internal `ActorContext` parameter — client-supplied identity is never trusted (owner decision 2, Option A recorded).
 
 
 
@@ -3122,7 +3122,7 @@ Non-goals asserted by test design (future): no new proposal/approval/execute/run
 
 
 
-**Implementation is not authorized until the owner approves the decisions and the final design.** The Owner Decision Register — Decisions Required Before Architecture Approval (at the head of this document, before Section 1) documents recommendations but does not constitute approval; all four decisions (OD-1 through OD-4) remain **UNAPPROVED**. The owner must review each decision, accept or reject the recommendation, and only then may the implementation phase begin. No architecture approval and no implementation authorization has been granted by this document, its publication, or any prior commit.
+**Implementation is NOT AUTHORIZED — PENDING SEPARATE OWNER AUTHORIZATION.** The Owner Decision Register (at the head of this document, before Section 1) now records the owner's explicit selections: all four decisions (OD-1 through OD-4) are **OWNER-APPROVED — RECORDED (Option A each)**. Recording those decisions does not authorize implementation: the implementation phase may begin only after a separate, explicit owner authorization for implementation (and, for OD-2, resolution of the still-unimplemented producer, `test_identity`-rejection, and trusted-clock/expiry requirements). No implementation authorization has been granted by this document, its publication, or any prior commit.
 
 
 
@@ -3170,7 +3170,7 @@ Non-goals asserted by test design (future): no new proposal/approval/execute/run
 
 - ✅ Empty executable registry stays empty; no route, IDP, adapter, or dispatch behavior appears
 
-- ✅ All four owner decisions remain unapproved; implementation remains explicitly unauthorized
+- ✅ All four owner decisions are recorded as OWNER-APPROVED — RECORDED (Option A each); implementation remains NOT AUTHORIZED — PENDING SEPARATE OWNER AUTHORIZATION
 
 - ✅ Every material repository fact has an exact path/line/commit citation
 
@@ -3286,7 +3286,7 @@ Before committing the revised Markdown, perform a self-audit against this checkl
 
 - [ ] Empty executable registry stays empty; no route, IDP, adapter, or dispatch behavior appears.
 
-- [ ] All four owner decisions remain unapproved; implementation remains explicitly unauthorized.
+- [ ] All four owner decisions are recorded as OWNER-APPROVED — RECORDED (Option A each); implementation remains NOT AUTHORIZED — PENDING SEPARATE OWNER AUTHORIZATION.
 
 - [ ] Every material repository fact has an exact path/line/commit citation.
 
