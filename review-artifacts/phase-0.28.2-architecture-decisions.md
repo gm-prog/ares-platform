@@ -637,7 +637,7 @@ def _migrate(self) -> int:
 
 
 
-  **Two independent connections/processes racing initialization**: Multiple processes can run migration; no corruption; `SQLITE_BUSY` handled by the bounded 5-second busy timeout; on exhaustion the active transaction rolls back with a bounded `StoreError` and a later complete `initialize()` may retry. One valid schema results.
+  **Two independent connections/processes racing initialization**: Multiple processes can run migration; no corruption; `SQLITE_BUSY` handled by the bounded 5-second busy timeout; on exhaustion the active transaction rolls back with a bounded `StoreError` and a later complete `initialize()` may retry. One valid schema results. **Clarification (E3):** this describes SQLite transaction/busy handling and migration-race safety for same-host connections/processes only; it does **not** declare multi-instance ARES deployment supported. Owner-selected Choice 5 remains one active incident-manager instance using local same-host SQLite; relaxing that policy requires a separate coordination design, concurrency/locking/busy tests, and architecture review; shared/network filesystems and multi-host direct database access remain prohibited.
 
 
 
@@ -1473,6 +1473,8 @@ class _CreationFreshnessFailure(Exception):
 ```
 
 The creation transaction owner must confirm rollback completed (see §6.3/§7.3) **before** the sentinel is caught and before a separate `proposal_blocked` audit transaction starts.
+
+> **Legacy-pseudocode annotation (E1):** In the illustrative pseudocode immediately below, `now: datetime` is a legacy placeholder only and **MUST NOT** appear in the implemented coordinator contract — implementation uses an injected `ExecutionClock` (see the normative remediation note immediately above, §6.1). The shown security `assert` statements are likewise illustrative legacy pseudocode only and **MUST** be replaced in implementation by explicit bounded runtime errors raised before hashing, lookup, audit append, or mutation. This annotation changes no intended algorithm behaviour; the §6.1 remediation note controls where this pseudocode differs.
 
 ```python
 def handle_idempotent_request(
@@ -2726,9 +2728,9 @@ Identifiers are taken only from **validated schema metadata** (`foreign_key_list
 - **Owner decision boundary**: formally raising the project-wide SQLite minimum (for example by pinning a version in `pyproject.toml` or changing `requires-python`) is a **separate owner decision** and remains **UNAPPROVED** in this document; no Round 3.1 text may be read as adopting one.
 - **Probe no-row rule (all probes)**: every scalar migration/verification probe — `PRAGMA foreign_keys`, `SELECT json_valid('{}')`, initial and post-migration `PRAGMA user_version`, and the §7.6.3 fallback `SELECT COUNT(*)` — must fail closed with a bounded `StoreError` on a missing/malformed row (see §3.8 probe-handling table): pre-DDL probes before any transaction/DDL; in-transaction probes raise and roll back. No probe may index a missing row or treat absence as success.
 
-#### 7.6.6 Python runtime support — separate pending owner decision (NOT OD-1–OD-4)
+#### 7.6.6 Python runtime support — separate owner decision, Choice 6 recorded (NOT OD-1–OD-4)
 
-**Status: proposed/pending owner choice only (authorization-proposal Choice 6). This subsection adopts nothing, records no owner decision, and is not part of OD-1–OD-4.**
+**Status: owner Choice 6 recorded 2026-12-12 (authorization proposal §3) — the owner accepted `requires-python >=3.13` as the project-wide Python support-floor decision. That acceptance is a support-policy decision only: no runtime, source, CI, or container change is implemented or authorized by it. This subsection is not part of OD-1–OD-4.**
 
 - **[Verified]** Python 3.10 reached end-of-life on **2026-10-01**; final release 3.10.22; no further security updates (<https://devguide.python.org/versions/>; <https://www.python.org/downloads/release/python-31022/>, accessed 2026-12-12). Python 3.11 is in security-only maintenance with end-of-life 2027-10; 3.13/3.14/3.15 have longer runways (same source).
 - **[Verified]** Pinned baseline: `pyproject.toml:10` `requires-python = ">=3.10"`; CI selects **only** Python 3.10 (`ci.yml:35,80`) on floating runners; incident/anomaly/payment Dockerfiles use floating `python:3.11-slim` (incident `Dockerfile:1`), base service `python:3.10-slim`; no digest pinning. Tested runtime (CI 3.10) therefore differs from shipped runtime (container 3.11) — a misleading assurance gap.
@@ -3209,7 +3211,7 @@ Non-goals asserted by test design (future): no new proposal/approval/execute/run
 
 - ✅ External references support only the claims attributed to them
 
-- ✅ Only the existing architecture Markdown artifact is changed in the review branch commit
+- ✅ [Historical/superseded publication snapshot — true of the earliest review-branch commits only; the current review branch contains three governance artifacts relative to main: this addendum, the Owner Decision Brief, and the Implementation-Authorization Proposal] Only the existing architecture Markdown artifact is changed in the review branch commit
 
 - ✅ Push is a normal fast-forward; no force push, new branch, PR, or main change
 
@@ -3219,7 +3221,7 @@ Non-goals asserted by test design (future): no new proposal/approval/execute/run
 
 - ✅ No `requires-python` change and no project-wide SQLite minimum is adopted or implied; any such change remains a separate **UNAPPROVED** owner decision
 - ✅ Every migration/verification `fetchone()[0]` probe (`foreign_keys`, `json_valid`, initial/post-migration `user_version`, fallback FK `COUNT(*)`) has a specified bounded-`StoreError` no-row behavior and transaction boundary (§3.8 probe table; §7.6.5); simulated-shape tests are not claimed as old-runtime execution
-- ✅ Python runtime support is recorded as a **separate pending** owner decision (§7.6.6; not OD-1–OD-4, no floor adopted): Python 3.10 EOL 2026-10-01 verified against primary sources; `>=3.13` floor + CI/container alignment + digest pinning are recommendations only; CPython 3.13's SQLite ≥3.15.2 build requirement is distinguished from any ARES SQLite minimum
+- ✅ Python runtime support is recorded as a **separate** owner decision (§7.6.6; not OD-1–OD-4): Python 3.10 EOL 2026-10-01 verified against primary sources; the owner accepted `requires-python >=3.13` (+ CI/container alignment + digest pinning) as the project-wide support-floor decision on 2026-12-12 (authorization-proposal Choice 6), but no runtime, source, CI, or container change is implemented or authorized by that acceptance; CPython 3.13's SQLite ≥3.15.2 build requirement is distinguished from any ARES SQLite minimum, which remains UNAPPROVED (Choice 2 deferred; none adopted)
 
 - ✅ Replay validation receives `expected_scope` and binds key digest, exact expected scope, and linked resource type **before** replay/conflict classification, on both the fast-hit locked re-read and the concurrent-winner path (R3.1-B)
 

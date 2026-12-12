@@ -18,13 +18,18 @@ OD-1 and OD-4 remain separate decisions; neither implies the other.
 
 - Product source: main `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`.
 - Architecture addendum:
-  `review-artifacts/phase-0.28.2-architecture-decisions.md` at
-  `d52a4f07b5aa73543409b64f6da7dcdbd65752ea` (Owner Decision Register
-  lines 19–33; §9.3 gate line 3125).
+  `review-artifacts/phase-0.28.2-architecture-decisions.md` on review-branch
+  baseline `abb611042bccb89b12b532609b03eac1b41153f0` (see its Owner
+  Decision Register at the document head and §9.3 “Gate”; stable headings
+  are used deliberately instead of mutable line numbers).
 - Owner Decision Brief:
-  `review-artifacts/phase-0.28.2-owner-decision-brief.md` at the same commit.
-- Readiness audit: delivered in session at `d52a4f0…`, status CONDITIONALLY
-  READY. Its conditions are the owner choices in §3 of this proposal.
+  `review-artifacts/phase-0.28.2-owner-decision-brief.md` on the same
+  review-branch baseline.
+- Readiness audit: delivered in session, status CONDITIONALLY READY. Its
+  conditions were the six owner choices in §3 of this proposal; all six
+  were explicitly resolved by the 2026-12-12 Owner Decision Session and
+  are recorded in §3. Implementation remains unauthorized (see the final
+  authorization block).
 
 **How to read this proposal.** Claims are tagged **[Verified]** (confirmed
 at the pinned sources), **[Design requirement]** (specified in the addendum;
@@ -238,7 +243,10 @@ Either way: `ActorContext`, Pydantic, `frozen=True`, and Protocols are not
 authentication or sandboxing; client JSON must never create a privileged
 context; missing trusted context fails closed with no synthesized fallback.
 
-**Owner choice — Choice 1: ☐ A ☐ B ☐ Defer. Decision: ____________**
+**Owner choice — Choice 1: ☑ A ☐ B ☐ Defer. Decision: Option A —
+privileged production proposal creation disabled throughout Phase 0.28.2;
+production identity enablement deferred to a separate, independently
+designed and authorized milestone (owner decision session, 2026-12-12).**
 
 ### Owner Choice 2 — F3 / SQLite compatibility posture
 
@@ -283,9 +291,15 @@ only — they are **not** evidence that an old SQLite runtime was executed,
 and no such claim may be made. The §7.6 capability-detection/fallback
 design is preserved unchanged; this adopts no SQLite minimum.
 
-**Owner choice — Choice 2: ☐ Defer minimum decision (recommended)
-☐ Decide minimum now (separate record). SQLite minimum: ☐ none adopted
-☐ (specify version, separate record). Decision: ____________**
+**Owner choice — Choice 2: ☑ Defer minimum decision (recommended)
+☐ Decide minimum now (separate record). SQLite minimum: ☑ none adopted
+☐ (specify version, separate record). Decision: Defer minimum decision —
+retain §7.6 as designed (positive result-shape detection, documented
+fallbacks, fail closed); no project-wide SQLite minimum adopted; the
+separate SQLite-minimum decision remains UNAPPROVED; future in-image
+diagnostics, simulated PRAGMA-shape tests, and bounded `StoreError`
+handling for all scalar probes preserved (owner decision session,
+2026-12-12).**
 
 ### Owner Choice 3 — F5 hardening requirements (**recommendation: accept as binding**, split by trust boundary)
 
@@ -317,8 +331,15 @@ items are in-scope only as §5 Phase 4 work **after** the separately
 specified/reviewed non-IdP trust-mechanism prerequisite — selecting B or
 granting bounded implementation does not bypass it.
 
-**Owner choice — Choice 3: ☐ Accept as binding (as split above) ☐ Amend ☐ Defer.**
-**Decision: ____________**
+**Owner choice — Choice 3: ☑ Accept as binding (as split above) ☐ Amend ☐ Defer.**
+**Decision: Accept as binding, split by trust boundary — in-phase: injected
+`ExecutionClock` (caller-controlled `now: datetime` removed), fail closed on
+unavailable/untrusted/failing clock, no security-relevant `assert`,
+clock/scope-mismatch tests proving zero persisted mutation, harness expiry
+not production proof; under Choice 1-A deferred to the identity-enablement
+milestone: production trusted producer, production `test_identity`
+rejection, required actor expiry, production trusted-clock wiring (owner
+decision session, 2026-12-12).**
 
 ### Owner Choice 4 — Production rollback / backup posture **[Owner choice — blank]**
 
@@ -332,7 +353,7 @@ through migration, verification, and successful commit**; restore +
 migration rehearsed on a scratch copy before any production migration;
 **no automatic downgrade path**.
 
-- ☐ **Confirm** the documented maintenance-mode `Connection.backup()`
+- ☑ **Confirm** the documented maintenance-mode `Connection.backup()`
   sequence above.
 - ☐ **Specify an owner-approved alternative** with its safeguards recorded
   here / in an attached record: ______________________________________
@@ -366,9 +387,15 @@ closed even if implementation is separately granted:
 - RPO (recovery point objective): ______________
 - RTO (recovery time objective): ______________
 
-**Owner choice — Choice 4: ☐ Confirm ☐ Alternative (recorded) ☐ Defer.
-Decision: ____________ Policy values settled (required before production
-migration): ☐ all four recorded above ☐ not yet — production gate closed.**
+**Owner choice — Choice 4: ☑ Confirm ☐ Alternative (recorded) ☐ Defer.
+Decision: Confirm the documented maintenance-mode `Connection.backup()`
+sequence as-is — writer draining, verified backup outside the source
+volume, writes blocked through migration/verification/commit, scratch-copy
+restore rehearsal, no automatic downgrade, all fail-closed branches
+unweakened (owner decision session, 2026-12-12). Policy values settled
+(required before production migration): ☐ all four recorded above
+☑ not yet — production gate closed (retention, encryption/access, RPO, RTO
+left blank pending separate operational decisions).**
 
 ### Owner Choice 5 — Deployment posture **[Owner choice — blank]**
 
@@ -386,7 +413,7 @@ architecture review. The PostgreSQL evaluation triggers in §2.3 are
 preserved unchanged; confirming this posture introduces **no database
 migration and no generalized database abstraction**.
 
-- ☐ **Confirm** the single-active-instance / local same-host-storage
+- ☑ **Confirm** the single-active-instance / local same-host-storage
   posture and its restrictions above.
 - ☐ **Specify an alternative** — recorded here: ________________________
   An alternative posture **requires separate architecture review** and is
@@ -394,8 +421,13 @@ migration and no generalized database abstraction**.
 - ☐ **Defer** — the **production-deployment gate remains closed** until
   this choice is recorded.
 
-**Owner choice — Choice 5: ☐ Confirm ☐ Alternative (separate review
-required) ☐ Defer. Decision: ____________**
+**Owner choice — Choice 5: ☑ Confirm ☐ Alternative (separate review
+required) ☐ Defer. Decision: Confirm single-active-instance / local
+same-host-storage posture — shared/network FS and multi-host DB access
+prohibited; PostgreSQL triggers preserved; relaxation only via separate
+coordination design + concurrency tests + architecture review;
+single-instance is ARES conservative policy, not a SQLite mandate (owner
+decision session, 2026-12-12).**
 
 ### Owner Choice 6 — Python runtime support and CI/container alignment **[Owner choice — blank; pre-implementation condition]**
 
@@ -446,7 +478,7 @@ pre-implementation condition, distinct from Choice 2 (SQLite) and from the
 Choice 4/5 production gates. No `pyproject.toml`, CI, Dockerfile, or
 requirement is changed by this proposal.
 
-- ☐ **Accept recommendation** (`>=3.13` floor + CI/container alignment +
+- ☑ **Accept recommendation** (`>=3.13` floor + CI/container alignment +
   digest pinning/cadence as above).
 - ☐ **Alternative supported floor** (record version + dependency/lifecycle
   evidence): ______________________________________________________
@@ -456,9 +488,27 @@ requirement is changed by this proposal.
   marked (see final authorization block); implementation may not begin
   until a satisfying option above is recorded instead.
 
-**Owner choice — Choice 6: ☐ Accept recommendation ☐ Alternative
+**Owner choice — Choice 6: ☑ Accept recommendation ☐ Alternative
 (evidence recorded) ☐ Temporary EOL acceptance (time-bounded record)
-☐ Defer. Decision: ____________**
+☐ Defer. Decision: Accept recommendation — `requires-python >=3.13`
+project-wide floor; CI on floor + build/test all four service images with
+in-image Python recorded; per-service dependency/platform verification
+(incl. resolved CPU PyTorch; 3.14/3.15 evaluated on evidence, newest not
+auto-selected); per-image digest pinning + re-pin cadence; no Python 3.10
+in CI/any image absent a separate time-bounded EOL risk record; Python
+floor distinct from Choice 2 (SQLite minimum remains deferred/UNAPPROVED;
+CPython 3.13 SQLite build requirement is not an ARES minimum) (owner
+decision session, 2026-12-12).**
+
+**Owner decision session record (2026-12-12):** Choices 1–6 explicitly
+selected and recorded above — 1: A (production creation disabled); 2:
+Defer minimum (none adopted, SQLite minimum UNAPPROVED); 3: Accept as
+binding (split by trust boundary); 4: Confirm documented backup sequence
+(four policy values blank — production-migration gate closed); 5: Confirm
+single-instance/local same-host posture; 6: Accept recommendation
+(`>=3.13` floor). No implementation authorization and no production
+authorization were granted or marked in this session; both gates below
+remain blank.
 
 ## 4. Contract-wording reconciliation (proposal only — no source edited)
 
@@ -623,18 +673,25 @@ Authorization, if granted, is conditional on the implementation demonstrating:
 
 ## 7. Documentation hygiene items (F2/F4) recorded by this proposal
 
-- Addendum lines 742, 764, 780, 798, 810 (“all four owner decisions remain
-  UNAPPROVED”) are **historical round-preservation statements**, superseded
-  for current status by the Owner Decision Register (lines 19–33) and §9.3.
-  They must be read as history, and a future editorial pass should annotate
-  them as such. No current-status meaning attaches to them.
+- The “all four owner decisions remain UNAPPROVED” preservation statements
+  in the addendum’s round-history subsections (§3.11–§3.16) are
+  **historical round-preservation statements**, superseded for current
+  status by the Owner Decision Register (document head) and §9.3 “Gate”.
+  They are preserved as history and must be read as such; no current-status
+  meaning attaches to them.
 - Addendum §10 ticks are **static/design review outcomes**, not executed
   tests; §11 is an unchecked pre-publication template. The only test
-  contract is §8 (NOT RUN). Stale publication-scope wording (e.g., §10 line
-  3179) must not be relied on at current HEAD.
-- The genuinely still-UNAPPROVED decision in the addendum is only the
-  separate project-wide SQLite minimum (lines 692, 2705, 3187) — pending
-  Owner Choice 2.
+  contract is §8 (NOT RUN). Any stale publication-scope wording in §10 is
+  labelled there as a historical/superseded snapshot and must not be relied
+  on at current HEAD.
+- The six owner choices in §3 of this proposal were explicitly recorded by
+  the 2026-12-12 Owner Decision Session (see the dated session record in
+  §3). The genuinely still-UNAPPROVED decision in the addendum remains
+  only the separate project-wide SQLite minimum (§7.6.5) — Choice 2 was
+  recorded as **defer; none adopted**, so no minimum exists. This is
+  distinct from the six recorded choices, including Choice 6’s accepted
+  Python floor, which creates no SQLite minimum (CPython’s SQLite build
+  requirement is not an ARES minimum).
 
 ## 8. Independent review and CI gates (if authorized)
 
