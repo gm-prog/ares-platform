@@ -99,8 +99,11 @@ include no production identity-provider implementation? **UNAPPROVED.**
 
 **Options.** (A) Trusted internal `ActorContext` only, no production IdP
 *(recommendation)*. (B) Trust client-supplied identity. (C) Build a production
-IdP now. **No production IdP implementation is included in this phase under
-any option decided here.**
+IdP now — a genuine, explicitly scope-expanding alternative. Choosing (C)
+would require separate architecture/security design and explicit owner
+authorization for that expanded scope; selecting (C) here does not itself
+authorize implementation. Under the recommendation (A), no production IdP
+implementation is included in this phase.
 
 **Trust boundary.**
 
@@ -162,8 +165,9 @@ any option decided here.**
 
 - *Security:* trust is exactly as strong as the trusted producer boundary;
   option (B) lets any caller impersonate any actor and defeat actor-scoped
-  idempotency and audit attribution. Option (C) is the real fix but is
-  substantial deferred design.
+  idempotency and audit attribution. Option (C) is the real fix but is a
+  substantial scope expansion requiring separate design and explicit owner
+  authorization; choosing it here does not authorize implementation.
 - *Operational:* no login/token machinery ships this phase; “trusted
   internal” must never be read as “the current API authenticates callers”
   (see OD-3).
@@ -181,7 +185,8 @@ verifying a signed, audience-bound IdP assertion server-side — proof verified
 server-side, not asserted by the client).
 
 **Owner choice — OD-2 (UNAPPROVED):** approve recommendation (A) / choose
-alternative (B or C) / defer.
+alternative (B, or C as a separately designed and separately authorized scope
+expansion — choosing C does not authorize implementation) / defer.
 
 ---
 
@@ -201,15 +206,17 @@ abuse controls) is avoided rather than retrofitted, and properly depends on
 OD-2's eventual resolution.
 
 **This does not secure existing HTTP routes [Verified].** OD-3 prevents adding
-a sensitive surface; it does not protect the existing API. The inspected
-FastAPI source has **no authentication middleware and no authentication
-dependency**: the app is constructed plainly
-(`services/incident_service/main.py:250` at main `37e4dbd…`), every route
-depends only on `get_store` (11 occurrences, lines 329–1149), there is no
-`add_middleware`/security dependency, and the code itself calls the telemetry
-endpoint “unauthenticated” (lines 111–114). No proposal route exists in the
-route inventory (`main.py:328-1155`). Proposal contracts exist without HTTP
-binding (`execution_contracts.py:748-771`).
+a sensitive surface; it does not protect the existing API. At pinned main
+`37e4dbd…`, `services/incident_service/main.py` has **13 route decorators**
+(lines 328–1139) and **11 `Depends(get_store)` occurrences** (lines
+329–1149) — not every route uses `get_store`, and `get_store` is not
+authentication: it only returns the process-wide store
+(`main.py:226-232`). No authentication middleware and no authentication
+dependency were found (no `add_middleware`, no authentication/security
+dependency); the app is constructed plainly (`main.py:250`), and the code
+itself calls the telemetry endpoint “unauthenticated” (lines 111–114). No
+proposal route exists in the route inventory (`main.py:328-1155`). Proposal
+contracts exist without HTTP binding (`execution_contracts.py:748-771`).
 
 **[Unresolved / unverified]** Deployment-level controls (reverse proxy,
 network policy, mTLS) are **unverified** — nothing in the repository evidences
@@ -231,23 +238,40 @@ is authoritative; OD-4 asks whether the table exists. Approving one never
 implies the other (addendum line 33).
 
 **Options.** (A) No ledger *(recommendation; the recommended pairing with
-OD-1(A))*. (B) Ledger table added, in any role.
+OD-1(A))*. (B) Ledger table added, in one of two distinct roles that must not
+be conflated: (B-authoritative) an authoritative migration ledger, or
+(B-audit-only) a non-authoritative audit-only ledger.
 
-**Consequences.** A ledger is a second source of truth requiring bootstrap
-rules (creating the table that records its own creation), integrity rules,
-atomicity rules, and reconciliation/precedence rules against `user_version`
-and actual schema shape. Its only offsetting benefit is an audit trail
-`user_version` cannot provide — obtainable only if its role is defined. **Any
-ledger or hybrid option must define authority/precedence, bootstrap,
-atomicity, and reconciliation before it is coherent.** At pinned main no
-ledger exists (`store.py:49-127` declares the only four tables).
+**Consequences.** An *authoritative* ledger is a second source of truth
+requiring bootstrap rules (creating the table that records its own creation),
+integrity rules, atomicity rules, and reconciliation/precedence rules against
+`user_version` and actual schema shape. A *non-authoritative audit-only*
+ledger is different in kind: if `user_version` remains the sole authority
+(OD-1(A)), an audit-only ledger **cannot override migration decisions** — it
+cannot authorize, redirect, or veto a migration, which is governed solely by
+`user_version` plus exact schema shape. Because no competing authority exists
+in that pairing, no competing-authority precedence rule is required; instead
+the audit-only variant must define (i) that non-authority explicitly, (ii)
+consistency mechanics for when/how audit rows are written relative to a
+migration, and (iii) discrepancy treatment: any discrepancy between the
+audit-only ledger and `user_version`/schema is preserved and surfaced as an
+audit-integrity finding for reconciliation, governs no migration decision,
+and neither record is silently rewritten to force agreement. Either ledger
+role's only offsetting benefit over (A) is an audit trail `user_version`
+cannot provide — obtainable only if the role is defined as above. **A
+competing-authority ledger or hybrid must define authority/precedence,
+bootstrap, atomicity, and reconciliation before it is coherent; an audit-only
+ledger must instead define non-authority, consistency, and discrepancy
+treatment.** At pinned main no ledger exists (`store.py:49-127` declares the
+only four tables).
 
 **Evidence.** `store.py:49-127` at main `37e4dbd…`; addendum lines 23, 29, 33
 at `4762865…`.
 
 **Owner choice — OD-4 (UNAPPROVED):** approve recommendation (A) / choose
-alternative (B, with authority/precedence, bootstrap, atomicity, and
-reconciliation rules defined) / defer.
+alternative (B-authoritative, with authority/precedence, bootstrap, atomicity,
+and reconciliation rules defined; or B-audit-only, with non-authority,
+consistency, and discrepancy treatment defined) / defer.
 
 ---
 
@@ -256,12 +280,15 @@ reconciliation rules defined) / defer.
 | OD-1 authority | OD-4 ledger? | Coherence |
 | --- | --- | --- |
 | `user_version` sole (A) | No (A) | Coherent — **recommended pairing** |
-| Ledger authoritative (B) | Yes (B) | Coherent, but needs full bootstrap/integrity/reconciliation design |
-| Both stored (C) | Yes (B) | Coherent **only** with an explicit precedence rule: which wins on disagreement, plus bootstrap and atomicity rules |
-| `user_version` sole (A) | Yes, audit-only (B) | Coherent **only** if “never an authority” is explicit — still requires a precedence rule |
+| Ledger authoritative (B) | Yes, authoritative (B-authoritative) | Coherent, but needs full bootstrap/integrity/atomicity design plus an explicit precedence rule (competing authority) |
+| Both stored (C) | Yes, authoritative (B-authoritative) | Coherent **only** with an explicit precedence rule: which wins on disagreement, plus bootstrap and atomicity rules |
+| `user_version` sole (A) | Yes, audit-only (B-audit-only) | Coherent without any competing-authority precedence rule, provided non-authority is explicit: the ledger cannot override migration decisions, and consistency plus discrepancy/reconciliation treatment are defined |
 
-Any ledger/hybrid combination without an explicit authority/precedence rule
-is incomplete, however OD-1 and OD-4 are individually answered.
+Competing-authority ledger/hybrid combinations without an explicit
+authority/precedence rule are incomplete, however OD-1 and OD-4 are
+individually answered. Audit-only pairings need the different completeness
+condition in the last row — non-authority and discrepancy treatment — not a
+precedence rule, because no competing authority exists in that pairing.
 
 ---
 
@@ -279,9 +306,14 @@ is incomplete, however OD-1 and OD-4 are individually answered.
    recommendation; not implemented.) The expiry *policy* itself is resolved
    as a recommendation — present and later than trusted `now_utc()`, else
    fail closed — pending OD-2 approval.
-4. **OD-1/OD-4 precedence [Unresolved].** For any ledger/hybrid variant, which
-   source wins on disagreement, and what are the bootstrap, atomicity, and
-   reconciliation rules?
+4. **OD-1/OD-4 authority and reconciliation [Unresolved].** For any
+   competing-authority ledger/hybrid variant, which source wins on
+   disagreement, and what are the bootstrap, atomicity, and reconciliation
+   rules? For an audit-only variant under OD-1(A) there is no competing
+   authority and no precedence rule to choose — `user_version` plus shape
+   govern — but the consistency mechanics and the discrepancy/reconciliation
+   treatment for audit-vs-authority mismatches still must be defined if that
+   variant is chosen.
 5. **OD-3 sequencing and existing-route exposure [Unresolved/unverified].**
    Is a future proposal endpoint gated on a production-IdP decision, and are
    deployment-level controls for today's unauthenticated routes in scope
@@ -297,8 +329,10 @@ is incomplete, however OD-1 and OD-4 are individually answered.
   authorized):** production rejection of `test_identity`; expiry
   present-and-future against a trusted clock with fail-closed defaults.
 - **Unresolved choices:** producer construction mechanism, test-identity
-  exclusion mechanism, clock wiring, OD-1/OD-4 precedence rule, future
-  endpoint sequencing and deployment-level controls.
+  exclusion mechanism, clock wiring, OD-1/OD-4 authority/precedence for
+  competing-authority variants (or audit-only discrepancy treatment for the
+  non-authoritative variant), future endpoint sequencing and deployment-level
+  controls.
 
 **All four decisions remain UNAPPROVED. No architecture approval and no
 implementation authorization has been granted.**
