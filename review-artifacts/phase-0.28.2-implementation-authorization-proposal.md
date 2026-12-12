@@ -1,0 +1,319 @@
+# Phase 0.28.2 — Implementation-Authorization Proposal
+
+**Status: PROPOSAL ONLY. Phase 0.28.2 implementation is NOT AUTHORIZED —
+PENDING SEPARATE OWNER AUTHORIZATION.** This document asks the owner to
+decide whether to authorize implementation, and on what scope. Creating,
+reviewing, or publishing this proposal does not authorize implementation,
+does not start any phase below, and does not change any recorded decision.
+
+**Preserved owner decisions (unchanged by this proposal):** OD-1(A)
+`PRAGMA user_version` sole schema-version authority + exact shape
+validation; OD-2(A) trusted server-side internal `ActorContext` only, no
+production identity provider in this phase (B rejected, C not selected);
+OD-3(A) internal-only proposal creation, no public HTTP endpoint (B
+rejected); OD-4(A) no migration-ledger table (both B variants rejected).
+OD-1 and OD-4 remain separate decisions; neither implies the other.
+
+**Evidence baselines (pinned, read-only):**
+
+- Product source: main `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`.
+- Architecture addendum:
+  `review-artifacts/phase-0.28.2-architecture-decisions.md` at
+  `d52a4f07b5aa73543409b64f6da7dcdbd65752ea` (Owner Decision Register
+  lines 19–33; §9.3 gate line 3125).
+- Owner Decision Brief:
+  `review-artifacts/phase-0.28.2-owner-decision-brief.md` at the same commit.
+- Readiness audit: delivered in session at `d52a4f0…`, status CONDITIONALLY
+  READY. Its conditions are the owner choices in §3 of this proposal.
+
+**How to read this proposal.** Claims are tagged **[Verified]** (confirmed
+at the pinned sources), **[Design requirement]** (specified in the addendum;
+not implemented), **[Required safeguard — not implemented]**, or
+**[Owner choice]** (presented for decision; nothing here decides it).
+No evidence, test result, or trust mechanism is invented.
+
+---
+
+## 1. Verified baseline facts
+
+- **[Verified]** At pinned main, `IncidentStore.initialize()` runs
+  `CREATE TABLE IF NOT EXISTS` baseline statements and stamps no version
+  (`services/incident_service/store.py:341-350`); no `user_version`
+  anywhere in `services/` at the pin. The migration primitives the design
+  builds on exist: `_connect` (`store.py:288`, `isolation_level=None`,
+  enables `foreign_keys`/busy timeout before yield), `_write`
+  (`store.py:311`, sole `BEGIN IMMEDIATE` owner, rollback on error),
+  `BUSY_TIMEOUT_SECONDS = 5.0` (`store.py:47`).
+- **[Verified]** `IdentityProvider` and `ExecutionClock` are Protocols
+  only (`services/incident_service/execution_capabilities.py:62-81`;
+  module header lines 1–5: contracts only, nothing implemented). The only
+  implementations at the pin are test doubles (`DummyIdentityProvider`
+  returning `None`, `DummyClock`,
+  `services/incident_service/test_execution_capabilities.py:30-35, 62-67`).
+  `ActorContext` is a data contract, not authentication proof; Pydantic
+  validation and `frozen=True` do not authenticate a caller
+  (`execution_contracts.py:524-539`). A Protocol is a shape, not a sandbox
+  (`execution_capabilities.py:19-29`).
+- **[Verified]** `services/incident_service/main.py` at the pin has 13
+  route decorators, 11 `Depends(get_store)`, no `add_middleware`, no
+  authentication dependency, and no proposal route; `get_store` returns
+  the process-wide store and is not authentication. Deployment-level
+  controls (reverse proxy, network policy, mTLS) are **unverified** —
+  nothing in the repository evidences them.
+- **[Verified]** `pyproject.toml:10` sets `requires-python = ">=3.10"`;
+  no project SQLite minimum is pinned anywhere.
+- **[Design requirement]** Addendum §8 items 1–139 are future acceptance
+  specifications. **None have been run.** No DDL has been executed and no
+  database migrated for Phase 0.28.2. Addendum §10 ticks record design
+  review, not executed tests (see §7 below).
+
+## 2. Scope proposed for authorization
+
+### 2.1 In scope (if authorized, subject to §3 choices)
+
+1. **Migration runner** per addendum §3.8/§7: exact-shape classification of
+   `user_version` 0/1/2, single `BEGIN IMMEDIATE` transaction, separate-`if`
+   progression to v2 in one invocation, verify-before-COMMIT, bounded busy
+   classification (§7.4), and the §7.5 helper contracts
+   (`is_database_empty`, `validate_baseline_schema`,
+   `validate_phase_0_27_schema_shape`,
+   `apply_0_28_2_additive_migration`, `verify_schema`).
+2. **SQLite compatibility protocol** per §7.6 (positive result-shape
+   detection; `main.sqlite_master` catalog; documented fallbacks; fail
+   closed when a required property cannot be proven) — breadth subject to
+   Owner Choice 2 (§3).
+3. **Additive persistence** per §§4–5: `source_snapshots` (19 columns, three
+   bodies, legacy + additive digests, aggregate envelope), `operation_proposals`,
+   `request_idempotency`, `execution_audit_events` (append-only triggers,
+   `ON DELETE RESTRICT`, no lifecycle columns, no polymorphic FK).
+4. **Replay validation** per §4.3 stages A–F in order, including stage-D
+   semantic body-to-row binding against captured row metadata only.
+5. **Internal coordinator** per §6: server-derived idempotency scope from
+   trusted `actor_id`, B0 existence probe + locked re-read, creation
+   freshness inside the write transaction, blocked-event transaction only
+   after confirmed rollback, exactly-one audit event per outcome class.
+6. **Acceptance suite** implementing §8 items 1–139 as future tests
+   (NOT RUN at proposal time), plus the additions in §6 below.
+
+### 2.2 Explicit non-goals (unchanged; require separate design + authorization)
+
+- No public HTTP proposal/approval/execute/cancel/recovery endpoint (OD-3(A)).
+- No production identity provider (OD-2(A)); no trusting client-supplied identity.
+- No approval creation/consumption, dispatch, adapters, verifier, recovery
+  worker, queue, or real-world operation capability.
+- No changes to Phase 0.25/0.26/0.27 semantics; `RemediationPlan` flags unchanged.
+- No migration ledger (OD-4(A)); no idempotency GC/tombstone compaction;
+  no proposal-lifecycle persistence.
+- No securing, modifying, or certifying existing HTTP routes; no deployment
+  changes or deployment-control claims.
+- No project-wide SQLite minimum or `requires-python` change implied
+  (separate owner decision, still UNAPPROVED — Owner Choice 2).
+- No direct commits to main, no merge, under this proposal.
+
+## 3. Owner choices to resolve (this proposal decides none of them)
+
+### Owner Choice 1 — F1 / OD-2 safeguards placement
+
+**Option A (recommended): privileged production proposal creation stays
+disabled in Phase 0.28.2.** Implementation covers internal/test composition
+only. Production proposal creation remains disabled (fail-closed: no
+trusted producer ⇒ no privileged creation) until a trusted server-side
+producer, production `test_identity` rejection, and trusted-clock expiry
+checks are separately specified, implemented, and tested. *Recommendation
+basis:* OD-2(A) excludes a production IdP, and no valid non-IdP trust
+source is currently evidenced in the repository. This recommendation would
+change only if a concrete non-IdP trust source is evidenced — e.g., a named
+server-side component that authenticates/authorizes before constructing
+`ActorContext`, with its deployment attestation — presented in a follow-up
+design, not asserted here.
+
+**Option B: make the safeguards explicit Phase 0.28.2 deliverables.** The
+producer, production `test_identity` rejection, and trusted-clock expiry
+enforcement are implemented and tested in this phase under a credible,
+separately specified trust mechanism. This expands scope and risk; the
+mechanism must be specified (component, authentication before construction,
+composition rejection point, clock source/failure behavior) and separately
+reviewed before implementation. Option B does **not** introduce a
+production IdP (OD-2(A) preserved) and does not authorize itself.
+
+Either way: `ActorContext`, Pydantic, `frozen=True`, and Protocols are not
+authentication or sandboxing; client JSON must never create a privileged
+context; missing trusted context fails closed with no synthesized fallback.
+
+**Owner choice — Choice 1: ☐ A ☐ B ☐ Defer. Decision: ____________**
+
+### Owner Choice 2 — F3 / SQLite compatibility posture
+
+**Option A (retain full compatibility):** keep Python 3.10 / SQLite
+3.7.15-floor compatibility as designed in §7.6 — positive shape detection,
+fallbacks, fail-closed — validated by real oldest-runtime testing plus
+simulated-shape tests for runtimes that cannot be executed locally.
+*Feasibility caveat stated plainly:* an executably-old SQLite may not be
+available in every CI environment; where it is not, simulated shapes plus a
+documented capability limitation (fail-closed at runtime) are the evidence,
+and that limitation must be recorded, not smoothed over.
+
+**Option B (separate minimum decision first):** the owner first decides a
+project-wide minimum SQLite version through its own decision record; only
+then may §7.6 be narrowed to that floor. Until/unless that happens:
+`pyproject.toml` is unchanged, no minimum is implied anywhere, and the
+separate SQLite-minimum decision remains **UNAPPROVED**.
+
+**Additional requirement under either option:** `PRAGMA foreign_keys`
+verification must handle the pragma returning **no row** (e.g., unsupported
+build) by failing closed *before* any DDL or transaction opens — never by
+indexing a missing row or treating absence as success. The current §3.8
+pseudocode fetches the value before the write transaction; the
+implementation must make the no-row case an explicit bounded `StoreError`.
+
+**Owner choice — Choice 2: ☐ A ☐ B ☐ Defer. SQLite minimum: ☐ none adopted
+☐ (specify version, separate record). Decision: ____________**
+
+### Owner Choice 3 — F5 hardening requirements (recommended as binding acceptance conditions under either Choice 1 option)
+
+- **Injected trusted time:** production timestamps and expiry/freshness
+  decisions derive from an injected trusted `ExecutionClock`; arbitrary
+  caller-supplied datetimes are not accepted as “now” in production
+  composition (test harnesses may inject fixed clocks). Unavailable,
+  untrusted, or failing clock ⇒ fail closed before privileged use.
+- **No security-relevant `assert`:** scope/actor agreement and similar
+  guards raise explicit bounded errors at runtime; `assert` is not a
+  control (it vanishes under `-O`).
+- **Required tests:** clock-unavailable, clock-untrusted, expired-context,
+  missing-expiry, `test_identity`-in-production-composition, and
+  scope-mismatch cases each fail closed with no DB mutation.
+
+**Owner choice — Choice 3: ☐ Accept as binding ☐ Amend ☐ Defer.**
+**Decision: ____________**
+
+## 4. Contract-wording reconciliation (proposal only — no source edited)
+
+**Mismatch [Verified]:** `execution_capabilities.py:75` describes
+`IdentityProvider` as “the coordinator never reads identity fields,” while
+the addendum coordinator correctly consumes trusted `actor.actor_id` for
+server-derived idempotency scope and audit attribution (§6.1/§6.3). The
+shorthand is wrong as a coordinator fact and must never be quoted as one.
+
+**Proposed replacement wording** (for a future authorized source change;
+not applied by this proposal):
+
+> “Trusted identity boundary. The coordinator does not authenticate
+> callers and does not derive identity from client input; it consumes the
+> trusted `ActorContext.actor_id` supplied by this provider solely for
+> idempotency scoping and audit attribution. `ActorContext` is data, not
+> authentication proof.”
+
+## 5. Phased plan, rollback, and migration (effective only if authorized)
+
+- **Phase 0 — Request settlement:** record Choices 1–3; apply the §7
+  editorial annotations in a docs-only commit; confirm §8 acceptance list.
+- **Phase 1 — Migration foundations:** §7.6 helpers + §3.8 runner +
+  §7.5 helpers, with focused tests (items 1–11, 65–92, 106–116). Gate:
+  independent review; oldest-runtime/simulated-shape evidence per Choice 2.
+- **Phase 2 — Persistence:** §§4–5 DDL + write/read paths, snapshot
+  envelope, proposal canonical-body rule, audit projections/triggers
+  (items 12–30, 42–46, 62–64). Gate: independent review.
+- **Phase 3 — Coordinator (internal-only):** §6 flow incl. replay binding,
+  blocked path, busy classification (items 31–61, 90–105, 117–139).
+  Gate: independent review + full §8 suite green.
+- **Phase 4 — (only if Choice 1-B selected)** producer/`test_identity`/
+  clock safeguards with their own design review and tests (Choice 3 list).
+  Under Choice 1-A this phase does not exist; production creation stays
+  disabled.
+
+**Rollback/migration plan.**
+- All migration DDL and both `user_version` stamps occur in one
+  `BEGIN IMMEDIATE` transaction; any failure rolls back DDL *and* version
+  atomically — no manual version reset, no DDL retry inside a partial
+  transaction, bounded 5-second busy policy (§3.8/§7.3).
+- Verification (exact shape, capability-probed FK gate returning zero
+  violations, `user_version == 2`) completes *inside* the transaction
+  before COMMIT; a busy COMMIT leaves the transaction active and is rolled
+  back under the §7.4 classifier — never reported as success.
+- Capability/JSON probes run before DDL where possible, so an incapable
+  runtime aborts before mutation.
+- **No downgrade path is designed or claimed.** Reverting application code
+  against a v2 database is untested behavior, not a rollback plan. A
+  production migration therefore requires a pre-migration database backup
+  (design requirement for the authorization request to confirm operationally)
+  as the recovery path; that requirement is **[Owner choice]** to confirm
+  or replace with an owner-approved alternative before any production run.
+- Idempotency/audit rollback: audit failure inside the creation transaction
+  rolls back the whole creation (item 39); blocked events are written only
+  in a separate transaction after confirmed rollback (items 53–61, 96–101).
+
+## 6. Acceptance criteria (future tests — NOT RUN)
+
+Authorization, if granted, is conditional on the implementation demonstrating:
+
+1. **§8 items 1–139 executed and passing**, grouped: migration (1–11,
+   65–78), snapshot hashes/envelope (12–18, 122–129), DDL/audit
+   (19–30, 62–64), idempotency core (31–41, 47–52), trusted scope
+   (49–52), blocked path (53–61, 96–101), replay scope/payload bindings
+   (90–95, 102–105, 112–121), compatibility/fallbacks (79–92, 106–116),
+   stage-D identity binding incl. A7a-1…3 / A7b / A7c / A8a / A8b /
+   A8c-1…5 split-by-boundary cases and A9/A10 positive paths (130–139).
+2. **Choice 2 evidence:** real oldest-runtime results where executable;
+   simulated-shape results otherwise, with limitations recorded; no-row
+   `foreign_keys` fail-closed test.
+3. **Choice 3 tests:** clock failure/untrusted/expired/missing-expiry,
+   production `test_identity` rejection (or disabled-production proof under
+   Choice 1-A), scope-mismatch rejection — each with zero mutation asserted.
+4. **Non-goal assertions:** no new routes, empty executable registry,
+   existing routes unchanged (item 3059 note in §8), raw key absent from
+   persistence/logs/audit/errors (item 52).
+5. Full existing test suite at the implementation base remains green;
+   exact commands and results reported — no claim of execution without
+   output (this proposal itself runs nothing).
+
+## 7. Documentation hygiene items (F2/F4) recorded by this proposal
+
+- Addendum lines 742, 764, 780, 798, 810 (“all four owner decisions remain
+  UNAPPROVED”) are **historical round-preservation statements**, superseded
+  for current status by the Owner Decision Register (lines 19–33) and §9.3.
+  They must be read as history, and a future editorial pass should annotate
+  them as such. No current-status meaning attaches to them.
+- Addendum §10 ticks are **static/design review outcomes**, not executed
+  tests; §11 is an unchecked pre-publication template. The only test
+  contract is §8 (NOT RUN). Stale publication-scope wording (e.g., §10 line
+  3179) must not be relied on at current HEAD.
+- The genuinely still-UNAPPROVED decision in the addendum is only the
+  separate project-wide SQLite minimum (lines 692, 2705, 3187) — pending
+  Owner Choice 2.
+
+## 8. Independent review and CI gates (if authorized)
+
+1. Each phase (§5) merged only after independent review against the addendum
+   section it implements; reviewer checks pinned-line citations anew rather
+   than trusting this proposal.
+2. CI must execute the §8-derived suite (Choice 2 runtime evidence included)
+   on the implementation branch; failures block promotion.
+3. No implementation PR merges to main without explicit owner authorization
+   for that phase; this proposal is not that authorization.
+4. Security-sensitive diffs (coordinator trust boundary, §7.6 detection,
+   audit writers) require review evidence recorded in the PR/report.
+5. Any scope expansion beyond §2.1 (endpoint, IdP, lifecycle, GC, minimum
+   version) stops work and returns for separate design + authorization.
+
+## 9. Unresolved owner choices — summary for decision
+
+1. **Choice 1 (F1/OD-2):** A — production privileged creation disabled until
+   safeguards land later (recommended); B — safeguards as Phase 0.28.2
+   deliverables under a separately specified non-IdP trust mechanism.
+2. **Choice 2 (F3/SQLite):** A — retain 3.10/3.7.15-floor compatibility with
+   §7.6 fully validated; B — separate owner minimum-version decision first.
+   Minimum remains UNAPPROVED until chosen.
+3. **Choice 3 (F5):** accept injected-trusted-time, no-security-`assert`,
+   and clock/scope failure tests as binding conditions.
+4. **Production rollback posture (§5):** confirm pre-migration backup
+   requirement or specify an owner-approved alternative; no downgrade claimed.
+5. **Overall:** authorize implementation on the chosen scope, defer, or
+   decline. Silence, agreement, or this proposal’s publication is not
+   authorization.
+
+**Authorization requested: ☐ Granted (Choices 1–3 as marked) ☐ Deferred
+☐ Declined. Owner: ____________ Date: ____________**
+
+*Until granted above: Phase 0.28.2 implementation remains NOT AUTHORIZED —
+PENDING SEPARATE OWNER AUTHORIZATION. OD-1(A)–OD-4(A) stand as recorded;
+existing-route and deployment security remain unverified.*
