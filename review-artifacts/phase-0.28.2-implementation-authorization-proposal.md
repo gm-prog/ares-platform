@@ -75,6 +75,21 @@ No evidence, test result, or trust mechanism is invented.
   with runner/image rebuilds. The 3.7.15 floor is a CPython-3.10 build
   minimum, not evidence of any deployed version, and **3.7.15 has not
   been tested**.
+- **[Verified]** Python lifecycle (accessed 2026-12-12): Python **3.10
+  reached end-of-life on 2026-10-01** (final release 3.10.22; no further
+  security updates); 3.11 is security-only until 2027-10; 3.13/3.14/3.15
+  have longer runways (<https://devguide.python.org/versions/>;
+  <https://www.python.org/downloads/release/python-31022/>). The pinned
+  floor `>=3.10` (`pyproject.toml:10`) therefore permits an unsupported
+  interpreter, CI tests **only** EOL 3.10, and the shipped container runs
+  floating 3.11 — tested runtime ≠ shipped runtime. The anomaly service
+  also carries an unpinned CPU PyTorch dependency
+  (`services/anomaly_service/requirements.txt`); PyTorch 2.15 supports
+  Python 3.11–3.15 and drops 3.10
+  (<https://pytorch.org/blog/pytorch-2-15-release-blog/>, accessed
+  2026-12-12) — resolved-version compatibility must be re-verified for
+  any chosen floor. This is **Owner Choice 6** (§3), separate from the
+  SQLite minimum (Choice 2); no runtime file is changed by this proposal.
 - **[Design requirement]** Addendum §8 items 1–139 are future acceptance
   specifications. **None have been run.** No DDL has been executed and no
   database migrated for Phase 0.28.2. Addendum §10 ticks record design
@@ -119,8 +134,12 @@ No evidence, test result, or trust mechanism is invented.
   no proposal-lifecycle persistence.
 - No securing, modifying, or certifying existing HTTP routes; no deployment
   changes or deployment-control claims.
-- No project-wide SQLite minimum or `requires-python` change implied
-  (separate owner decision, still UNAPPROVED — Owner Choice 2).
+- No project-wide SQLite minimum implied (separate owner decision, still
+  UNAPPROVED — Owner Choice 2). No `requires-python`, CI, or Dockerfile
+  change is made or assumed by this proposal; the Python runtime floor is
+  a separate pending decision (**Owner Choice 6**) that must be recorded
+  **before implementation begins** — leaving `>=3.10` in place by default
+  is not an accepted outcome (see Choice 6).
 - No direct commits to main, no merge, under this proposal.
 
 ### 2.3 Recommended first-deployment posture **[Owner choice — pending]**
@@ -129,16 +148,28 @@ No evidence, test result, or trust mechanism is invented.
 instance; its SQLite database on local persistent storage on the same host
 (the Compose named-volume shape already evidenced at `docker-compose.yml:54-55`).
 **Prohibited** for this phase: shared/network filesystems for the database
-file, and multi-host direct database access. SQLite (including WAL) is a
-same-host, single-writer design — see References.
+file, and multi-host direct database access. **Rationale, stated precisely:**
+WAL requires all processes on the **same host** (its shared-memory
+`wal-index` does not work over a network filesystem) and permits only
+**one writer at a time**, but multiple same-host processes/connections can
+coordinate through SQLite and serialize writes — so single-*instance* is
+**not** a SQLite mandate. It is an **ARES application-level conservative
+deployment policy** because no multi-instance coordination is designed or
+tested in this phase (per-connection handling in `store.py`, bounded
+5-second busy policy, process-wide singleton store). The local Compose
+shape evidences a development topology only, not a production topology.
+See References.
 
 **PostgreSQL evaluation trigger (future, separate evaluation — not in this
 phase):** re-evaluate persistence technology when any of these becomes a
 real requirement: multi-host/shared operational data; multiple replicas
 needing shared writes; sustained writer contention beyond the bounded busy
 policy; or availability/throughput requirements beyond what a single-host
-SQLite store can credibly provide. Until a trigger fires, keep the
-persistence boundary exactly as designed (SQLite via the store layer);
+SQLite store can credibly provide. **Relaxing the single-instance rule**
+is a separate future path requiring its own multi-instance coordination
+design, concurrency/locking/busy-behavior tests, and architecture review
+— not authorized here. Until a trigger fires, keep the persistence
+boundary exactly as designed (SQLite via the store layer);
 **no speculative ORM or generalized database abstraction** is proposed.
 
 ## 3. Owner choices to resolve (this proposal decides none of them)
@@ -154,16 +185,31 @@ checks are separately specified, implemented, and tested under a **separate
 future identity-enablement milestone** (separate design + separate owner
 authorization; named here so the deferral is auditable, not created by
 this proposal). **Required acceptance proof under Option A:** an automated
-test of the **actual production composition** proving privileged proposal
-creation is unavailable and fails closed — including attempts that pass a
-**hand-constructed, otherwise-valid `ActorContext`** directly to the
-coordinator (the planned coordinator accepts `ActorContext` directly, so
-the mere absence of a registered `IdentityProvider` is **insufficient**
-proof), with **zero database mutation** asserted. Pydantic validation,
-`frozen=True`, Protocol conformance, or a missing provider registration
-alone are not authentication and not proof of disablement. This test must
-stay green until the identity-enablement milestone deliberately replaces
-it under its own authorization. *Recommendation
+test of the **actual production-reachable composition/surface** proving no
+production path can create proposals in this phase: no production route,
+dependency, service registration, or startup composition in the production
+wiring (e.g., `main.py` app construction as deployed) exposes a
+proposal-creation entry point. The test attempts creation through **every
+production-reachable entry point** exposed by that composition and asserts
+**zero persisted mutation** across the full inventory — `source_snapshots`,
+`operation_proposals`, `request_idempotency`, `execution_audit_events`
+(including blocked/replay events), and any `sqlite_sequence` change from
+attempted inserts. Physical DB-file/WAL **byte identity is not asserted**
+(reads, checkpoints, and WAL housekeeping may alter bytes without any
+persisted-state mutation). **Threat-model boundary, stated plainly:**
+`ActorContext` is data, not authentication proof, and Pydantic validation,
+`frozen=True`, Protocol conformance, factory-only construction, or a
+missing provider registration do not create an in-process security
+boundary. A hand-constructed `ActorContext` passed directly to an imported
+coordinator function inside the trusted process is therefore **not**
+required to be rejected — arbitrary code already executing in-process is
+outside the external-caller threat model, and no secret constructor,
+sealed object, Protocol sandbox, or other fake provenance mechanism is
+invented to pretend otherwise. (If a future design ever specifies a
+concrete, enforceable boundary making such a direct call untrusted, this
+proof must be revisited under that design.) This test must stay green
+until the identity-enablement milestone deliberately replaces it under its
+own authorization. *Recommendation
 basis:* OD-2(A) excludes a production IdP, and no valid non-IdP trust
 source is currently evidenced in the repository. This recommendation would
 change only if a concrete non-IdP trust source is evidenced — e.g., a named
@@ -218,32 +264,58 @@ then may §7.6 be narrowed to that floor. Until/unless that happens:
 `pyproject.toml` is unchanged, no minimum is implied anywhere, and the
 separate SQLite-minimum decision remains **UNAPPROVED**.
 
-**Additional requirement under either option:** `PRAGMA foreign_keys`
-verification must handle the pragma returning **no row** (e.g., unsupported
-build) by failing closed *before* any DDL or transaction opens — never by
-indexing a missing row or treating absence as success. The current §3.8
-pseudocode fetches the value before the write transaction; the
-implementation must make the no-row case an explicit bounded `StoreError`.
+**Additional requirement under either option (all probes, not only
+`foreign_keys`):** every scalar migration/verification probe that the
+design expresses as `…fetchone()[0]` must handle a **no-row / `None` /
+malformed result** as an explicit bounded `StoreError` — never an unchecked
+`TypeError`/`IndexError`, never treating absence as success. The complete
+identified set (addendum §3.8 probe table): `PRAGMA foreign_keys`;
+`SELECT json_valid('{}')`; initial `PRAGMA user_version`; post-migration
+`PRAGMA user_version`; and the §7.6.3 fallback `SELECT COUNT(*)` FK
+violation count. Transaction boundaries: pre-DDL probes (`foreign_keys`,
+`json_valid`) fail **before** any transaction opens or DDL runs;
+in-transaction probes (both `user_version` reads, fallback count) raise
+inside the transaction and roll back completely. Simulated
+cursor/result-shape tests prove helper logic against synthetic shapes
+only — they are **not** evidence that an old SQLite runtime was executed,
+and no such claim may be made. The §7.6 capability-detection/fallback
+design is preserved unchanged; this adopts no SQLite minimum.
 
 **Owner choice — Choice 2: ☐ Defer minimum decision (recommended)
 ☐ Decide minimum now (separate record). SQLite minimum: ☐ none adopted
 ☐ (specify version, separate record). Decision: ____________**
 
-### Owner Choice 3 — F5 hardening requirements (**recommendation: accept as binding** under either Choice 1 option)
+### Owner Choice 3 — F5 hardening requirements (**recommendation: accept as binding**, split by trust boundary)
 
-- **Injected trusted time:** production timestamps and expiry/freshness
-  decisions derive from an injected trusted `ExecutionClock`; arbitrary
-  caller-supplied datetimes are not accepted as “now” in production
-  composition (test harnesses may inject fixed clocks). Unavailable,
-  untrusted, or failing clock ⇒ fail closed before privileged use.
+**In Phase 0.28.2 under either Choice 1 option (internal/test composition
+hardening — binding now):**
+
+- **Injected clock:** coordinator timestamps/freshness derive from an
+  injected `ExecutionClock`; the caller-controlled `now: datetime`
+  parameter in the addendum pseudocode is removed from the implemented
+  coordinator contract (test harnesses may inject fixed clocks).
+  Unavailable/untrusted/failing clock ⇒ fail closed before privileged use.
 - **No security-relevant `assert`:** scope/actor agreement and similar
-  guards raise explicit bounded errors at runtime; `assert` is not a
-  control (it vanishes under `-O`).
-- **Required tests:** clock-unavailable, clock-untrusted, expired-context,
-  missing-expiry, `test_identity`-in-production-composition, and
-  scope-mismatch cases each fail closed with no DB mutation.
+  guards (addendum pseudocode lines 1436, 1484–1486) raise explicit
+  bounded runtime errors; `assert` is not a control (it vanishes under `-O`).
+- **Required in-phase tests:** clock-unavailable, clock-untrusted/
+  failing-clock, and scope-mismatch cases each fail closed with **zero
+  persisted mutation** (inventory as defined in Choice 1-A).
+- **Test-harness expiry semantics:** harness `ActorContext` values may
+  carry `expires_at` as data for fixed-clock test doubles; Phase 0.28.2
+  defines no production expiry enforcement and no test may claim to prove
+  production identity or production expiry behavior.
 
-**Owner choice — Choice 3: ☐ Accept as binding ☐ Amend ☐ Defer.**
+**Deferred to the separate future identity-enablement milestone under
+Choice 1-A (NOT Phase 0.28.2 acceptance tests):** production trusted
+server-side producer; production `test_identity` rejection; required
+actor expiry (present and later than trusted production `now_utc()`);
+production trusted-clock wiring/expiry enforcement. Under Choice 1-B these
+items are in-scope only as §5 Phase 4 work **after** the separately
+specified/reviewed non-IdP trust-mechanism prerequisite — selecting B or
+granting bounded implementation does not bypass it.
+
+**Owner choice — Choice 3: ☐ Accept as binding (as split above) ☐ Amend ☐ Defer.**
 **Decision: ____________**
 
 ### Owner Choice 4 — Production rollback / backup posture **[Owner choice — blank]**
@@ -267,6 +339,21 @@ migration rehearsed on a scratch copy before any production migration;
 - ☐ **Defer** — the **production-migration gate remains closed** until this
   choice is recorded.
 
+**Fail-closed failure branches (part of the documented sequence; see §5):**
+backup creation/completion/close or verification failure ⇒ do **not** begin
+migration, writes stay blocked, source DB preserved, source state validated
+before any write release — and if source state cannot be proven safe, remain
+in maintenance mode and require operator escalation. Migration failure ⇒
+confirm rollback, re-validate the original schema/`user_version`/data state,
+and release writes **only** if the original state is proven usable;
+uncertain rollback/state ⇒ stay blocked and use the rehearsed restore
+procedure (no automatic downgrade). The maintenance/write gate must be
+enforced by the **application/service composition**, not operator discipline
+alone; direct external DB writers are outside the supported operational
+model. `Connection.backup()` itself does not freeze subsequent writes — the
+application gate provides the freeze. The backup must be **complete and
+closed** before integrity/schema/`user_version`/data verification begins.
+
 **Operational policy values (owner/operational decisions — no values are
 invented or pre-filled here).** Each must be **settled and recorded before
 any production migration**; deferring any of them keeps the production gate
@@ -287,9 +374,15 @@ Confirm or replace the first-deployment posture (§2.3). The documented
 posture, to be confirmed as-is: **one active incident-manager instance**;
 SQLite on **local persistent storage on the same host**; **shared/network
 filesystems for the database file are prohibited**; **multi-host direct
-database access is prohibited**. The PostgreSQL evaluation triggers in
-§2.3 are preserved unchanged; confirming this posture introduces **no
-database migration and no generalized database abstraction**.
+database access is prohibited**. Rationale (§2.3): same-host/no-network-FS
+is a genuine WAL constraint (one writer at a time; multiple same-host
+processes could otherwise serialize through SQLite), while the
+single-instance rule is an **ARES application-level conservative policy**
+(no multi-instance coordination designed/tested), not a SQLite mandate;
+relaxing it requires a separate coordination design + concurrency tests +
+architecture review. The PostgreSQL evaluation triggers in §2.3 are
+preserved unchanged; confirming this posture introduces **no database
+migration and no generalized database abstraction**.
 
 - ☐ **Confirm** the single-active-instance / local same-host-storage
   posture and its restrictions above.
@@ -301,6 +394,61 @@ database migration and no generalized database abstraction**.
 
 **Owner choice — Choice 5: ☐ Confirm ☐ Alternative (separate review
 required) ☐ Defer. Decision: ____________**
+
+### Owner Choice 6 — Python runtime support and CI/container alignment **[Owner choice — blank; pre-implementation condition]**
+
+**[Verified]** Python 3.10 reached end-of-life **2026-10-01** (final
+release 3.10.22; no further security updates); 3.11 is security-only until
+2027-10 (<https://devguide.python.org/versions/>;
+<https://www.python.org/downloads/release/python-31022/>, accessed
+2026-12-12). Pinned baseline: `requires-python = ">=3.10"`
+(`pyproject.toml:10`), CI selects only 3.10 on floating runners
+(`ci.yml:35,80`), incident container is floating `python:3.11-slim` with
+no digest (`Dockerfile:1`) — tested runtime ≠ shipped runtime.
+**[Verified]** CPython 3.13's `sqlite3` docs state the extension requires
+SQLite **3.15.2+** to build (<https://docs.python.org/3.13/library/sqlite3.html>,
+accessed 2026-12-12): a CPython build fact, **not** an ARES SQLite
+minimum — Choice 2 remains separate and UNAPPROVED, and no SQLite policy
+change is authorized here. **[Verified]** PyTorch 2.15 supports Python
+3.11–3.15 and drops 3.10 (<https://pytorch.org/blog/pytorch-2-15-release-blog/>,
+accessed 2026-12-12); this repo's CPU `torch` requirement is unpinned, so
+compatibility must be verified against the resolved version.
+
+**Engineering recommendation (not an owner decision):**
+
+- Project support floor **`requires-python >=3.13`** (supported release
+  with a longer security runway than 3.12).
+- CI tests the selected minimum Python **and** the actual
+  incident-manager image runtime (in-image diagnostics per Choice 2).
+- Container Python release chosen only after verifying all direct runtime
+  dependencies across services — including the CPU PyTorch dependency and
+  supported platforms; evaluate current supported 3.14/3.15 releases on
+  evidence rather than assuming the newest is compatible. A
+  supported-version alternative to the 3.13 floor may be recorded only
+  with dependency/lifecycle evidence attached.
+- Container base image pinned **by digest**, with a defined controlled
+  security-update/re-pin cadence.
+
+Python 3.10 must not remain the default recommendation. Any exceptional
+temporary EOL acceptance requires a separately explicit, **time-bounded**
+owner risk record with an expiry — it must not be inferred from silence,
+publication, or marking any other choice. **This floor must be decided
+before implementation begins** (Phase 0 settlement); it is a
+pre-implementation condition, distinct from Choice 2 (SQLite) and from the
+Choice 4/5 production gates. No `pyproject.toml`, CI, Dockerfile, or
+requirement is changed by this proposal.
+
+- ☐ **Accept recommendation** (`>=3.13` floor + CI/container alignment +
+  digest pinning/cadence as above).
+- ☐ **Alternative supported floor** (record version + dependency/lifecycle
+  evidence): ______________________________________________________
+- ☐ **Temporary EOL acceptance** (requires explicit time-bounded risk
+  record with expiry date recorded here): _________________________
+- ☐ **Defer** — implementation may not begin until this choice is recorded.
+
+**Owner choice — Choice 6: ☐ Accept recommendation ☐ Alternative
+(evidence recorded) ☐ Temporary EOL acceptance (time-bounded record)
+☐ Defer. Decision: ____________**
 
 ## 4. Contract-wording reconciliation (proposal only — no source edited)
 
@@ -322,10 +470,12 @@ authorization; not applied by this proposal or this task):
 
 ## 5. Phased plan, rollback, and migration (effective only if authorized)
 
-- **Phase 0 — Request settlement:** record **all five** owner choices
-  explicitly in §3 (Choices 1–5 each marked and decided; no choice left
+- **Phase 0 — Request settlement:** record **all six** owner choices
+  explicitly in §3 (Choices 1–6 each marked and decided; no choice left
   blank, none inferred from silence); apply the §7 editorial annotations
-  in a docs-only commit; confirm §8 acceptance list. Recording an
+  in a docs-only commit; confirm §8 acceptance list. **Choice 6 (Python
+  floor) must be recorded before implementation begins** — it is a
+  pre-implementation condition, not a production gate. Recording an
   implementation grant in Phase 0 does **not** by itself authorize any
   production deployment or production migration — those remain separately
   gated (Choice 4 policy values settled + rehearsed sequence; Choice 5
@@ -339,10 +489,13 @@ authorization; not applied by this proposal or this task):
 - **Phase 3 — Coordinator (internal-only):** §6 flow incl. replay binding,
   blocked path, busy classification (items 31–61, 90–105, 117–139).
   Gate: independent review + full §8 suite green.
-- **Phase 4 — (only if Choice 1-B selected)** producer/`test_identity`/
-  clock safeguards with their own design review and tests (Choice 3 list).
-  Under Choice 1-A this phase does not exist; production creation stays
-  disabled.
+- **Phase 4 — (only if Choice 1-B selected, after its trust-mechanism
+  prerequisite)** producer/`test_identity`/production-expiry safeguards
+  with their own design review and tests (Choice 3 deferred list). Under
+  Choice 1-A Phase 4 is **deferred entire** to the future
+  identity-enablement milestone; production creation stays disabled. (The
+  in-phase Choice 3 hardening — injected clock, no security `assert` —
+  lands in Phase 3 under either option.)
 
 **Rollback/migration plan.**
 - All migration DDL and both `user_version` stamps occur in one
@@ -374,6 +527,18 @@ authorization; not applied by this proposal or this task):
   it must not be assumed on unattested runtimes. If the migration fails
   and rolls back, recovery is the verified backup plus rehearsed restore —
   **no automatic downgrade path is implied**.
+- **Backup/migration failure branches (fail-closed):** the maintenance/
+  write gate is enforced by the **application/service composition**, not
+  operator discipline alone; direct external database writers are outside
+  the supported operational model. Backup must be **complete and closed**
+  before verification begins. *Backup creation, completion, or verification
+  failure* ⇒ do not begin migration; leave writes blocked; preserve the
+  source DB; validate source state before any write release — if source
+  state cannot be proven safe, remain in maintenance mode and require
+  operator escalation. *Migration failure* ⇒ confirm rollback, re-validate
+  the original schema/`user_version`/data state, and release writes only if
+  the original state is proven usable; if rollback/state is uncertain, keep
+  writes blocked and use the separately rehearsed restore procedure.
 - **Backup verification & rehearsal (required, preserved):** verify the copy
   before use (integrity check, exact schema/`user_version` inventory, key
   data inventory); store it **outside the source volume**; and **rehearse
@@ -408,24 +573,39 @@ Authorization, if granted, is conditional on the implementation demonstrating:
    image identity/digest (runner-only diagnostics are insufficient);
    simulated PRAGMA-shape tests for fallback paths (no claim that 3.7.15
    or any deployed version was executed unless in-image diagnostics prove
-   it); no-row `foreign_keys` raises bounded `StoreError` **before** any
-   transaction opens or DDL runs.
-3. **Choice 3 tests:** clock failure/untrusted/expired/missing-expiry,
-   production `test_identity` rejection, and scope-mismatch rejection —
-   each must fail closed with **zero database mutation** asserted.
-   **Plus, under Choice 1-A:** the automated test of the actual production
-   composition proving privileged creation is unavailable/fails closed —
-   including a direct attempt with a hand-constructed otherwise-valid
-   `ActorContext` (mere absence of a registered `IdentityProvider` is not
-   proof, since the coordinator accepts `ActorContext` directly), with
-   zero database mutation asserted, until the separate
-   identity-enablement milestone.
+   it); **every** scalar probe (`foreign_keys`, `json_valid`, initial and
+   post-migration `user_version`, fallback FK `COUNT(*)`) raises bounded
+   `StoreError` on no-row/malformed results — pre-DDL probes **before** any
+   transaction opens or DDL runs, in-transaction probes with full rollback.
+   Simulated shapes are not claimed as old-runtime execution.
+3. **Choice 3 tests (split by trust boundary):** *in-phase (either Choice 1
+   option):* unavailable/untrusted/failing injected clock and scope
+   mismatch fail closed with **zero persisted mutation** (inventory:
+   `source_snapshots`, `operation_proposals`, `request_idempotency`,
+   `execution_audit_events`, attempted-insert `sqlite_sequence`); no
+   security-relevant `assert` in the coordinator path (`-O` included).
+   *Deferred under Choice 1-A (not 0.28.2 acceptance):* production
+   `test_identity` rejection, required-expiry enforcement, production
+   trusted-clock wiring. **Plus, under Choice 1-A:** the automated
+   production-reachable-surface test — attempts through every entry point
+   the actual production composition exposes, asserting no
+   proposal/snapshot/idempotency/audit mutation (DB/WAL byte identity not
+   asserted), until the separate identity-enablement milestone. Direct
+   in-process calls by already-trusted code are outside the external-caller
+   threat model and are not claimed to be rejected.
 4. **Non-goal assertions:** no new routes, empty executable registry,
-   existing routes unchanged (item 3059 note in §8), raw key absent from
+   existing routes unchanged (§8 non-goal note), raw key absent from
    persistence/logs/audit/errors (item 52).
 5. Full existing test suite at the implementation base remains green;
    exact commands and results reported — no claim of execution without
    output (this proposal itself runs nothing).
+6. **Choice 6 evidence:** CI executes on the decided Python floor **and**
+   inside the built incident-manager image, recording Python version
+   (item 2) for the actual container runtime; the base image is
+   digest-pinned with the recorded re-pin cadence followed; dependency
+   compatibility (incl. resolved CPU PyTorch) verified for the chosen
+   container Python. No EOL interpreter (3.10) is used unless a
+   time-bounded Choice 6 risk record is on file.
 
 ## 7. Documentation hygiene items (F2/F4) recorded by this proposal
 
@@ -460,18 +640,26 @@ Authorization, if granted, is conditional on the implementation demonstrating:
 
 1. **Choice 1 (F1/OD-2):** A — production privileged creation disabled until
    the separate identity-enablement milestone (recommended; automated
-   production-composition proof incl. hand-constructed-`ActorContext`
-   attempt with zero mutation required); B — safeguards as Phase 0.28.2
+   production-reachable-surface proof: no production route/registration/
+   composition exposes creation, attempts through every reachable entry
+   point assert zero persisted mutation; direct in-process calls by
+   already-trusted code are outside the external-caller threat model and
+   no fake provenance mechanism is claimed); B — safeguards as Phase 0.28.2
    deliverables under a separately specified non-IdP trust mechanism.
 2. **Choice 2 (F3/SQLite):** **defer the minimum decision** (recommended) —
    retain §7.6, require in-image runtime diagnostics + simulated-shape
-   tests; or
+   tests + bounded `StoreError` on no-row/malformed results for **all**
+   scalar probes; or
    decide a minimum now via a separate record. Selecting defer is itself
    a valid recorded choice and creates no minimum; the minimum remains
    UNAPPROVED until separately decided; no deployed version and no
-   3.7.15 execution is claimed.
-3. **Choice 3 (F5):** accept injected-trusted-time, no-security-`assert`,
-   and clock/scope failure tests as binding conditions (recommended).
+   3.7.15 execution is claimed; simulated shapes are not old-runtime proof.
+3. **Choice 3 (F5):** accept as binding, **split by trust boundary**
+   (recommended): in-phase injected clock (no caller-supplied `now`),
+   no-security-`assert`, clock/scope failure tests under either Choice 1
+   option; production producer/`test_identity`/expiry requirements are
+   deferred to the identity milestone under 1-A (Phase 4 prerequisites
+   under 1-B), not 0.28.2 acceptance tests under 1-A.
 4. **Choice 4 — Production rollback / backup posture (§5; field in §3):**
    confirm the maintenance-mode `backup()` sequence (writes stopped/drained
    before backup, blocked through migration + verification + successful
@@ -486,43 +674,66 @@ Authorization, if granted, is conditional on the implementation demonstrating:
    (shared/network FS and multi-host DB access prohibited; PostgreSQL
    evaluation triggers preserved; no database migration or generalized
    abstraction), specify an alternative requiring separate architecture
-   review, or defer (production-deployment gate stays closed).
-6. **Overall:** authorize implementation (§2.1 scope, as conditioned by
-   the marked Choices 1–5), defer, or decline — **only with all five
+   review, or defer (production-deployment gate stays closed). Note: WAL
+   mandates same-host + one-writer-at-a-time; single-instance itself is an
+   ARES conservative policy (no multi-instance coordination designed/
+   tested), relaxable only via separate design + concurrency tests + review.
+6. **Choice 6 — Python runtime support (§3; field in §3):** accept the
+   `>=3.13` floor recommendation (CI on floor + container runtime, digest
+   pinning/cadence, dependency verification incl. CPU PyTorch), record a
+   supported alternative with evidence, record a time-bounded EOL risk
+   acceptance, or defer — **implementation may not begin until recorded**.
+   Distinct from Choice 2 (SQLite); CPython 3.13's SQLite ≥3.15.2 build
+   requirement is not an ARES SQLite minimum.
+7. **Overall:** authorize implementation (§2.1 scope, as conditioned by
+   the marked Choices 1–6), defer, or decline — **only with all six
    choices explicitly recorded in §3**. If Choice 1-B is marked, its
    separately specified/reviewed non-IdP trust mechanism remains a
    prerequisite before Phase 4 work (the overall checkbox does not bypass
-   it). An implementation grant does **not** itself authorize production
+   it). Choice 6 must be recorded before implementation begins. An
+   implementation grant does **not** itself authorize production
    deployment or production migration, which require their separate gates
    below. Silence, agreement, or this proposal’s publication is not
    authorization.
 
-## 10. Official references
+## 10. Official references (accessed 2026-12-12)
 
-- Python 3.10 `sqlite3` documentation — CPython 3.10 requires SQLite
-  ≥ 3.7.15; `Connection.backup()` available since Python 3.7:
+- Python lifecycle — 3.10 end-of-life 2026-10-01 (final release 3.10.22);
+  3.11 security-only to 2027-10; 3.13–3.15 longer runways:
+  <https://devguide.python.org/versions/>;
+  <https://www.python.org/downloads/release/python-31022/>
+- Python 3.13 `sqlite3` documentation — CPython 3.13 requires SQLite
+  ≥ 3.15.2 to build the extension (a CPython fact, not an ARES minimum);
+  `Connection.backup()` online-backup API (since Python 3.7):
+  <https://docs.python.org/3.13/library/sqlite3.html>;
+  <https://docs.python.org/3.13/library/sqlite3.html#sqlite3.Connection.backup>
+- Historical: Python 3.10 `sqlite3` documentation — CPython 3.10 required
+  SQLite ≥ 3.7.15 (the origin of the design's historical floor wording):
   <https://docs.python.org/3.10/library/sqlite3.html>
-- SQLite WAL mode — same-host, single-writer limits; WAL is not a
-  network-filesystem or multi-host design:
+- PyTorch 2.15 release — supports Python 3.11–3.15, drops 3.10:
+  <https://pytorch.org/blog/pytorch-2-15-release-blog/>
+- SQLite WAL mode — same-host requirement, one writer at a time; WAL is
+  not a network-filesystem or multi-host design:
   <https://www.sqlite.org/wal.html>
 - SQLite appropriate uses — where SQLite fits and where it does not:
-  <https://sqlite.org/appropriateuses.html>
+  <https://www.sqlite.org/whentouse.html>
 - `VACUUM INTO` — added in SQLite 3.27.0:
   <https://sqlite.org/lang_vacuum.html>
 - `PRAGMA foreign_keys` — enablement/verification behavior:
   <https://sqlite.org/pragma.html#pragma_foreign_keys>
 
 **Implementation authorization requested** (scope: §2.1 only, as
-conditioned by the marked choices; **valid only if Choices 1, 2, 3, 4,
-and 5 are each explicitly marked and decided in §3** — a grant with any
+conditioned by the marked choices; **valid only if Choices 1, 2, 3, 4, 5,
+and 6 are each explicitly marked and decided in §3** — a grant with any
 choice blank is not a grant):
-**☐ Granted (Choices 1–5 as marked in §3) ☐ Deferred ☐ Declined.
+**☐ Granted (Choices 1–6 as marked in §3) ☐ Deferred ☐ Declined.
 Owner: ____________ Date: ____________**
 
 *Prerequisites preserved by a grant above: Choice 1-B (if marked) still
 requires its separately specified and reviewed non-IdP trust mechanism
 before Phase 4 work; Choice 2 deferral (if marked) is a valid recorded
-choice that creates no SQLite minimum.*
+choice that creates no SQLite minimum; Choice 6 (Python floor) must be
+recorded before implementation begins, distinct from Choice 2.*
 
 **Production deployment / production migration (SEPARATE — an
 implementation grant above does NOT grant this, and nothing here is
