@@ -62,6 +62,19 @@ No evidence, test result, or trust mechanism is invented.
   nothing in the repository evidences them.
 - **[Verified]** `pyproject.toml:10` sets `requires-python = ">=3.10"`;
   no project SQLite minimum is pinned anywhere.
+- **[Verified]** Runtime/runtime-inventory evidence (Readiness Investigation
+  at `ed6875c…`): CI runs Python 3.10 on floating `ubuntu-latest` /
+  `windows-latest` runners (`.github/workflows/ci.yml:26,35,71,80`);
+  the incident container is `python:3.11-slim` with **no digest pin**
+  (`services/incident_service/Dockerfile:1`); the only evidenced deployment
+  target is local Compose (`docker-compose.yml:44-61`, loopback-bound
+  ports, named volume, DB at `/app/data/runtime/ares.db`); no
+  Kubernetes/Terraform/Helm/systemd manifests exist in the repository.
+  **No evidenced runtime attests its SQLite version** — nothing in repo,
+  CI, or containers records `sqlite3.sqlite_version`, and versions float
+  with runner/image rebuilds. The 3.7.15 floor is a CPython-3.10 build
+  minimum, not evidence of any deployed version, and **3.7.15 has not
+  been tested**.
 - **[Design requirement]** Addendum §8 items 1–139 are future acceptance
   specifications. **None have been run.** No DDL has been executed and no
   database migrated for Phase 0.28.2. Addendum §10 ticks record design
@@ -110,6 +123,24 @@ No evidence, test result, or trust mechanism is invented.
   (separate owner decision, still UNAPPROVED — Owner Choice 2).
 - No direct commits to main, no merge, under this proposal.
 
+### 2.3 Recommended first-deployment posture **[Owner choice — pending]**
+
+**Recommend: single-node first deployment.** One active incident-manager
+instance; its SQLite database on local persistent storage on the same host
+(the Compose named-volume shape already evidenced at `docker-compose.yml:54-55`).
+**Prohibited** for this phase: shared/network filesystems for the database
+file, and multi-host direct database access. SQLite (including WAL) is a
+same-host, single-writer design — see References.
+
+**PostgreSQL evaluation trigger (future, separate evaluation — not in this
+phase):** re-evaluate persistence technology when any of these becomes a
+real requirement: multi-host/shared operational data; multiple replicas
+needing shared writes; sustained writer contention beyond the bounded busy
+policy; or availability/throughput requirements beyond what a single-host
+SQLite store can credibly provide. Until a trigger fires, keep the
+persistence boundary exactly as designed (SQLite via the store layer);
+**no speculative ORM or generalized database abstraction** is proposed.
+
 ## 3. Owner choices to resolve (this proposal decides none of them)
 
 ### Owner Choice 1 — F1 / OD-2 safeguards placement
@@ -119,7 +150,14 @@ disabled in Phase 0.28.2.** Implementation covers internal/test composition
 only. Production proposal creation remains disabled (fail-closed: no
 trusted producer ⇒ no privileged creation) until a trusted server-side
 producer, production `test_identity` rejection, and trusted-clock expiry
-checks are separately specified, implemented, and tested. *Recommendation
+checks are separately specified, implemented, and tested under a **separate
+future identity-enablement milestone** (separate design + separate owner
+authorization; named here so the deferral is auditable, not created by
+this proposal). **Required acceptance proof under Option A:** an automated
+production-composition test demonstrating that the production wiring
+contains no trusted producer and that privileged proposal creation fails
+closed — this test must stay green until the identity-enablement milestone
+deliberately replaces it under its own authorization. *Recommendation
 basis:* OD-2(A) excludes a production IdP, and no valid non-IdP trust
 source is currently evidenced in the repository. This recommendation would
 change only if a concrete non-IdP trust source is evidenced — e.g., a named
@@ -144,16 +182,18 @@ context; missing trusted context fails closed with no synthesized fallback.
 
 ### Owner Choice 2 — F3 / SQLite compatibility posture
 
-**Option A (retain full compatibility):** keep Python 3.10 / SQLite
-3.7.15-floor compatibility as designed in §7.6 — positive shape detection,
-fallbacks, fail-closed — validated by real oldest-runtime testing plus
-simulated-shape tests for runtimes that cannot be executed locally.
-*Feasibility caveat stated plainly:* an executably-old SQLite may not be
-available in every CI environment; where it is not, simulated shapes plus a
-documented capability limitation (fail-closed at runtime) are the evidence,
-and that limitation must be recorded, not smoothed over.
+**Recommended: defer the minimum-version decision.** Retain §7.6 as
+designed (positive shape detection, fallbacks, fail-closed) pending a
+separate explicit minimum-version decision. **Nothing here invents a
+minimum, and nothing claims deployed SQLite versions or a 3.7.15 runtime
+were tested** — per §1, deployed versions are unattested and 3.7.15 has
+not been executed. Required regardless of deferral: future CI/container
+diagnostics must record the actual Python version and
+`sqlite3.sqlite_version` / `sqlite_version_info` of the runtime under test,
+simulated PRAGMA-shape tests must cover the fallback paths, and
+unprovable capabilities must fail closed.
 
-**Option B (separate minimum decision first):** the owner first decides a
+**Option B (decide a minimum now, separately):** the owner decides a
 project-wide minimum SQLite version through its own decision record; only
 then may §7.6 be narrowed to that floor. Until/unless that happens:
 `pyproject.toml` is unchanged, no minimum is implied anywhere, and the
@@ -166,10 +206,11 @@ indexing a missing row or treating absence as success. The current §3.8
 pseudocode fetches the value before the write transaction; the
 implementation must make the no-row case an explicit bounded `StoreError`.
 
-**Owner choice — Choice 2: ☐ A ☐ B ☐ Defer. SQLite minimum: ☐ none adopted
+**Owner choice — Choice 2: ☐ Defer minimum decision (recommended)
+☐ Decide minimum now (separate record). SQLite minimum: ☐ none adopted
 ☐ (specify version, separate record). Decision: ____________**
 
-### Owner Choice 3 — F5 hardening requirements (recommended as binding acceptance conditions under either Choice 1 option)
+### Owner Choice 3 — F5 hardening requirements (**recommendation: accept as binding** under either Choice 1 option)
 
 - **Injected trusted time:** production timestamps and expiry/freshness
   decisions derive from an injected trusted `ExecutionClock`; arbitrary
@@ -194,8 +235,9 @@ the addendum coordinator correctly consumes trusted `actor.actor_id` for
 server-derived idempotency scope and audit attribution (§6.1/§6.3). The
 shorthand is wrong as a coordinator fact and must never be quoted as one.
 
-**Proposed replacement wording** (for a future authorized source change;
-not applied by this proposal):
+**Proposed replacement wording** (recorded here as a **future authorized
+source change**, to be applied only under a future implementation
+authorization; not applied by this proposal or this task):
 
 > “Trusted identity boundary. The coordinator does not authenticate
 > callers and does not derive identity from client input; it consumes the
@@ -233,11 +275,27 @@ not applied by this proposal):
 - Capability/JSON probes run before DDL where possible, so an incapable
   runtime aborts before mutation.
 - **No downgrade path is designed or claimed.** Reverting application code
-  against a v2 database is untested behavior, not a rollback plan. A
-  production migration therefore requires a pre-migration database backup
-  (design requirement for the authorization request to confirm operationally)
-  as the recovery path; that requirement is **[Owner choice]** to confirm
-  or replace with an owner-approved alternative before any production run.
+  against a v2 database is untested behavior, not a rollback plan. Recovery
+  therefore rests on a verified pre-migration backup.
+- **Backup (recommended primary mechanism):** Python
+  `sqlite3.Connection.backup()` — the online backup API, available since
+  Python 3.7 — producing a consistent single-file copy **without requiring
+  service quiescence** (unlike raw file copies, which are unsafe if a WAL
+  holds uncheckpointed commits). `VACUUM INTO` is an optional alternative
+  **only when SQLite ≥ 3.27.0 is attested** by runtime diagnostics (§3,
+  Choice 2); it must not be assumed on unattested runtimes.
+- **Backup verification & rehearsal (required):** verify the copy before
+  use (integrity check, exact schema/`user_version` inventory, key data
+  inventory); store it **outside the source volume**; and **rehearse
+  restore + migration on a scratch copy before any production migration**.
+  An unrehearsed restore is not a recovery plan.
+- **Restore:** stop the service, replace the database file (and remove any
+  stale `-wal`/`-shm`), start, and verify migration state — the rehearsal
+  is what proves this sequence.
+- **Retention, encryption, RPO/RTO: owner decisions** (§9), not evidenced
+  anywhere in the repository today (the Phase 0.24 record states plainly:
+  “no backup/retention policy”). Confirming this backup posture is
+  **[Owner choice]** before any production run.
 - Idempotency/audit rollback: audit failure inside the creation transaction
   rolls back the whole creation (item 39); blocked events are written only
   in a separate transaction after confirmed rollback (items 53–61, 96–101).
@@ -253,12 +311,18 @@ Authorization, if granted, is conditional on the implementation demonstrating:
    (90–95, 102–105, 112–121), compatibility/fallbacks (79–92, 106–116),
    stage-D identity binding incl. A7a-1…3 / A7b / A7c / A8a / A8b /
    A8c-1…5 split-by-boundary cases and A9/A10 positive paths (130–139).
-2. **Choice 2 evidence:** real oldest-runtime results where executable;
-   simulated-shape results otherwise, with limitations recorded; no-row
-   `foreign_keys` fail-closed test.
+2. **Choice 2 evidence:** CI/container diagnostics recording actual Python
+   version and `sqlite3.sqlite_version`/`sqlite_version_info`; simulated
+   PRAGMA-shape tests for fallback paths (no claim that 3.7.15 or any
+   deployed version was executed unless diagnostics prove it); no-row
+   `foreign_keys` raises bounded `StoreError` **before** any transaction
+   opens or DDL runs.
 3. **Choice 3 tests:** clock failure/untrusted/expired/missing-expiry,
-   production `test_identity` rejection (or disabled-production proof under
-   Choice 1-A), scope-mismatch rejection — each with zero mutation asserted.
+   production `test_identity` rejection, and scope-mismatch rejection —
+   each must fail closed with **zero database mutation** asserted.
+   **Plus, under Choice 1-A:** the automated production-composition test
+   proving privileged creation stays disabled (no trusted producer wired;
+   creation fails closed) until the separate identity-enablement milestone.
 4. **Non-goal assertions:** no new routes, empty executable registry,
    existing routes unchanged (item 3059 note in §8), raw key absent from
    persistence/logs/audit/errors (item 52).
@@ -298,18 +362,40 @@ Authorization, if granted, is conditional on the implementation demonstrating:
 ## 9. Unresolved owner choices — summary for decision
 
 1. **Choice 1 (F1/OD-2):** A — production privileged creation disabled until
-   safeguards land later (recommended); B — safeguards as Phase 0.28.2
+   the separate identity-enablement milestone (recommended; automated
+   production-composition proof required); B — safeguards as Phase 0.28.2
    deliverables under a separately specified non-IdP trust mechanism.
-2. **Choice 2 (F3/SQLite):** A — retain 3.10/3.7.15-floor compatibility with
-   §7.6 fully validated; B — separate owner minimum-version decision first.
-   Minimum remains UNAPPROVED until chosen.
+2. **Choice 2 (F3/SQLite):** **defer the minimum decision** (recommended) —
+   retain §7.6, require runtime diagnostics + simulated-shape tests; or
+   decide a minimum now via a separate record. Minimum remains UNAPPROVED
+   until chosen; no deployed version and no 3.7.15 execution is claimed.
 3. **Choice 3 (F5):** accept injected-trusted-time, no-security-`assert`,
-   and clock/scope failure tests as binding conditions.
-4. **Production rollback posture (§5):** confirm pre-migration backup
-   requirement or specify an owner-approved alternative; no downgrade claimed.
-5. **Overall:** authorize implementation on the chosen scope, defer, or
+   and clock/scope failure tests as binding conditions (recommended).
+4. **Production rollback posture (§5):** confirm the `backup()`-based
+   verified-backup + rehearsal requirement or specify an owner-approved
+   alternative; retention/encryption/RPO/RTO are owner decisions; no
+   downgrade claimed.
+5. **Deployment posture (§2.3):** confirm single-node/local-storage first
+   deployment (shared/network FS and multi-host DB access prohibited) and
+   the PostgreSQL evaluation triggers, or specify an alternative.
+6. **Overall:** authorize implementation on the chosen scope, defer, or
    decline. Silence, agreement, or this proposal’s publication is not
    authorization.
+
+## 10. Official references
+
+- Python 3.10 `sqlite3` documentation — CPython 3.10 requires SQLite
+  ≥ 3.7.15; `Connection.backup()` available since Python 3.7:
+  <https://docs.python.org/3.10/library/sqlite3.html>
+- SQLite WAL mode — same-host, single-writer limits; WAL is not a
+  network-filesystem or multi-host design:
+  <https://www.sqlite.org/wal.html>
+- SQLite appropriate uses — where SQLite fits and where it does not:
+  <https://sqlite.org/appropriateuses.html>
+- `VACUUM INTO` — added in SQLite 3.27.0:
+  <https://sqlite.org/lang_vacuum.html>
+- `PRAGMA foreign_keys` — enablement/verification behavior:
+  <https://sqlite.org/pragma.html#pragma_foreign_keys>
 
 **Authorization requested: ☐ Granted (Choices 1–3 as marked) ☐ Deferred
 ☐ Declined. Owner: ____________ Date: ____________**
