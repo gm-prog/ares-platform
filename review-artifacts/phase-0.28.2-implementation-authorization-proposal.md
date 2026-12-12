@@ -130,21 +130,32 @@ No evidence, test result, or trust mechanism is invented.
    interval, trigger, or approval is asserted by this proposal — absent
    that recorded owner approval, the policy is an **outstanding owner
    decision** and Phase 0b cannot pass). Phase 0b
-   distinguishes **initial compliance** (all four images digest-pinned,
-   policies documented and owner-approved, initial images compliant, and
-   any already-due re-pin completed) from **ongoing compliance**
-   (subsequent re-pin events evidenced when triggered or due, with an
-   explicit record when no event is yet due); an unapproved policy,
-   missing initial evidence, or an overdue re-pin blocks Phase 0b. Build
-   and test all four images in CI, and record the required per-image
-   runtime evidence in the future artifact specified in §6 item 6,
-   `review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md` (specified
-   here, **not created by this proposal**), as four identifiable image
-   records covering: image/service and base-image reference with digest;
+   distinguishes **initial compliance** (all four service images built
+   from base-image references pinned by digest, policies documented
+   and owner-approved, initial images compliant, and the re-pin
+   requirement for the exit gate met) from **ongoing
+   compliance** (subsequent re-pin events evidenced when triggered or
+   due, with an explicit record when no event is yet due). The one
+   consistent initial-compliance re-pin requirement at the Phase 0b exit
+   gate is: Any re-pin due by the Phase 0b exit gate must be completed.
+   An unapproved policy, missing initial evidence, or failure to meet
+   that requirement blocks Phase 0b. In CI, build all four service
+   images, run appropriate compatibility/smoke tests **inside each built
+   image**, and verify the actual Python runtime **inside each built
+   image**; host-only tests do not satisfy this requirement. Record the
+   required per-image runtime evidence in the future artifact specified
+   in §6 item 6, `review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md`
+   (specified here, **not created by this proposal**), as four
+   identifiable image records covering: the built service-image
+   reference and digest (the exact built service-image digest tested
+   by CI), stated separately from the base-image reference and digest;
    selected Python runtime; re-pin policy and effective date; explicit
-   owner approval with approver identity and decision date; and build,
-   compatibility, and re-pin evidence references (incident-image SQLite
-   diagnostics per Choice 2 remain incident-specific). This item is part
+   owner approval with approver identity and decision date; in-image
+   compatibility/smoke test results and the verified actual Python
+   runtime version inside the built image, each bound to that exact
+   built service-image digest; and build, compatibility, and
+   re-pin evidence references (incident-image SQLite diagnostics per
+   Choice 2 remain incident-specific). This item is part
    of the §2.1 scope below, so the final grant (scope: §2.1 only) would
    cover it **if granted**, including the explicitly listed dependency
    changes above; the Choice 6 policy decision alone does not implement
@@ -622,17 +633,28 @@ authorization; not applied by this proposal or this task):
   documented, owner-approved, and recorded, it is an outstanding owner
   decision and this gate stays blocked); **ongoing compliance** is
   evidenced separately, only when a re-pin event becomes due or is
-  triggered, or by an explicit record that no event is yet due; build and
-  test all four images;
-  and record per-image runtime evidence in the future artifact specified
-  in §6 item 6 (`review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md`,
+  triggered, or by an explicit record that no event is yet due; in CI,
+  build all four service images, run appropriate compatibility/smoke
+  tests **inside each built image**, and verify the actual Python
+  runtime **inside each built image** (host-only tests do not satisfy
+  this requirement); and record per-image runtime evidence — in-image
+  test results and verified runtime version, each bound to the exact
+  built service-image digest tested by CI, with the built
+  service-image reference/digest stated separately from its
+  digest-pinned base-image reference/digest — in the future artifact
+  specified in §6 item 6
+  (`review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md`,
   specified, not created, by this proposal). **Initial compliance**
-  requires all four images digest-pinned, policies documented and
-  owner-approved, initial images compliant, and any overdue re-pin
-  completed; **ongoing compliance** requires subsequent re-pin events to
-  be evidenced when triggered or due, with an explicit record when no
+  requires all four service images built from base-image references
+  pinned by digest, policies documented and owner-approved, and
+  initial images compliant. The one consistent
+  initial-compliance re-pin requirement at the Phase 0b exit gate is:
+  Any re-pin due by the Phase 0b exit gate must be completed.
+  **Ongoing compliance** requires subsequent re-pin events to be
+  evidenced when triggered or due, with an explicit record when no
   event is yet due. An unapproved policy, missing initial evidence, or
-  an overdue re-pin blocks Phase 0b. No digest, resolved version, or test
+  failure to meet the initial-compliance re-pin requirement above
+  blocks Phase 0b. No digest, resolved version, or test
   result is asserted in advance. Gate: independent review (§8) with the
   §6 item 6 evidence artifact complete for initial compliance and the
   re-pin policy approvals recorded — the gate is the initial-compliance
@@ -773,41 +795,65 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    service images; §2.1 item 1):** the implementation must demonstrate
    all of the following. The `pyproject.toml` support floor is raised to
    `requires-python >=3.13`. CI is aligned to that decided floor, executes
-   on that floor, and builds and tests **each** service image
+   on that floor, and builds **each** service image
    (`incident_service`, `anomaly_service`, `payment_service`,
-   `base_service`). All four service Dockerfiles are updated to the
-   chosen per-service container Python. Only the necessary per-service
-   dependency-manifest, requirements, constraint, and lockfile changes
-   needed to support the selected runtimes are made: each change is
-   justified by a demonstrated compatibility requirement, unrelated
-   dependency upgrades are excluded, and the resolved dependency versions
-   are verified through actual image builds and tests. For each built
-   image, the recorded runtime evidence states the Python version
-   actually running in that image, the tested image identity, and the
-   image's digest-pinned base image (incident-image SQLite/Python
-   diagnostics per item 2 remain incident-specific; no digest is asserted
-   by this proposal — digests are implementation evidence).
+   `base_service`). For **each built image**, CI must run appropriate
+   compatibility/smoke tests **inside that built image** and verify the
+   actual Python runtime **inside that built image**. Host-only tests
+   do not satisfy this requirement: testing only on the CI runner/host
+   Python, without executing inside the built image, is insufficient
+   for this gate for any of the four images. All four service
+   Dockerfiles are updated to the chosen per-service container Python.
+   Only the necessary per-service dependency-manifest, requirements,
+   constraint, and lockfile changes needed to support the selected
+   runtimes are made: each change is justified by a demonstrated
+   compatibility requirement, unrelated dependency upgrades are
+   excluded, and the resolved dependency versions are verified through
+   actual image builds and the in-image tests above. For each built
+   service image, the recorded runtime evidence binds the in-image
+   test results and the verified actual Python runtime version to the
+   exact built service-image digest tested by CI, and states that
+   built service image's reference/digest separately from its
+   digest-pinned base-image reference/digest (incident-image SQLite
+   diagnostics per item 2 remain incident-specific; no digest,
+   version, or result is asserted by this proposal — those are future
+   implementation evidence).
    **Evidence artifact (future; specified here, not created by this
    proposal):** `review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md`
    must contain four identifiable image records, one per service image,
-   each covering: (1) image/service and base-image reference with digest;
+   each covering: (1) the built service-image reference and digest —
+   the exact built service-image digest tested by CI — stated
+   separately from the base-image reference and digest;
    (2) selected Python runtime; (3) re-pin policy and its effective date;
    (4) explicit owner approval, with approver identity and decision date;
-   and (5) build, compatibility, and re-pin evidence references. Fields
+   (5) in-image compatibility/smoke test results for that built image,
+   bound to the exact built service-image digest in (1) tested by CI;
+   (6) the verified actual Python runtime version inside that built
+   image, likewise bound to that exact built service-image digest; and
+   (7) build, compatibility, and re-pin evidence references. Fields
    not yet resolved are left blank or marked PENDING; missing owner
-   approval or any required initial evidence blocks Phase 0b.
+   approval or any required initial
+   evidence blocks Phase 0b.
    **Re-pin compliance — initial vs ongoing:** *initial* Phase 0b
-   compliance requires, for all four images, digest-pinned bases,
-   documented and owner-approved re-pin policies with effective dates
-   recorded, compliant initial images, and completion of any re-pin
-   already due at the gate. *Ongoing* compliance requires each subsequent
-   re-pin event to be evidenced in the artifact when its policy trigger
-   occurs or falls due, together with an explicit per-image entry
-   recording when no re-pin event is yet due. An unapproved policy,
-   missing initial evidence, or an overdue re-pin blocks Phase 0b; no
-   interval, trigger, or approval is asserted here, so until that
-   approval is recorded this item remains an **outstanding owner
-   decision** and the Phase 0b gate stays blocked.
+   compliance requires, for all four service images, base-image
+   references pinned by digest, documented and owner-approved re-pin
+   policies with effective dates recorded, and compliant initial
+   images. The approved re-pin policy governs that base-image digest;
+   the resulting built service image has its own digest, recorded as
+   the exact built service-image digest tested by CI, to which the
+   in-image test results and verified Python runtime remain bound.
+   The one consistent initial-compliance re-pin requirement at the
+   Phase 0b exit gate is:
+   Any re-pin due by the Phase 0b exit gate must be completed.
+   *Ongoing* compliance requires each subsequent re-pin event to be
+   evidenced in the artifact when its policy trigger occurs or falls
+   due, together with an explicit per-image entry recording when no
+   re-pin event is yet due. An unapproved policy, missing initial
+   evidence, or failure to meet the initial-compliance re-pin
+   requirement above blocks Phase 0b; no interval, trigger, or approval
+   is asserted here, so until that approval is recorded this item
+   remains an **outstanding owner decision** and the Phase 0b gate stays
+   blocked.
    Per-service dependency/platform compatibility, including the resolved
    CPU PyTorch dependency for anomaly, is verified for each chosen
    container Python. No EOL interpreter (3.10) is used in any image/CI job
@@ -846,15 +892,24 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    pass its §6 item 6 gate and independent review before Phase 1 starts
    or merges — Phase 0 must pass before Phase 1.
 2. CI must execute the §8-derived suite (Choice 2 runtime evidence included)
-   and the Phase 0b CI/image evidence (§6 item 6: floor alignment, all four
-   image builds/tests, per-image runtime and digest records in the future
-   evidence artifact specified there, and the recorded owner-approved
+   and the Phase 0b CI/image evidence (§6 item 6: floor alignment, builds
+   of all four service images, appropriate compatibility/smoke tests run
+   **inside each built image**, verification of the actual Python runtime
+   **inside each built image** — host-only tests do not satisfy this
+   requirement — and, in the future evidence artifact specified there,
+   per-image in-image test results and verified runtime version, each
+   bound to the exact built service-image digest tested by CI, with
+   the built service-image reference/digest stated separately from
+   its base-image reference/digest, plus the recorded owner-approved
    re-pin cadence/trigger policy for each image) on the implementation
-   branch; failures block promotion. An unapproved or unrecorded re-pin
-   policy, missing initial evidence, or an overdue re-pin blocks the
-   Phase 0b gate; after initial compliance, each triggered or due re-pin
-   — or an explicit “no event yet due” entry — must be evidenced in that
-   artifact (§6 item 6).
+   branch;
+   failures block promotion. An unapproved or unrecorded re-pin policy,
+   missing initial evidence, or failure to meet the initial-compliance
+   re-pin requirement blocks the Phase 0b gate. That requirement is:
+   Any re-pin due by the Phase 0b exit gate must be completed.
+   After initial compliance,
+   each triggered or due re-pin — or an explicit “no event yet due”
+   entry — must be evidenced in that artifact (§6 item 6).
 3. No implementation PR merges to main without explicit owner authorization
    for that phase; this proposal is not that authorization. The Choice 6
    policy decision is likewise not that authorization for Phase 0b —
@@ -930,12 +985,26 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    exit gate remains blocked (§6 item 6); evidence that the policy is
    followed is an **ongoing-compliance** matter, required only when a
    re-pin event becomes due or is triggered, or as an explicit record
-   that no event is yet due. Phase 0b evidence — **initial compliance**
-   (all four images digest-pinned, documented owner-approved policies,
-   compliant initial images, any overdue re-pin completed) and
-   thereafter **ongoing compliance** (re-pin evidence when events become
-   due or are triggered, or an explicit record that no event is yet due)
-   — will be recorded in the future artifact specified in §6 item 6
+   that no event is yet due. Phase 0b evidence covers **initial
+   compliance** (all four service images built from base-image
+   references pinned by digest, documented owner-approved policies,
+   compliant initial images, and the re-pin
+   requirement for the exit gate met) and thereafter **ongoing
+   compliance** (re-pin evidence when events become due or are
+   triggered, or an explicit record that no event is yet due). The one
+   consistent initial-compliance re-pin
+   requirement at the Phase 0b exit gate is:
+   Any re-pin due by the Phase 0b exit gate must be completed.
+   That evidence also includes,
+   for each of the four built images, CI having built the image, run
+   appropriate compatibility/smoke tests inside the built image, and
+   verified the actual Python runtime inside the built image — host-only
+   tests do not satisfy this requirement — with in-image test results
+   and verified runtime version, each bound to the exact built
+   service-image digest tested by CI (the built service-image
+   reference/digest stated separately from the base-image
+   reference/digest), recorded in the future artifact specified in
+   §6 item 6
    (`review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md`,
    specified, not created, by this proposal), with blank/PENDING fields
    for unresolved decisions; missing approval blocks Phase 0b, as does
@@ -1011,10 +1080,20 @@ distinct from Choice 2 — a Choice 6 “Defer” marking makes any “Granted�
 marking above invalid. A grant above, if made, would cover §2.1 including
 the Phase 0 runtime-support alignment package (§2.1 item 1; §5 Phase 0b),
 which must pass before Phase 1 starts — initial Phase 0b compliance (all four
-images digest-pinned, policies owner-approved and recorded, any
-already-due re-pin completed) evidenced in the future artifact specified
-in §6 item 6, with ongoing re-pins evidenced when triggered or due or
-explicitly recorded as not yet due; the Choice 6 recording alone
+service images built from base-image references pinned by digest,
+policies owner-approved and recorded) evidenced
+in the future artifact specified in §6 item 6, including, for each
+built image, in-image compatibility/smoke test results and the
+verified actual Python runtime version inside the built image, each
+bound to the exact built service-image digest tested by CI, with
+that built service-image reference/digest stated separately from
+its base-image reference/digest (host-only tests do not satisfy
+§6 item 6). The one
+consistent initial-compliance re-pin requirement at the Phase 0b exit
+gate is: Any re-pin due by the Phase 0b exit gate must be completed.
+Ongoing compliance thereafter requires re-pins to be evidenced when
+triggered or due or explicitly recorded as not yet due; the Choice 6
+recording alone
 grants none of it, and no production identity, deployment, or migration
 is granted.*
 
