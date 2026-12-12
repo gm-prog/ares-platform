@@ -93,9 +93,12 @@ alternative (B or C, with precedence rule per OD-4) / defer.
 
 ## OD-2 — Trusted actor identity
 
-**Exact question.** Shall Phase 0.28.2 accept an actor only as a server-side
-trusted internal `ActorContext`, never trust client-supplied identity, and
-include no production identity-provider implementation? **UNAPPROVED.**
+**Exact question.** Which actor-identity model shall Phase 0.28.2 adopt —
+(A) trusted internal `ActorContext` only, with no production identity provider
+*(recommendation)*; (B) client-supplied identity; or (C) a scope-expanding
+production-IdP alternative requiring separate architecture/security design and
+explicit owner authorization (choosing C does not authorize implementation)?
+**UNAPPROVED.**
 
 **Options.** (A) Trusted internal `ActorContext` only, no production IdP
 *(recommendation)*. (B) Trust client-supplied identity. (C) Build a production
@@ -168,9 +171,11 @@ implementation is included in this phase.
   idempotency and audit attribution. Option (C) is the real fix but is a
   substantial scope expansion requiring separate design and explicit owner
   authorization; choosing it here does not authorize implementation.
-- *Operational:* no login/token machinery ships this phase; “trusted
-  internal” must never be read as “the current API authenticates callers”
-  (see OD-3).
+- *Operational:* under recommendation (A) only, no login/token machinery
+  ships in this phase; option (C) is a scope expansion that would require
+  separate design and explicit authorization before any implementation.
+  “Trusted internal” must never be read as “the current API authenticates
+  callers” (see OD-3).
 - *Compatibility:* contract shapes already exist at baseline; nothing changes
   externally.
 
