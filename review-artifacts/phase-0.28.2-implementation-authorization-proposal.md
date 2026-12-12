@@ -524,16 +524,30 @@ requires its separately specified and reviewed non-IdP trust mechanism
 before Phase 4 work; Choice 2 deferral (if marked) is a valid recorded
 choice that creates no SQLite minimum.*
 
-**Production deployment / production migration authorization (SEPARATE —
-an implementation grant above does NOT grant this):**
-**☐ Not requested / deferred ☐ Requested — requires: Choice 4 confirmed
-(or recorded alternative) with all four policy values (retention;
-encryption/access; RPO; RTO) settled and recorded, written backup
-verified, and restore + migration rehearsed on a scratch copy; and
-Choice 5 posture confirmed (or alternative separately architecture-
-reviewed). Owner: ____________ Date: ____________**
-Deferred Choice 4 values or an unreviewed Choice 5 alternative keep
-this production gate **closed**.
+**Production deployment / production migration (SEPARATE — an
+implementation grant above does NOT grant this, and nothing here is
+production permission):**
+
+**Request status: ☐ Not requested / deferred ☐ Requested for review.**
+“Requested” means *submitted for review only* — it is **never** permission
+to deploy, migrate, run DDL, or change production state in any way.
+
+*Prerequisites — every one must be satisfied before the owner-authorization
+decision below may be completed:* Choice 4 confirmed, or an acceptable
+recorded alternative with equivalent safeguards; **all four** policy values
+(retention; encryption/access; RPO; RTO) settled and recorded; backup
+created and verified per §5; restore + migration rehearsed on a scratch
+copy; **and** Choice 5 posture confirmed — **or** its alternative
+separately architecture-reviewed **and explicitly accepted by the owner in
+a recorded decision** (architecture review alone is **not** owner approval).
+
+**Owner authorization decision (separate; complete only after *all*
+prerequisites above are satisfied): ☐ Granted ☐ Deferred ☐ Declined.
+Owner: ____________ Date: ____________**
+
+**Production activity remains prohibited until this separate approval is
+explicitly recorded above.** Deferred Choice 4 values or an unreviewed /
+unaccepted Choice 5 alternative keep this production gate **closed**.
 
 *Until granted above: Phase 0.28.2 implementation remains NOT AUTHORIZED —
 PENDING SEPARATE OWNER AUTHORIZATION. OD-1(A)–OD-4(A) stand as recorded;
