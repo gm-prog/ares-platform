@@ -179,6 +179,12 @@ mechanism must be specified (component, authentication before construction,
 composition rejection point, clock source/failure behavior) and separately
 reviewed before implementation. Option B does **not** introduce a
 production IdP (OD-2(A) preserved) and does not authorize itself.
+**Dependency (not bypassable by the overall authorization checkbox):**
+even if Choice 1-B is selected and implementation is granted below, the
+related producer/`test_identity`/clock work (§5 Phase 4) may not begin
+until that non-IdP trust mechanism is separately specified and reviewed;
+selecting B records the direction only — it is not, by itself, approval
+of any particular mechanism.
 
 Either way: `ActorContext`, Pydantic, `frozen=True`, and Protocols are not
 authentication or sandboxing; client JSON must never create a privileged
@@ -201,7 +207,10 @@ container runtime), recording Python version, `sqlite3.sqlite_version`,
 simulated PRAGMA-shape tests must cover the fallback paths; and
 unprovable capabilities must fail closed. This is a future acceptance
 requirement only: no CI/Dockerfile is modified now, no version is claimed
-tested, and no SQLite minimum is implied.
+tested, and no SQLite minimum is implied. **Selecting “defer” here is
+itself a valid, complete recorded choice — it creates no minimum version,
+implies none, and leaves the separate SQLite-minimum decision
+UNAPPROVED** until/unless the owner later decides it by a separate record.
 
 **Option B (decide a minimum now, separately):** the owner decides a
 project-wide minimum SQLite version through its own decision record; only
@@ -237,6 +246,62 @@ implementation must make the no-row case an explicit bounded `StoreError`.
 **Owner choice — Choice 3: ☐ Accept as binding ☐ Amend ☐ Defer.**
 **Decision: ____________**
 
+### Owner Choice 4 — Production rollback / backup posture **[Owner choice — blank]**
+
+Confirm or replace the documented recovery posture (§5). The documented
+sequence, to be confirmed as-is or replaced only by a recorded alternative
+with equivalent safeguards: maintenance mode (stop new writes and drain
+active writers before backup); `Connection.backup()` snapshot stored
+**outside the source volume**; backup verified (integrity check, exact
+schema/`user_version` inventory, required data inventory); **writes blocked
+through migration, verification, and successful commit**; restore +
+migration rehearsed on a scratch copy before any production migration;
+**no automatic downgrade path**.
+
+- ☐ **Confirm** the documented maintenance-mode `Connection.backup()`
+  sequence above.
+- ☐ **Specify an owner-approved alternative** with its safeguards recorded
+  here / in an attached record: ______________________________________
+  (an alternative that weakens any element above requires separate review
+  before it can be relied on).
+- ☐ **Defer** — the **production-migration gate remains closed** until this
+  choice is recorded.
+
+**Operational policy values (owner/operational decisions — no values are
+invented or pre-filled here).** Each must be **settled and recorded before
+any production migration**; deferring any of them keeps the production gate
+closed even if implementation is separately granted:
+
+- Retention: ______________
+- Encryption / access control for backups: ______________
+- RPO (recovery point objective): ______________
+- RTO (recovery time objective): ______________
+
+**Owner choice — Choice 4: ☐ Confirm ☐ Alternative (recorded) ☐ Defer.
+Decision: ____________ Policy values settled (required before production
+migration): ☐ all four recorded above ☐ not yet — production gate closed.**
+
+### Owner Choice 5 — Deployment posture **[Owner choice — blank]**
+
+Confirm or replace the first-deployment posture (§2.3). The documented
+posture, to be confirmed as-is: **one active incident-manager instance**;
+SQLite on **local persistent storage on the same host**; **shared/network
+filesystems for the database file are prohibited**; **multi-host direct
+database access is prohibited**. The PostgreSQL evaluation triggers in
+§2.3 are preserved unchanged; confirming this posture introduces **no
+database migration and no generalized database abstraction**.
+
+- ☐ **Confirm** the single-active-instance / local same-host-storage
+  posture and its restrictions above.
+- ☐ **Specify an alternative** — recorded here: ________________________
+  An alternative posture **requires separate architecture review** and is
+  **not** authorized by marking this box.
+- ☐ **Defer** — the **production-deployment gate remains closed** until
+  this choice is recorded.
+
+**Owner choice — Choice 5: ☐ Confirm ☐ Alternative (separate review
+required) ☐ Defer. Decision: ____________**
+
 ## 4. Contract-wording reconciliation (proposal only — no source edited)
 
 **Mismatch [Verified]:** `execution_capabilities.py:75` describes
@@ -257,8 +322,14 @@ authorization; not applied by this proposal or this task):
 
 ## 5. Phased plan, rollback, and migration (effective only if authorized)
 
-- **Phase 0 — Request settlement:** record Choices 1–3; apply the §7
-  editorial annotations in a docs-only commit; confirm §8 acceptance list.
+- **Phase 0 — Request settlement:** record **all five** owner choices
+  explicitly in §3 (Choices 1–5 each marked and decided; no choice left
+  blank, none inferred from silence); apply the §7 editorial annotations
+  in a docs-only commit; confirm §8 acceptance list. Recording an
+  implementation grant in Phase 0 does **not** by itself authorize any
+  production deployment or production migration — those remain separately
+  gated (Choice 4 policy values settled + rehearsed sequence; Choice 5
+  posture confirmed; see final authorization block).
 - **Phase 1 — Migration foundations:** §7.6 helpers + §3.8 runner +
   §7.5 helpers, with focused tests (items 1–11, 65–92, 106–116). Gate:
   independent review; oldest-runtime/simulated-shape evidence per Choice 2.
@@ -311,10 +382,11 @@ authorization; not applied by this proposal or this task):
 - **Restore:** stop the service, replace the database file (and remove any
   stale `-wal`/`-shm`), start, and verify migration state — the rehearsal
   is what proves this sequence.
-- **Retention, encryption, RPO/RTO: owner decisions** (§9), not evidenced
-  anywhere in the repository today (the Phase 0.24 record states plainly:
-  “no backup/retention policy”). Confirming this backup posture is
-  **[Owner choice]** before any production run.
+- **Retention, encryption/access, RPO/RTO: owner decisions** (§3 Choice 4;
+  §9 item 4), not evidenced anywhere in the repository today (the Phase
+  0.24 record states plainly: “no backup/retention policy”). Each value
+  must be settled and recorded **before any production migration**;
+  confirming this posture is **[Owner Choice 4]**.
 - Idempotency/audit rollback: audit failure inside the creation transaction
   rolls back the whole creation (item 39); blocked events are written only
   in a separate transaction after confirmed rollback (items 53–61, 96–101).
@@ -394,21 +466,35 @@ Authorization, if granted, is conditional on the implementation demonstrating:
 2. **Choice 2 (F3/SQLite):** **defer the minimum decision** (recommended) —
    retain §7.6, require in-image runtime diagnostics + simulated-shape
    tests; or
-   decide a minimum now via a separate record. Minimum remains UNAPPROVED
-   until chosen; no deployed version and no 3.7.15 execution is claimed.
+   decide a minimum now via a separate record. Selecting defer is itself
+   a valid recorded choice and creates no minimum; the minimum remains
+   UNAPPROVED until separately decided; no deployed version and no
+   3.7.15 execution is claimed.
 3. **Choice 3 (F5):** accept injected-trusted-time, no-security-`assert`,
    and clock/scope failure tests as binding conditions (recommended).
-4. **Production rollback posture (§5):** confirm the maintenance-mode
-   `backup()` sequence (writes stopped/drained before backup, blocked
-   through migration + verification + successful commit; verified backup
-   outside the source volume; restore rehearsal) or specify an
-   owner-approved alternative; retention/encryption/RPO/RTO are owner
-   decisions; no automatic downgrade path claimed.
-5. **Deployment posture (§2.3):** confirm single-node/local-storage first
-   deployment (shared/network FS and multi-host DB access prohibited) and
-   the PostgreSQL evaluation triggers, or specify an alternative.
-6. **Overall:** authorize implementation on the chosen scope, defer, or
-   decline. Silence, agreement, or this proposal’s publication is not
+4. **Choice 4 — Production rollback / backup posture (§5; field in §3):**
+   confirm the maintenance-mode `backup()` sequence (writes stopped/drained
+   before backup, blocked through migration + verification + successful
+   commit; verified backup outside the source volume; restore rehearsal;
+   no automatic downgrade), specify a recorded owner-approved alternative
+   with safeguards, or defer (production-migration gate stays closed).
+   Retention, encryption/access, RPO, and RTO are owner/operational
+   decisions with **no values pre-filled**; each must be settled and
+   recorded **before any production migration**.
+5. **Choice 5 — Deployment posture (§2.3; field in §3):** confirm
+   single-active-instance / local same-host-storage first deployment
+   (shared/network FS and multi-host DB access prohibited; PostgreSQL
+   evaluation triggers preserved; no database migration or generalized
+   abstraction), specify an alternative requiring separate architecture
+   review, or defer (production-deployment gate stays closed).
+6. **Overall:** authorize implementation (§2.1 scope, as conditioned by
+   the marked Choices 1–5), defer, or decline — **only with all five
+   choices explicitly recorded in §3**. If Choice 1-B is marked, its
+   separately specified/reviewed non-IdP trust mechanism remains a
+   prerequisite before Phase 4 work (the overall checkbox does not bypass
+   it). An implementation grant does **not** itself authorize production
+   deployment or production migration, which require their separate gates
+   below. Silence, agreement, or this proposal’s publication is not
    authorization.
 
 ## 10. Official references
@@ -426,8 +512,28 @@ Authorization, if granted, is conditional on the implementation demonstrating:
 - `PRAGMA foreign_keys` — enablement/verification behavior:
   <https://sqlite.org/pragma.html#pragma_foreign_keys>
 
-**Authorization requested: ☐ Granted (Choices 1–3 as marked) ☐ Deferred
-☐ Declined. Owner: ____________ Date: ____________**
+**Implementation authorization requested** (scope: §2.1 only, as
+conditioned by the marked choices; **valid only if Choices 1, 2, 3, 4,
+and 5 are each explicitly marked and decided in §3** — a grant with any
+choice blank is not a grant):
+**☐ Granted (Choices 1–5 as marked in §3) ☐ Deferred ☐ Declined.
+Owner: ____________ Date: ____________**
+
+*Prerequisites preserved by a grant above: Choice 1-B (if marked) still
+requires its separately specified and reviewed non-IdP trust mechanism
+before Phase 4 work; Choice 2 deferral (if marked) is a valid recorded
+choice that creates no SQLite minimum.*
+
+**Production deployment / production migration authorization (SEPARATE —
+an implementation grant above does NOT grant this):**
+**☐ Not requested / deferred ☐ Requested — requires: Choice 4 confirmed
+(or recorded alternative) with all four policy values (retention;
+encryption/access; RPO; RTO) settled and recorded, written backup
+verified, and restore + migration rehearsed on a scratch copy; and
+Choice 5 posture confirmed (or alternative separately architecture-
+reviewed). Owner: ____________ Date: ____________**
+Deferred Choice 4 values or an unreviewed Choice 5 alternative keep
+this production gate **closed**.
 
 *Until granted above: Phase 0.28.2 implementation remains NOT AUTHORIZED —
 PENDING SEPARATE OWNER AUTHORIZATION. OD-1(A)–OD-4(A) stand as recorded;
