@@ -26,7 +26,8 @@ as facts.
 
 **Exact question.** Shall `PRAGMA user_version` be the sole schema-version
 authority (1 = validated Phase 0.27 baseline, 2 = Phase 0.28.2 schema), guarded
-by exact schema-shape validation, with no migration-ledger table (see OD-4)?
+by exact schema-shape validation? (Whether a migration ledger exists is
+decided separately under OD-4; neither decision implies the other.)
 
 **Options.**
 
@@ -92,7 +93,9 @@ user_version` is the sole schema-version authority, guarded by exact
 schema-shape validation. Rationale: one authoritative source; avoid competing
 state; fail closed on unsupported versions and partial, corrupt, or mismatched
 schemas. Shape validation is not database-file tamper protection. This
-decision does not determine OD-4.
+decision decides only schema-version authority and does not determine OD-4;
+OD-4 independently records no ledger (Option A), and neither decision implies
+the other.
 
 ---
 
@@ -222,7 +225,10 @@ trusted in-process coordinator code and test harnesses; no external caller can
 create proposals, and the idempotency/audit flow is exercisable only
 internally. The deferred endpoint work (authentication, transport validation,
 abuse controls) is avoided rather than retrofitted, and properly depends on
-OD-2's eventual resolution.
+OD-2's unresolved trusted-context producer, production `test_identity`
+rejection, and trusted-clock/expiry safeguards, which require separate design
+and implementation authorization (OD-2 itself is approved; those safeguards
+remain unimplemented).
 
 **This does not secure existing HTTP routes [Verified].** OD-3 prevents adding
 a sensitive surface; it does not protect the existing API. At pinned main
@@ -249,8 +255,9 @@ creation remains internal-only; no public HTTP proposal-creation endpoint.
 **B rejected.** Rationale: do not expose proposal creation externally before
 the required authentication, authorization, transport-validation, and
 abuse-control foundations are separately designed and authorized. Any future
-endpoint requires separate security/architecture design, including resolution
-of the outstanding OD-2 requirements, and explicit authorization. This
+endpoint requires separate security/architecture design, including OD-2's
+unresolved trusted-context producer, production `test_identity` rejection,
+and trusted-clock/expiry safeguards, and explicit authorization. This
 decision does not secure, modify, or certify existing routes; deployment-level
 controls remain unverified.
 
