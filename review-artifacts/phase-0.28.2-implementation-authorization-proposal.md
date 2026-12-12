@@ -617,21 +617,28 @@ authorization; not applied by this proposal or this task):
   resolved versions verified through actual builds/tests); pin each base
   image by digest under a documented per-image re-pin cadence or trigger
   policy that is explicitly owner-approved and recorded, with evidence
-  the policy is recorded and followed (no interval, trigger, or approval
-  is asserted here — until recorded, that policy is an outstanding owner
-  decision and this gate stays blocked); build and test all four images;
+  of that documented owner approval for **initial compliance** (no
+  interval, trigger, or approval is asserted here — until the policy is
+  documented, owner-approved, and recorded, it is an outstanding owner
+  decision and this gate stays blocked); **ongoing compliance** is
+  evidenced separately, only when a re-pin event becomes due or is
+  triggered, or by an explicit record that no event is yet due; build and
+  test all four images;
   and record per-image runtime evidence in the future artifact specified
   in §6 item 6 (`review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md`,
   specified, not created, by this proposal). **Initial compliance**
   requires all four images digest-pinned, policies documented and
-  owner-approved, initial images compliant, and any already-due re-pin
+  owner-approved, initial images compliant, and any overdue re-pin
   completed; **ongoing compliance** requires subsequent re-pin events to
   be evidenced when triggered or due, with an explicit record when no
   event is yet due. An unapproved policy, missing initial evidence, or
   an overdue re-pin blocks Phase 0b. No digest, resolved version, or test
   result is asserted in advance. Gate: independent review (§8) with the
   §6 item 6 evidence artifact complete for initial compliance and the
-  re-pin policy approvals recorded. **Phase 0 must pass in full — Phase 0a
+  re-pin policy approvals recorded — the gate is the initial-compliance
+  gate; ongoing re-pin evidence is required thereafter, when an event
+  becomes due or is triggered, or as an explicit record that no event
+  is yet due. **Phase 0 must pass in full — Phase 0a
   decisions recorded and Phase 0b gate green — before Phase 1 (migration
   foundations) starts.** If Phase 0b evidence is incomplete or a gate
   fails, Phase 1 does not begin.
@@ -919,18 +926,21 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    owner approval, are not recorded in this proposal (Choice 6 accepted
    that digest pinning with a controlled cadence is required; no interval,
    trigger, policy text, or approval is asserted here). Until that policy
-   is documented, explicitly owner-approved, and recorded with evidence
-   it is followed, the Phase 0b exit gate remains blocked (§6 item 6).
-   Phase 0b evidence — initial compliance (all four images digest-pinned,
-   policies approved and recorded, initial images compliant, any
-   already-due re-pin completed) and thereafter ongoing re-pin evidence
-   when triggered or due, or an explicit “no event yet due” entry — will
-   be recorded in the future artifact specified in §6 item 6
+   is documented, explicitly owner-approved, and recorded, the Phase 0b
+   exit gate remains blocked (§6 item 6); evidence that the policy is
+   followed is an **ongoing-compliance** matter, required only when a
+   re-pin event becomes due or is triggered, or as an explicit record
+   that no event is yet due. Phase 0b evidence — **initial compliance**
+   (all four images digest-pinned, documented owner-approved policies,
+   compliant initial images, any overdue re-pin completed) and
+   thereafter **ongoing compliance** (re-pin evidence when events become
+   due or are triggered, or an explicit record that no event is yet due)
+   — will be recorded in the future artifact specified in §6 item 6
    (`review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md`,
    specified, not created, by this proposal), with blank/PENDING fields
-   for unresolved decisions; missing approval or required initial
-   evidence blocks Phase 0b. The CPython 3.13 SQLite build requirement is
-   not an ARES project-wide SQLite minimum version.
+   for unresolved decisions; missing approval blocks Phase 0b, as does
+   missing required initial evidence. The CPython 3.13 SQLite build
+   requirement is not an ARES project-wide SQLite minimum version.
 
 7. **Implementation authorization remains outstanding:** all six owner
    choices are recorded, but the separate implementation authorization
