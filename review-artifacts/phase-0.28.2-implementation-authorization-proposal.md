@@ -1122,6 +1122,10 @@ Owner: ____________ Date: ____________**
 explicitly recorded above.** Deferred Choice 4 values or an unreviewed /
 unaccepted Choice 5 alternative keep this production gate **closed**.
 
-*Until granted above: Phase 0.28.2 implementation remains NOT AUTHORIZED —
-PENDING SEPARATE OWNER AUTHORIZATION. OD-1(A)–OD-4(A) stand as recorded;
+*Until the separate Implementation authorization block above is explicitly
+marked Granted and completed with owner and date: Phase 0.28.2
+implementation remains NOT AUTHORIZED — PENDING SEPARATE OWNER
+AUTHORIZATION. Production authorization remains a separate decision in
+its separate block above; neither authorization substitutes for the
+other. OD-1(A)–OD-4(A) stand as recorded;
 existing-route and deployment security remain unverified.*
