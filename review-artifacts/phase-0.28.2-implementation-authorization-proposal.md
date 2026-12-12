@@ -34,7 +34,7 @@ OD-1 and OD-4 remain separate decisions; neither implies the other.
 **How to read this proposal.** Claims are tagged **[Verified]** (confirmed
 at the pinned sources), **[Design requirement]** (specified in the addendum;
 not implemented), **[Required safeguard — not implemented]**, or
-**[Owner choice]** (presented for decision; nothing here decides it).
+**[Owner choice]** (an owner-selection point; consult the applicable choice entry in Section 3 for its recorded status and outcome).
 No evidence, test result, or trust mechanism is invented.
 
 ---
@@ -547,7 +547,11 @@ authorization; not applied by this proposal or this task):
   Choice 5's recorded posture does not itself authorize production deployment.
 - **Phase 1 — Migration foundations:** §7.6 helpers + §3.8 runner +
   §7.5 helpers, with focused tests (items 1–11, 65–92, 106–116). Gate:
-  independent review; oldest-runtime/simulated-shape evidence per Choice 2.
+  independent review; Choice 2 acceptance evidence: in-image SQLite
+  runtime diagnostics, simulated-shape capability/fallback tests, and
+  bounded StoreError handling for missing or malformed results from every
+  scalar probe. Simulated shapes do not prove execution on an older SQLite
+  runtime.
 - **Phase 2 — Persistence:** §§4–5 DDL + write/read paths, snapshot
   envelope, proposal canonical-body rule, audit projections/triggers
   (items 12–30, 42–46, 62–64). Gate: independent review.
@@ -615,8 +619,9 @@ authorization; not applied by this proposal or this task):
 - **Retention, encryption/access, RPO/RTO: owner decisions** (§3 Choice 4;
   §9 item 4), not evidenced anywhere in the repository today (the Phase
   0.24 record states plainly: “no backup/retention policy”). Each value
-  must be settled and recorded **before any production migration**;
-  confirming this posture is **[Owner Choice 4]**.
+  must be settled and recorded **before any production migration**.
+  The recovery sequence itself was confirmed under Owner Choice 4 on
+  2026-12-12; the four operational policy values remain unresolved.
 - Idempotency/audit rollback: audit failure inside the creation transaction
   rolls back the whole creation (item 39); blocked events are written only
   in a separate transaction after confirmed rollback (items 53–61, 96–101).
