@@ -81,8 +81,10 @@ No evidence, test result, or trust mechanism is invented.
   have longer runways (<https://devguide.python.org/versions/>;
   <https://www.python.org/downloads/release/python-31022/>). The pinned
   floor `>=3.10` (`pyproject.toml:10`) therefore permits an unsupported
-  interpreter, CI tests **only** EOL 3.10, and the shipped container runs
-  floating 3.11 — tested runtime ≠ shipped runtime. The anomaly service
+  interpreter, CI tests **only** EOL 3.10, and the shipped containers run
+  floating tags (incident/anomaly/payment `python:3.11-slim`; base
+  `python:3.10-slim`) — tested runtime ≠ shipped runtime, project-wide
+  across all four service images. The anomaly service
   also carries an unpinned CPU PyTorch dependency
   (`services/anomaly_service/requirements.txt`); PyTorch 2.15 supports
   Python 3.11–3.15 and drops 3.10
@@ -418,16 +420,22 @@ compatibility must be verified against the resolved version.
 
 - Project support floor **`requires-python >=3.13`** (supported release
   with a longer security runway than 3.12).
-- CI tests the selected minimum Python **and** the actual
-  incident-manager image runtime (in-image diagnostics per Choice 2).
-- Container Python release chosen only after verifying all direct runtime
-  dependencies across services — including the CPU PyTorch dependency and
-  supported platforms; evaluate current supported 3.14/3.15 releases on
-  evidence rather than assuming the newest is compatible. A
-  supported-version alternative to the 3.13 floor may be recorded only
-  with dependency/lifecycle evidence attached.
-- Container base image pinned **by digest**, with a defined controlled
-  security-update/re-pin cadence.
+- **Project-wide coverage:** CI tests the selected minimum Python **and**
+  the actual runtime of **each** service image — `incident_service`,
+  `anomaly_service`, `payment_service`, `base_service` — including CI
+  build coverage for every image (pinned CI currently builds only base +
+  incident-manager), not the incident-manager image alone. (Choice 2's
+  in-image *SQLite* diagnostics remain incident-service-specific; Python
+  runtime coverage is project-wide.)
+- Each image's container Python release chosen only after verifying that
+  service's direct runtime dependencies and supported platforms —
+  including the CPU PyTorch dependency (anomaly) and supported platforms;
+  evaluate current supported 3.14/3.15 releases on evidence rather than
+  assuming the newest is compatible. A supported-version alternative to
+  the 3.13 floor may be recorded only with dependency/lifecycle evidence
+  attached.
+- **Each** service image's base image pinned **by digest**, with a defined
+  controlled security-update/re-pin cadence per image.
 
 Python 3.10 must not remain the default recommendation. Any exceptional
 temporary EOL acceptance requires a separately explicit, **time-bounded**
@@ -444,7 +452,9 @@ requirement is changed by this proposal.
   evidence): ______________________________________________________
 - ☐ **Temporary EOL acceptance** (requires explicit time-bounded risk
   record with expiry date recorded here): _________________________
-- ☐ **Defer** — implementation may not begin until this choice is recorded.
+- ☐ **Defer** — **implementation cannot be granted** while this option is
+  marked (see final authorization block); implementation may not begin
+  until a satisfying option above is recorded instead.
 
 **Owner choice — Choice 6: ☐ Accept recommendation ☐ Alternative
 (evidence recorded) ☐ Temporary EOL acceptance (time-bounded record)
@@ -599,13 +609,17 @@ Authorization, if granted, is conditional on the implementation demonstrating:
 5. Full existing test suite at the implementation base remains green;
    exact commands and results reported — no claim of execution without
    output (this proposal itself runs nothing).
-6. **Choice 6 evidence:** CI executes on the decided Python floor **and**
-   inside the built incident-manager image, recording Python version
-   (item 2) for the actual container runtime; the base image is
-   digest-pinned with the recorded re-pin cadence followed; dependency
-   compatibility (incl. resolved CPU PyTorch) verified for the chosen
-   container Python. No EOL interpreter (3.10) is used unless a
-   time-bounded Choice 6 risk record is on file.
+6. **Choice 6 evidence (project-wide, all four service images):** CI
+   executes on the decided Python floor **and** builds/tests **each**
+   service image (`incident_service`, `anomaly_service`,
+   `payment_service`, `base_service`), recording the Python version
+   actually running in each built image (incident-image SQLite/Python
+   diagnostics per item 2 remain incident-specific); each image's base is
+   digest-pinned with the recorded per-image re-pin cadence followed;
+   per-service dependency/platform compatibility (incl. resolved CPU
+   PyTorch for anomaly) verified for each chosen container Python. No EOL
+   interpreter (3.10) is used in any image/CI job unless a time-bounded
+   Choice 6 risk record is on file.
 
 ## 7. Documentation hygiene items (F2/F4) recorded by this proposal
 
@@ -678,13 +692,15 @@ Authorization, if granted, is conditional on the implementation demonstrating:
    mandates same-host + one-writer-at-a-time; single-instance itself is an
    ARES conservative policy (no multi-instance coordination designed/
    tested), relaxable only via separate design + concurrency tests + review.
-6. **Choice 6 — Python runtime support (§3; field in §3):** accept the
-   `>=3.13` floor recommendation (CI on floor + container runtime, digest
-   pinning/cadence, dependency verification incl. CPU PyTorch), record a
-   supported alternative with evidence, record a time-bounded EOL risk
-   acceptance, or defer — **implementation may not begin until recorded**.
-   Distinct from Choice 2 (SQLite); CPython 3.13's SQLite ≥3.15.2 build
-   requirement is not an ARES SQLite minimum.
+6. **Choice 6 — Python runtime support (§3; field in §3; project-wide):**
+   accept the `>=3.13` floor recommendation (CI on floor + **all four**
+   service-image runtimes, per-image digest pinning/cadence, per-service
+   dependency verification incl. CPU PyTorch), record a supported
+   alternative with evidence, or record a time-bounded EOL risk
+   acceptance — or defer, in which case **implementation cannot be
+   granted** (see final block). Distinct from Choice 2 (SQLite);
+   CPython 3.13's SQLite ≥3.15.2 build requirement is not an ARES SQLite
+   minimum.
 7. **Overall:** authorize implementation (§2.1 scope, as conditioned by
    the marked Choices 1–6), defer, or decline — **only with all six
    choices explicitly recorded in §3**. If Choice 1-B is marked, its
@@ -725,15 +741,22 @@ Authorization, if granted, is conditional on the implementation demonstrating:
 **Implementation authorization requested** (scope: §2.1 only, as
 conditioned by the marked choices; **valid only if Choices 1, 2, 3, 4, 5,
 and 6 are each explicitly marked and decided in §3** — a grant with any
-choice blank is not a grant):
+choice blank is not a grant — **and Choice 6 is not marked “Defer”**:
+**Choice 6 Defer means implementation cannot be granted**, however the
+checkbox below is marked. The pre-implementation Python decision gate is
+satisfied **only** by one of: (a) an accepted supported floor, (b) an
+evidence-backed supported alternative recorded in §3 Choice 6, or (c) an
+explicitly recorded time-bounded EOL risk acceptance in §3 Choice 6):
 **☐ Granted (Choices 1–6 as marked in §3) ☐ Deferred ☐ Declined.
 Owner: ____________ Date: ____________**
 
 *Prerequisites preserved by a grant above: Choice 1-B (if marked) still
 requires its separately specified and reviewed non-IdP trust mechanism
 before Phase 4 work; Choice 2 deferral (if marked) is a valid recorded
-choice that creates no SQLite minimum; Choice 6 (Python floor) must be
-recorded before implementation begins, distinct from Choice 2.*
+choice that creates no SQLite minimum; Choice 6 (Python floor) must
+satisfy the gate above before implementation begins, distinct from
+Choice 2 — a Choice 6 “Defer” marking makes any “Granted” marking above
+invalid.*
 
 **Production deployment / production migration (SEPARATE — an
 implementation grant above does NOT grant this, and nothing here is
