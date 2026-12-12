@@ -80,8 +80,14 @@ of scope for this decision and must not be inferred from options (A)–(C).
   (the underlying primitives exist today at `store.py:288-320`); SQLite
   `BEGIN…COMMIT` transactions do not nest (savepoints are used instead), so
   the stamp-1 → migrate → stamp-2 sequence must run in a single transaction.
-- *Compatibility:* no engine-version coupling; `requires-python = ">=3.10"`
-  (`pyproject.toml:10` at main) is not raised.
+- *Compatibility:* OD-1 introduces no SQLite engine-version coupling.
+  At pinned main `37e4dbd1cdcd7fe19ee2e4ab6f09b3789c01932a`, `pyproject.toml:10` still declares
+  `requires-python = ">=3.10"`; this is the verified source-state
+  baseline, not the current owner-approved Python support policy.
+  The separate Choice 6 recorded in the implementation-authorization
+  proposal on 2026-12-12 accepts `requires-python >=3.13` as policy only.
+  That acceptance does not authorize changes to `pyproject.toml`,
+  CI, Dockerfiles, or requirements.
 
 **Evidence.** `store.py:49-127` (current four tables, no versioning),
 `store.py:288-350`; addendum §3.8 lines 439–543, §7.5 lines 2094–2120 at
