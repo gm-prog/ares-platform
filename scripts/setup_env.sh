@@ -27,10 +27,52 @@ if [[ -z "${PYTHON_BIN}" ]]; then
   exit 1
 fi
 
-"${PYTHON_BIN}" -m venv .venv
+# Check if .venv already exists and verify its Python version
+if [[ -d ".venv" ]]; then
+  echo "Existing .venv detected. Verifying Python version..."
+  
+  # Get the Python interpreter actually used by .venv
+  VENV_PYTHON=".venv/bin/python"
+  if [[ ! -x "$VENV_PYTHON" ]]; then
+    echo "ERROR: .venv/bin/python not found or not executable." >&2
+    echo "Please remove .venv and re-run this script:" >&2
+    echo "  rm -rf .venv && ./scripts/setup_env.sh" >&2
+    exit 1
+  fi
+  
+  # Verify the venv Python version
+  VENV_VERSION="$("$VENV_PYTHON" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+  VENV_MAJOR="$("$VENV_PYTHON" -c 'import sys; print(sys.version_info.major)')"
+  VENV_MINOR="$("$VENV_PYTHON" -c 'import sys; print(sys.version_info.minor)')"
+  
+  if [[ "$VENV_MAJOR" -lt 3 ]] || [[ "$VENV_MAJOR" -eq 3 && "$VENV_MINOR" -lt 13 ]]; then
+    echo "ERROR: .venv uses Python $VENV_VERSION, which is below the required 3.13." >&2
+    echo "Please recreate the virtual environment:" >&2
+    echo "  rm -rf .venv && ./scripts/setup_env.sh" >&2
+    exit 1
+  fi
+  
+  echo "Verified .venv uses Python $VENV_VERSION (>= 3.13)"
+else
+  # Create new venv
+  "${PYTHON_BIN}" -m venv .venv
+fi
 
 # shellcheck disable=SC1091
 source .venv/bin/activate
+
+# Verify the active interpreter before installing dependencies
+ACTIVE_PYTHON_VERSION="$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+ACTIVE_MAJOR="$(python -c 'import sys; print(sys.version_info.major)')"
+ACTIVE_MINOR="$(python -c 'import sys; print(sys.version_info.minor)')"
+
+if [[ "$ACTIVE_MAJOR" -lt 3 ]] || [[ "$ACTIVE_MAJOR" -eq 3 && "$ACTIVE_MINOR" -lt 13 ]]; then
+  echo "ERROR: Active Python interpreter is $ACTIVE_PYTHON_VERSION, which is below 3.13." >&2
+  echo "This should not happen after venv creation. Please report this issue." >&2
+  exit 1
+fi
+
+echo "Active interpreter verified: Python $ACTIVE_PYTHON_VERSION"
 
 python -m pip install --upgrade pip setuptools wheel
 python -m pip install -r services/anomaly_service/requirements.txt

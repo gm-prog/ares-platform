@@ -17,12 +17,40 @@ EVIDENCE_JSONL="${RUNNER_TEMP:-/tmp}/phase-0b-evidence.jsonl"
 
 # Official multi-arch Python base images pinned by index digest. These exact
 # references are repeated in the service Dockerfiles and asserted below.
-PY315_BASE="python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a"
-PY314_BASE="python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0"
+# Each service has its own expected base-image reference for independent verification.
+PY315_BASE_INCIDENT="python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a"
+PY315_BASE_ANOMALY="python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a"
+PY315_BASE_PAYMENT="python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a"
+PY314_BASE_BASE="python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0"
 
 record() {
-  echo "ARES_EVIDENCE $1"
-  printf '%s\n' "$1" >> "$EVIDENCE_JSONL"
+  # Serialize one valid JSON object per evidence line
+  local key_value="$1"
+  local json_obj="{}"
+  
+  # Parse key=value pairs into JSON
+  # Format: "key1=value1 key2=value2 ..." -> {"key1":"value1","key2":"value2",...}
+  json_obj="{"
+  local first=true
+  for pair in $key_value; do
+    local key="${pair%%=*}"
+    local value="${pair#*=}"
+    # Remove quotes if present
+    value="${value%\"}"
+    value="${value#\"}"
+    if [ "$first" = true ]; then
+      first=false
+    else
+      json_obj="$json_obj,"
+    fi
+    # Escape special characters in value for JSON
+    value=$(printf '%s' "$value" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read())[1:-1])')
+    json_obj="$json_obj\"$key\":\"$value\""
+  done
+  json_obj="$json_obj}"
+  
+  echo "ARES_EVIDENCE $json_obj"
+  printf '%s\n' "$json_obj" >> "$EVIDENCE_JSONL"
 }
 
 fail() {
@@ -146,6 +174,11 @@ import uvicorn
 
 from services.incident_service.main import app
 
+# Raw SQLite connection diagnostic: verify baseline SQLite capabilities.
+# Note: PRAGMA foreign_keys=0 is the default for raw sqlite3.connect() connections
+# and does NOT reflect ARES application behavior. The ARES incident service
+# explicitly enables foreign_keys in its _connect() context manager before any
+# transaction. This diagnostic only verifies that SQLite supports these features.
 con = sqlite3.connect(":memory:")
 try:
     foreign_keys = con.execute("PRAGMA foreign_keys").fetchone()
@@ -154,8 +187,11 @@ try:
 finally:
     con.close()
 
+# Raw connection default: foreign_keys=0 (not ARES behavior)
 assert foreign_keys == (0,), foreign_keys
+# JSON support available
 assert json_valid == (1,), json_valid
+# Empty database has user_version=0
 assert user_version == (0,), user_version
 
 print(json.dumps({
@@ -379,10 +415,10 @@ verify_service() {
   record "service=$service stage=complete built_ref=$image_ref built_digest=$built_digest status=verified"
 }
 
-verify_service incident_service ares/incident-manager:ci services/incident_service/Dockerfile . 3.15.3 "$PY315_BASE"
-verify_service anomaly_service ares/anomaly-detector:ci services/anomaly_service/Dockerfile . 3.15.3 "$PY315_BASE"
-verify_service payment_service ares/payment-target:ci services/payment_service/Dockerfile . 3.15.3 "$PY315_BASE"
-verify_service base_service ares/base-service:ci services/base_service/Dockerfile services/base_service 3.14.11 "$PY314_BASE"
+verify_service incident_service ares/incident-manager:ci services/incident_service/Dockerfile . 3.15.3 "$PY315_BASE_INCIDENT"
+verify_service anomaly_service ares/anomaly-detector:ci services/anomaly_service/Dockerfile . 3.15.3 "$PY315_BASE_ANOMALY"
+verify_service payment_service ares/payment-target:ci services/payment_service/Dockerfile . 3.15.3 "$PY315_BASE_PAYMENT"
+verify_service base_service ares/base-service:ci services/base_service/Dockerfile services/base_service 3.14.11 "$PY314_BASE_BASE"
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
@@ -392,5 +428,55 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo '```'
   } >> "$GITHUB_STEP_SUMMARY"
 fi
+
+# Validate JSONL evidence: parse every record and check required fields
+echo "Validating JSONL evidence format..."
+python3 - <<'PYVALIDATE'
+import json
+import sys
+
+evidence_file = "${EVIDENCE_JSONL}"
+required_services = {"incident_service", "anomaly_service", "payment_service", "base_service"}
+found_services = set()
+line_count = 0
+errors = []
+
+with open(evidence_file, 'r') as f:
+    for line_num, line in enumerate(f, 1):
+        line = line.strip()
+        if not line:
+            continue
+        line_count += 1
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as e:
+            errors.append(f"Line {line_num}: invalid JSON: {e}")
+            continue
+        
+        if not isinstance(record, dict):
+            errors.append(f"Line {line_num}: not a JSON object")
+            continue
+        
+        if "service" not in record:
+            errors.append(f"Line {line_num}: missing 'service' field")
+        else:
+            found_services.add(record["service"])
+        
+        if "stage" not in record:
+            errors.append(f"Line {line_num}: missing 'stage' field")
+
+if errors:
+    print("JSONL validation errors:", file=sys.stderr)
+    for error in errors:
+        print(f"  {error}", file=sys.stderr)
+    sys.exit(1)
+
+if found_services != required_services:
+    missing = required_services - found_services
+    print(f"Missing evidence for services: {missing}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"JSONL validation passed: {line_count} records for {len(found_services)} services")
+PYVALIDATE
 
 echo "Phase 0b runtime evidence checks passed for all four service images."

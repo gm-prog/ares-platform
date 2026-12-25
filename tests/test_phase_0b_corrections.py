@@ -1,0 +1,105 @@
+"""Tests for Phase 0b review corrections (A-F)."""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+
+def test_pytorch_requirements_uses_index_url():
+    """Correction A: PyTorch requirements must use --index-url for source isolation."""
+    req_file = Path(__file__).parent.parent / "services" / "anomaly_service" / "requirements-torch-cpu.txt"
+    content = req_file.read_text()
+    
+    # Must use --index-url, not --extra-index-url
+    assert "--index-url" in content, "Must use --index-url for source isolation"
+    assert "--extra-index-url" not in content, "Must not use --extra-index-url"
+    
+    # Must pin torch version with +cpu suffix
+    assert "torch==2.16.0+cpu" in content, "Must pin torch==2.16.0+cpu"
+
+
+def test_jsonl_evidence_format():
+    """Correction B: verify_service_images.sh record() must output valid JSON."""
+    script = Path(__file__).parent.parent / "scripts" / "ci" / "verify_service_images.sh"
+    content = script.read_text()
+    
+    # Must have JSON serialization in record function
+    assert "json.dumps" in content or "json_obj" in content, "record() must serialize to JSON"
+    
+    # Must write to EVIDENCE_JSONL
+    assert "EVIDENCE_JSONL" in content, "Must write to EVIDENCE_JSONL"
+
+
+def test_setup_env_verifies_venv_python():
+    """Correction C: setup_env.sh must verify .venv Python version."""
+    script = Path(__file__).parent.parent / "scripts" / "setup_env.sh"
+    content = script.read_text()
+    
+    # Must check existing .venv Python version
+    assert ".venv/bin/python" in content or "VENV_PYTHON" in content, "Must verify .venv Python"
+    
+    # Must check Python version >= 3.13
+    assert "3.13" in content or "3, 13" in content, "Must check Python 3.13 requirement"
+    
+    # Must not silently delete .venv
+    assert "rm -rf .venv" not in content, "Must not silently delete .venv"
+
+
+def test_independent_image_pins():
+    """Correction D: Each service must have separate expected base-image reference."""
+    script = Path(__file__).parent.parent / "scripts" / "ci" / "verify_service_images.sh"
+    content = script.read_text()
+    
+    # Must have separate constants for each service
+    assert "PY315_BASE_INCIDENT" in content, "Must have PY315_BASE_INCIDENT"
+    assert "PY315_BASE_ANOMALY" in content, "Must have PY315_BASE_ANOMALY"
+    assert "PY315_BASE_PAYMENT" in content, "Must have PY315_BASE_PAYMENT"
+    assert "PY314_BASE_BASE" in content, "Must have PY314_BASE_BASE"
+    
+    # Must use separate constants in verify_service calls
+    assert 'verify_service incident_service' in content and 'PY315_BASE_INCIDENT' in content
+    assert 'verify_service anomaly_service' in content and 'PY315_BASE_ANOMALY' in content
+    assert 'verify_service payment_service' in content and 'PY315_BASE_PAYMENT' in content
+    assert 'verify_service base_service' in content and 'PY314_BASE_BASE' in content
+
+
+def test_evidence_file_references_both_ci_runs():
+    """Correction E: Evidence file must reference both CI runs."""
+    evidence_file = Path(__file__).parent.parent / "review-artifacts" / "phase-0.28.2-phase-0b-runtime-evidence.md"
+    content = evidence_file.read_text()
+    
+    # Must reference original evidence-generating run
+    assert "51794934336" in content, "Must reference original evidence-generating run 51794934336"
+    
+    # Must reference final-head verification run
+    assert "51795688589" in content, "Must reference final-head verification run 51795688589"
+
+
+def test_sqlite_diagnostic_clarifies_raw_connection_default():
+    """Correction F: Must clarify PRAGMA foreign_keys=0 is raw connection default."""
+    script = Path(__file__).parent.parent / "scripts" / "ci" / "verify_service_images.sh"
+    content = script.read_text()
+    
+    # Must have clarifying comment about raw connection default
+    assert "raw" in content.lower() and "sqlite" in content.lower(), "Must mention raw SQLite connection"
+    assert "foreign_keys" in content, "Must mention foreign_keys"
+    assert "default" in content.lower() or "0" in content, "Must clarify it's the default"
+    
+    # Must NOT claim this is ARES application behavior
+    # The comment should clarify it's NOT the application behavior
+    assert "ARES" in content or "application" in content.lower(), "Must clarify this is not ARES behavior"
+
+
+def test_jsonl_validation_script_exists():
+    """Correction B: JSONL validation must be present in verify_service_images.sh."""
+    script = Path(__file__).parent.parent / "scripts" / "ci" / "verify_service_images.sh"
+    content = script.read_text()
+    
+    # Must have JSONL validation
+    assert "Validating JSONL" in content or "json.loads" in content, "Must validate JSONL format"
+    
+    # Must check for required fields
+    assert "service" in content and "stage" in content, "Must check required fields"

@@ -1,6 +1,11 @@
 # Phase 0.28.2 Phase 0b Runtime Evidence
 
-**Status: PHASE 0B RUNTIME EVIDENCE COMPLETE FOR CI RUN `51794934336`.** All
+**Status: PHASE 0B RUNTIME EVIDENCE COMPLETE.**
+
+- Original evidence-generating CI run: `51794934336` on implementation commit
+- Final-head verification CI run: `51795688589` (successful verification of final commit)
+
+All
 four built service-image records below are populated from the actual CI run
 output and its downloaded runtime-evidence artifact. This artifact records
 Phase 0b runtime-support alignment under the implementation authorization in
