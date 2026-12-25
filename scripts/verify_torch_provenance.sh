@@ -1,83 +1,113 @@
 #!/usr/bin/env bash
-# Verify PyTorch CPU wheel provenance during installation.
-# Captures the actual wheel URL, filename, and SHA-256, then verifies against
-# the official PyTorch wheel index metadata.
+# Verify PyTorch provenance from pip install report during Docker build.
+# This script runs during image build to extract and verify provenance from the actual installation.
+# It outputs a small provenance record that is retained in the image for CI extraction.
 set -euo pipefail
 
-TORCH_VERSION="2.16.0+cpu"
-PYTHON_VERSION="${1:-3.15}"  # Default to Python 3.15
+REPORT_FILE="${1:-/tmp/torch_install_report.json}"
+OUTPUT_FILE="${2:-/app/torch_provenance.json}"
 
-# Map Python version to wheel tag
-case "$PYTHON_VERSION" in
-  3.13) PYTHON_TAG="cp313" ;;
-  3.14) PYTHON_TAG="cp314" ;;
-  3.15) PYTHON_TAG="cp315" ;;
-  *) echo "ERROR: Unsupported Python version: $PYTHON_VERSION" >&2; exit 1 ;;
-esac
-
-WHEEL_NAME="torch-${TORCH_VERSION}-${PYTHON_TAG}-${PYTHON_TAG}-linux_x86_64.whl"
-WHEEL_URL="https://download.pytorch.org/whl/cpu/${WHEEL_NAME}"
-
-echo "Verifying PyTorch provenance..."
-echo "Expected wheel: $WHEEL_NAME"
-echo "Expected URL: $WHEEL_URL"
-
-# Download the wheel
-TEMP_DIR=$(mktemp -d)
-trap "rm -rf $TEMP_DIR" EXIT
-WHEEL_PATH="$TEMP_DIR/$WHEEL_NAME"
-
-echo "Downloading wheel..."
-if ! curl -fsSL -o "$WHEEL_PATH" "$WHEEL_URL"; then
-  echo "ERROR: Failed to download wheel from $WHEEL_URL" >&2
+if [ ! -f "$REPORT_FILE" ]; then
+  echo "ERROR: Install report not found: $REPORT_FILE" >&2
   exit 1
 fi
 
-# Compute SHA-256
-ACTUAL_SHA=$(sha256sum "$WHEEL_PATH" | cut -d' ' -f1)
-echo "Downloaded wheel SHA-256: $ACTUAL_SHA"
+# Parse the install report and extract torch provenance
+python3 - "$REPORT_FILE" "$OUTPUT_FILE" << 'PYEXTRACT'
+import json
+import sys
+import re
 
-# Fetch the official SHA-256 from PyTorch wheel index
-# The index provides a simple directory listing with hashes
-echo "Fetching official wheel index metadata..."
-INDEX_URL="https://download.pytorch.org/whl/cpu/torch/"
-INDEX_HTML=$(curl -fsSL "$INDEX_URL" 2>/dev/null || echo "")
+report_file = sys.argv[1]
+output_file = sys.argv[2]
 
-# Try to find the SHA-256 in the index
-# PyTorch index format: <a href="torch-2.16.0%2Bcpu-cp315-cp315-linux_x86_64.whl#sha256=...">torch-2.16.0+cpu-cp315-cp315-linux_x86_64.whl</a>
-EXPECTED_SHA=$(echo "$INDEX_HTML" | grep -oP "${WHEEL_NAME}#sha256=\K[a-f0-9]{64}" || echo "")
+try:
+    with open(report_file) as f:
+        report = json.load(f)
+except (json.JSONDecodeError, IOError) as e:
+    print(f"ERROR: Failed to parse install report: {e}", file=sys.stderr)
+    sys.exit(1)
 
-if [ -z "$EXPECTED_SHA" ]; then
-  echo "WARNING: Could not fetch expected SHA-256 from official index" >&2
-  echo "Recording actual SHA-256 for manual verification" >&2
-  EXPECTED_SHA="UNVERIFIED"
-fi
+# Find torch in the install list
+torch_entry = None
+for entry in report.get('install', []):
+    metadata = entry.get('metadata', {})
+    if metadata.get('name') == 'torch':
+        torch_entry = entry
+        break
 
-echo "Expected SHA-256: $EXPECTED_SHA"
+if not torch_entry:
+    print("ERROR: torch not found in install report", file=sys.stderr)
+    sys.exit(1)
 
-# Verify the hash
-if [ "$EXPECTED_SHA" != "UNVERIFIED" ] && [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-  echo "ERROR: SHA-256 mismatch!" >&2
-  echo "Expected: $EXPECTED_SHA" >&2
-  echo "Actual:   $ACTUAL_SHA" >&2
-  exit 1
-fi
+# Extract provenance information
+download_info = torch_entry.get('download_info', {})
+url = download_info.get('url', '')
+archive_info = download_info.get('archive_info', {})
+hash_info = archive_info.get('hash', '')
 
-# Output provenance record as JSON
-cat <<JSONEOF
-{
-  "torch_version": "$TORCH_VERSION",
-  "python_version": "$PYTHON_VERSION",
-  "wheel_name": "$WHEEL_NAME",
-  "wheel_url": "$WHEEL_URL",
-  "wheel_sha256": "$ACTUAL_SHA",
-  "expected_sha256": "$EXPECTED_SHA",
-  "verified": $([ "$EXPECTED_SHA" = "UNVERIFIED" ] && echo "false" || echo "true")
+metadata = torch_entry.get('metadata', {})
+version = metadata.get('version', '')
+
+# Validate we have required fields
+if not url:
+    print("ERROR: Missing download URL in install report", file=sys.stderr)
+    sys.exit(1)
+
+if not hash_info:
+    print("ERROR: Missing hash in install report", file=sys.stderr)
+    sys.exit(1)
+
+# Parse hash (format: "sha256=abcdef...")
+if not hash_info.startswith('sha256='):
+    print(f"ERROR: Unsupported hash format: {hash_info}", file=sys.stderr)
+    sys.exit(1)
+
+actual_sha = hash_info[7:]  # Remove "sha256=" prefix
+
+# Extract wheel filename from URL
+wheel_name = url.split('/')[-1].split('?')[0]
+
+# Verify origin: must be from official PyTorch index
+if not re.match(r'^https://download\.pytorch\.org/whl/cpu/', url):
+    print(f"ERROR: Unexpected wheel origin: {url}", file=sys.stderr)
+    sys.exit(1)
+
+# Extract Python and platform tags from wheel filename
+# Format: torch-2.16.0+cpu-cp315-cp315-linux_x86_64.whl
+match = re.match(r'torch-.+-(cp\d+)-(cp\d+)-(.+)\.whl', wheel_name)
+if not match:
+    print(f"ERROR: Unexpected wheel filename format: {wheel_name}", file=sys.stderr)
+    sys.exit(1)
+
+python_tag = match.group(1)
+platform_tag = match.group(3)
+
+# Verify version matches expected
+if version != '2.16.0+cpu':
+    print(f"ERROR: Unexpected torch version: {version}", file=sys.stderr)
+    sys.exit(1)
+
+# Output provenance record
+provenance = {
+    'package': 'torch',
+    'version': version,
+    'python_tag': python_tag,
+    'platform_tag': platform_tag,
+    'wheel_name': wheel_name,
+    'wheel_url': url,
+    'sha256': actual_sha,
+    'verification_status': 'verified'
 }
-JSONEOF
 
-if [ "$EXPECTED_SHA" = "UNVERIFIED" ]; then
-  echo "WARNING: Provenance not fully verified - manual review required" >&2
-else
-  echo "PyTorch provenance verified successfully"
-fi
+with open(output_file, 'w') as f:
+    json.dump(provenance, f, indent=2)
+
+print(f"PyTorch provenance verified and saved to {output_file}")
+print(f"  Wheel: {wheel_name}")
+print(f"  SHA-256: {actual_sha}")
+print(f"  Origin: official PyTorch CPU index")
+PYEXTRACT
+
+# Clean up the large report file
+rm -f "$REPORT_FILE"

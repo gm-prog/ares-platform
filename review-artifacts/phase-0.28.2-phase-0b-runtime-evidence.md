@@ -6,6 +6,7 @@ CI run history:
 - Original evidence-generating CI run: `51794934336` on implementation commit `6eac99fe0626759f353cd8e6e77bd142ff739ae5`
 - Successful verification CI run: `51795688589` on commit `e79777aed0913b68903c2b3b8692f66b692a76d8`
 - Failed verification CI run: `51802175347` on commit `8acca0e3fc7a5e1f33b6097592b9a5bbb78b95d1` (false-positive test failures, corrected in follow-up)
+- Successful correction CI run: `51804600165` on commit `da5162dd320c9bf1b74f3a01cf3ca62cdc3f9cca` (test fixes and JSONL serialization corrections)
 
 All
 four built service-image records below are populated from the actual CI run
@@ -45,7 +46,8 @@ independent review has occurred and does not merge the implementation PR.
 - CI job `lint-and-test` (job ID `160124645140`): `success`.
   - Support-floor assertion passed on Python `3.13.18`.
   - `ruff check services/ scripts/`: `All checks passed!`.
-  - Full test suite: `1992 passed, 9 skipped, 2 warnings in 54.87s`.
+  - Full test suite: `1992 passed, 9 skipped, 2 warnings in 54.87s` (CI run `51794934336`).
+  - Correction CI run `51804600165`: `1999 passed, 9 skipped, 2 warnings` (7 additional tests for corrections A-F and JSONL serialization).
 - CI job `hook-governance-windows` (job ID `160124644978`): `success`;
   `scripts/test_git_hooks.py` on Python 3.13: `39 passed in 48.07s`.
 - The CI script builds all four service images with `--pull --platform
@@ -201,8 +203,10 @@ service-image digests below.
 - Incident-specific SQLite diagnostics (Section 6 item 2, Choice 2; bound to
   built digest): Python `3.15.3`; `sqlite3.sqlite_version` `3.46.1`;
   `sqlite3.sqlite_version_info` `[3, 46, 1]`;
-  `PRAGMA foreign_keys` returned `[0]`; `json_valid('{}')` returned `1`;
-  `PRAGMA user_version` returned `0`; route count `17` (CI
+  `PRAGMA foreign_keys` returned `[0]` (this is the raw SQLite connection
+  default; it does not reflect ARES application behavior, which may enable
+  foreign key enforcement at the application layer); `json_valid('{}')`
+  returned `1`; `PRAGMA user_version` returned `0`; route count `17` (CI
   `stage=critical_checks`). This diagnostic does not establish an ARES
   project-wide SQLite minimum; Choice 2 remains deferred/UNAPPROVED and no
   claim of execution on an older SQLite runtime is made.

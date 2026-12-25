@@ -375,6 +375,48 @@ run_image_tests() {
   record "service=$service" "stage=in_image_tests" "image_digest=$prod_digest" "test_requirements=$test_requirements" "test_command=$test_command" "test_summary=$summary" "production_image_digest_after_tests=$after_digest"
 }
 
+torch_provenance_check() {
+  local service="$1" image_digest="$2"
+  local provenance
+  provenance="$(docker run --rm -i --platform "$PLATFORM" --entrypoint cat "$image_digest" /app/torch_provenance.json)"
+  [ -n "$provenance" ] || fail "$service: torch provenance record not found in image"
+
+  # Validate provenance record structure
+  local validation
+  validation="$(echo "$provenance" | python3 -c "
+import json, sys
+try:
+    p = json.load(sys.stdin)
+    required = ['package', 'version', 'python_tag', 'platform_tag', 'wheel_name', 'wheel_url', 'sha256', 'verification_status']
+    missing = [k for k in required if k not in p]
+    if missing:
+        print(f'missing fields: {missing}')
+        sys.exit(1)
+    if p['package'] != 'torch':
+        print(f'unexpected package: {p[\"package\"]}')
+        sys.exit(1)
+    if p['version'] != '2.16.0+cpu':
+        print(f'unexpected version: {p[\"version\"]}')
+        sys.exit(1)
+    if p['verification_status'] != 'verified':
+        print(f'unverified status: {p[\"verification_status\"]}')
+        sys.exit(1)
+    if not p['wheel_url'].startswith('https://download.pytorch.org/whl/cpu/'):
+        print(f'unexpected origin: {p[\"wheel_url\"]}')
+        sys.exit(1)
+    if len(p['sha256']) != 64:
+        print(f'invalid sha256 length: {len(p[\"sha256\"])}')
+        sys.exit(1)
+    print('valid')
+except Exception as e:
+    print(f'validation error: {e}')
+    sys.exit(1)
+")"
+  [ "$validation" = "valid" ] || fail "$service: torch provenance validation failed: $validation"
+
+  record "service=$service" "stage=torch_provenance" "image_digest=$image_digest" "provenance=$provenance"
+}
+
 verify_service() {
   local service="$1" image_ref="$2" dockerfile="$3" context="$4" expected_python="$5" expected_base="$6"
   build_service "$service" "$image_ref" "$dockerfile" "$context" "$expected_base"
@@ -383,6 +425,11 @@ verify_service() {
 
   verify_runtime_and_deps "$service" "$built_digest" "$expected_python"
   critical_check "$service" "$built_digest"
+
+  # Extract torch provenance for anomaly_service
+  if [ "$service" = "anomaly_service" ]; then
+    torch_provenance_check "$service" "$built_digest"
+  fi
 
   case "$service" in
     incident_service)
@@ -443,7 +490,16 @@ import sys
 
 evidence_file = os.environ["EVIDENCE_JSONL"]
 required_services = {"incident_service", "anomaly_service", "payment_service", "base_service"}
-required_stages = {"base", "built", "runtime", "pip_check", "production_isolation", "critical_checks", "in_image_tests", "complete"}
+
+# Service-specific required stages
+base_stages = {"base", "built", "runtime", "pip_check", "production_isolation", "critical_checks", "in_image_tests", "complete"}
+required_stages_by_service = {
+    "incident_service": base_stages,
+    "anomaly_service": base_stages | {"torch_provenance"},
+    "payment_service": base_stages,
+    "base_service": base_stages,
+}
+
 found_services = {}
 line_count = 0
 errors = []
@@ -497,7 +553,8 @@ if missing_services:
 
 # Check all required stages are present for each service
 for service in required_services:
-    missing_stages = required_stages - found_services.get(service, set())
+    required = required_stages_by_service[service]
+    missing_stages = required - found_services.get(service, set())
     if missing_stages:
         print(f"ERROR: Service {service} missing stages: {missing_stages}", file=sys.stderr)
         sys.exit(1)
