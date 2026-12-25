@@ -87,3 +87,11 @@ python -m pip install -r services/incident_service/requirements-test.txt
 python -m pip install ruff
 
 echo "ARES environment ready. Activate it with: source .venv/bin/activate"
+
+# Verify PyTorch provenance after installation
+PYTHON_VERSION=$(python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
+if [ -x ./scripts/verify_torch_provenance.sh ]; then
+  echo "Verifying PyTorch wheel provenance..."
+  TORCH_PROVENANCE=$(./scripts/verify_torch_provenance.sh "$PYTHON_VERSION" 2>&1 || echo '{"error": "provenance verification failed"}')
+  echo "PyTorch provenance: $TORCH_PROVENANCE"
+fi

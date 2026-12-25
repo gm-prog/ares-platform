@@ -24,33 +24,37 @@ PY315_BASE_PAYMENT="python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4
 PY314_BASE_BASE="python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0"
 
 record() {
-  # Serialize one valid JSON object per evidence line
-  local key_value="$1"
-  local json_obj="{}"
-  
-  # Parse key=value pairs into JSON
-  # Format: "key1=value1 key2=value2 ..." -> {"key1":"value1","key2":"value2",...}
-  json_obj="{"
-  local first=true
-  for pair in $key_value; do
-    local key="${pair%%=*}"
-    local value="${pair#*=}"
-    # Remove quotes if present
-    value="${value%\"}"
-    value="${value#\"}"
-    if [ "$first" = true ]; then
-      first=false
-    else
-      json_obj="$json_obj,"
-    fi
-    # Escape special characters in value for JSON
-    value=$(printf '%s' "$value" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read())[1:-1])')
-    json_obj="$json_obj\"$key\":\"$value\""
-  done
-  json_obj="$json_obj}"
-  
-  echo "ARES_EVIDENCE $json_obj"
-  printf '%s\n' "$json_obj" >> "$EVIDENCE_JSONL"
+  # Serialize one valid JSON object per evidence line using Python for reliable JSON handling.
+  # Takes key=value pairs as separate arguments to avoid shell word-splitting issues.
+  # Usage: record service=foo stage=bar key="value with spaces" nested='{"json":"data"}'
+  python3 - "$EVIDENCE_JSONL" "$@" <<'PYRECORD'
+import json
+import sys
+
+evidence_file = sys.argv[1]
+args = sys.argv[2:]
+
+obj = {}
+for arg in args:
+    if '=' not in arg:
+        print(f"ERROR: record() argument must be key=value, got: {arg}", file=sys.stderr)
+        sys.exit(1)
+    key, _, value = arg.partition('=')
+    # Try to parse value as JSON if it looks like JSON (starts with { or [)
+    # Otherwise keep as string
+    if value and (value.startswith('{') or value.startswith('[')):
+        try:
+            obj[key] = json.loads(value)
+        except json.JSONDecodeError:
+            obj[key] = value
+    else:
+        obj[key] = value
+
+json_line = json.dumps(obj, separators=(',', ':'))
+print(f"ARES_EVIDENCE {json_line}")
+with open(evidence_file, 'a') as f:
+    f.write(json_line + '\n')
+PYRECORD
 }
 
 fail() {
@@ -74,7 +78,7 @@ verify_dockerfile_base() {
     *) fail "$service: base image is not digest-pinned: $image_ref" ;;
   esac
   local base_digest="${image_ref##*@}"
-  record "service=$service stage=base base_ref=$image_ref base_digest=$base_digest"
+  record "service=$service" "stage=base" "base_ref=$image_ref" "base_digest=$base_digest"
 }
 
 build_service() {
@@ -87,7 +91,7 @@ build_service() {
   platform="$(inspect_image "$image_ref" '{{.Os}}/{{.Architecture}}')"
   [ "$platform" = "$PLATFORM" ] || fail "$service: built platform '$platform' != '$PLATFORM'"
   [ -n "$built_digest" ] || fail "$service: empty built image digest"
-  record "service=$service stage=built built_ref=$image_ref built_digest=$built_digest built_platform=$platform"
+  record "service=$service" "stage=built" "built_ref=$image_ref" "built_digest=$built_digest" "built_platform=$platform"
 }
 
 verify_runtime_and_deps() {
@@ -121,7 +125,7 @@ print(json.dumps({
 PY
 )"
   [ -n "$runtime_report" ] || fail "$service: empty Python runtime report"
-  record "service=$service stage=runtime image_digest=$image_digest expected_python=$expected_python runtime_verification=$runtime_report"
+  record "service=$service" "stage=runtime" "image_digest=$image_digest" "expected_python=$expected_python" "runtime_verification=$runtime_report"
 
   local pip_check
   pip_check="$(docker run --rm --platform "$PLATFORM" --entrypoint python "$image_digest" -m pip check)"
@@ -129,7 +133,7 @@ PY
     *"No broken requirements found."*) ;;
     *) fail "$service: unexpected pip check output: $pip_check" ;;
   esac
-  record "service=$service stage=pip_check image_digest=$image_digest pip_check=\"$pip_check\""
+  record "service=$service" "stage=pip_check" "image_digest=$image_digest" "pip_check=$pip_check"
 
   local isolation_report
   isolation_report="$(docker run --rm -i --platform "$PLATFORM" \
@@ -154,7 +158,7 @@ if present:
 PY
 )"
   [ -n "$isolation_report" ] || fail "$service: empty production isolation report"
-  record "service=$service stage=production_isolation image_digest=$image_digest $isolation_report"
+  record "service=$service" "stage=production_isolation" "image_digest=$image_digest" "isolation_report=$isolation_report"
 }
 
 critical_check() {
@@ -333,7 +337,7 @@ PY
       ;;
   esac
   [ -n "$report" ] || fail "$service: empty critical check report"
-  record "service=$service stage=critical_checks image_digest=$image_digest critical_check=$report"
+  record "service=$service" "stage=critical_checks" "image_digest=$image_digest" "critical_check=$report"
 }
 
 run_image_tests() {
@@ -368,7 +372,7 @@ run_image_tests() {
   local summary
   summary="$(printf '%s\n' "$output" | grep -E '[0-9]+ (passed|failed|error)' | tail -n 1 || true)"
   [ -n "$summary" ] || fail "$service: no pytest summary found in in-image test output"
-  record "service=$service stage=in_image_tests image_digest=$prod_digest test_requirements=$test_requirements test_command=\"$test_command\" test_summary=\"$summary\" production_image_digest_after_tests=$after_digest"
+  record "service=$service" "stage=in_image_tests" "image_digest=$prod_digest" "test_requirements=$test_requirements" "test_command=$test_command" "test_summary=$summary" "production_image_digest_after_tests=$after_digest"
 }
 
 verify_service() {
@@ -412,7 +416,7 @@ verify_service() {
       ;;
   esac
 
-  record "service=$service stage=complete built_ref=$image_ref built_digest=$built_digest status=verified"
+  record "service=$service" "stage=complete" "built_ref=$image_ref" "built_digest=$built_digest" "status=verified"
 }
 
 verify_service incident_service ares/incident-manager:ci services/incident_service/Dockerfile . 3.15.3 "$PY315_BASE_INCIDENT"
@@ -431,15 +435,22 @@ fi
 
 # Validate JSONL evidence: parse every record and check required fields
 echo "Validating JSONL evidence format..."
+export EVIDENCE_JSONL
 python3 - <<'PYVALIDATE'
 import json
+import os
 import sys
 
-evidence_file = "${EVIDENCE_JSONL}"
+evidence_file = os.environ["EVIDENCE_JSONL"]
 required_services = {"incident_service", "anomaly_service", "payment_service", "base_service"}
-found_services = set()
+required_stages = {"base", "built", "runtime", "pip_check", "production_isolation", "critical_checks", "in_image_tests", "complete"}
+found_services = {}
 line_count = 0
 errors = []
+
+if not os.path.exists(evidence_file):
+    print(f"ERROR: Evidence file not found: {evidence_file}", file=sys.stderr)
+    sys.exit(1)
 
 with open(evidence_file, 'r') as f:
     for line_num, line in enumerate(f, 1):
@@ -459,11 +470,18 @@ with open(evidence_file, 'r') as f:
         
         if "service" not in record:
             errors.append(f"Line {line_num}: missing 'service' field")
+            service = None
         else:
-            found_services.add(record["service"])
+            service = record["service"]
+            if service not in found_services:
+                found_services[service] = set()
         
         if "stage" not in record:
             errors.append(f"Line {line_num}: missing 'stage' field")
+        else:
+            stage = record["stage"]
+            if service is not None and service in found_services:
+                found_services[service].add(stage)
 
 if errors:
     print("JSONL validation errors:", file=sys.stderr)
@@ -471,12 +489,20 @@ if errors:
         print(f"  {error}", file=sys.stderr)
     sys.exit(1)
 
-if found_services != required_services:
-    missing = required_services - found_services
-    print(f"Missing evidence for services: {missing}", file=sys.stderr)
+# Check all required services are present
+missing_services = required_services - set(found_services.keys())
+if missing_services:
+    print(f"ERROR: Missing evidence for services: {missing_services}", file=sys.stderr)
     sys.exit(1)
 
-print(f"JSONL validation passed: {line_count} records for {len(found_services)} services")
+# Check all required stages are present for each service
+for service in required_services:
+    missing_stages = required_stages - found_services.get(service, set())
+    if missing_stages:
+        print(f"ERROR: Service {service} missing stages: {missing_stages}", file=sys.stderr)
+        sys.exit(1)
+
+print(f"JSONL validation passed: {line_count} records for {len(found_services)} services, all required stages present")
 PYVALIDATE
 
 echo "Phase 0b runtime evidence checks passed for all four service images."
