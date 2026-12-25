@@ -126,10 +126,11 @@ No evidence, test result, or trust mechanism is invented.
    owner-approved and recorded — Phase 0b requires evidence of that
    recorded owner approval and of initial policy compliance; subsequent
    re-pin compliance is evidenced only when a re-pin event becomes due
-   or is triggered, under the ongoing-compliance rules below (no digest,
-   interval, trigger, or approval is asserted by this proposal — absent
-   that recorded owner approval, the policy is an **outstanding owner
-   decision** and Phase 0b cannot pass). Phase 0b
+   or is triggered, under the ongoing-compliance rules below (the
+   owner-directed re-pin policy and its dated approval are recorded in
+   §3 Choice 6; no digest, resolved version, or test result is asserted
+   by this proposal; the separate implementation grant remains
+   outstanding). Phase 0b
    distinguishes **initial compliance** (all four service images built
    from base-image references pinned by digest, policies documented
    and owner-approved, initial images compliant, and the re-pin
@@ -499,7 +500,7 @@ coordination design + concurrency tests + architecture review;
 single-instance is ARES conservative policy, not a SQLite mandate (owner
 decision session, 2026-12-12).**
 
-### Owner Choice 6 — Python runtime support and CI/container alignment **[Owner choice accepted 2026-12-12; implementation separately gated]**
+### Owner Choice 6 — Python runtime support and CI/container alignment **[Owner choice accepted 2026-12-12; image re-pin policy recorded 2026-12-25; implementation separately gated]**
 
 **[Verified]** Python 3.10 reached end-of-life **2026-10-01** (final
 release 3.10.22; no further security updates); 3.11 is security-only until
@@ -570,6 +571,37 @@ floor distinct from Choice 2 (SQLite minimum remains deferred/UNAPPROVED;
 CPython 3.13 SQLite build requirement is not an ARES minimum) (owner
 decision session, 2026-12-12).**
 
+**Owner-directed image re-pin policy — recorded 2026-12-25 (Choice 6 cadence/trigger policy).**
+This is an on-demand engineering policy, not a recurring maintenance contract.
+
+- **No fixed schedule.** No fixed monthly, quarterly, or other
+  calendar-based re-pin schedule applies.
+- **Owner-requested reviews.** The owner may request an image review or
+  re-pin at any time and as frequently as desired.
+- **Review triggers.** Reviews are triggered by: relevant Python
+  patch/security releases; official base-image security rebuilds;
+  applicable OS CVEs; runtime support/EOL changes; dependency security
+  issues affecting an image; and owner instructions.
+- **Per-image evaluation.** Each of the four service images
+  (`incident_service`, `anomaly_service`, `payment_service`,
+  `base_service`) is evaluated independently.
+- **Re-pin decision and record.** Re-pin when required by the trigger or
+  owner decision. If a triggered review does not result in re-pinning,
+  record the reason and the risk decision.
+- **Record required.** Record the review date, trigger, old and new
+  base-image digest, resulting service-image digest, runtime, and
+  verification evidence.
+- **No production change.** No automatic deployment or production change
+  is made under this policy.
+
+**Policy approval: explicit owner approval recorded, dated 2026-12-25.
+Approver identity: ____________ (owner to complete; not filled by this
+record).** This approval covers the image re-pin policy only. It does
+not mark the Implementation authorization block `Granted`, does not
+authorize Phase 0b implementation, and does not authorize production
+deployment or migration; those remain separate decisions in the final
+authorization blocks.
+
 **Owner decision session record (2026-12-12):** Choices 1–6 explicitly
 selected and recorded above — 1: A (production creation disabled); 2:
 Defer minimum (none adopted, SQLite minimum UNAPPROVED); 3: Accept as
@@ -628,10 +660,11 @@ authorization; not applied by this proposal or this task):
   resolved versions verified through actual builds/tests); pin each base
   image by digest under a documented per-image re-pin cadence or trigger
   policy that is explicitly owner-approved and recorded, with evidence
-  of that documented owner approval for **initial compliance** (no
-  interval, trigger, or approval is asserted here — until the policy is
-  documented, owner-approved, and recorded, it is an outstanding owner
-  decision and this gate stays blocked); **ongoing compliance** is
+  of that documented owner approval for **initial compliance** (the
+  on-demand re-pin policy and its approval dated 2026-12-25 are recorded
+  in §3 Choice 6; no digest, resolved version, or test result is
+  asserted here, and this gate stays blocked until the implementation
+  grant and initial-compliance evidence exist); **ongoing compliance** is
   evidenced separately, only when a re-pin event becomes due or is
   triggered, or by an explicit record that no event is yet due; in CI,
   build all four service images, run appropriate compatibility/smoke
@@ -850,10 +883,11 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    due, together with an explicit per-image entry recording when no
    re-pin event is yet due. An unapproved policy, missing initial
    evidence, or failure to meet the initial-compliance re-pin
-   requirement above blocks Phase 0b; no interval, trigger, or approval
-   is asserted here, so until that approval is recorded this item
-   remains an **outstanding owner decision** and the Phase 0b gate stays
-   blocked.
+   requirement above blocks Phase 0b; the owner-directed re-pin policy
+   and its dated approval are recorded in §3 Choice 6 (no digest,
+   resolved version, or test result is asserted here), and the Phase 0b
+   gate stays blocked until the separate implementation grant and
+   initial-compliance evidence exist.
    Per-service dependency/platform compatibility, including the resolved
    CPU PyTorch dependency for anomaly, is verified for each chosen
    container Python. No EOL interpreter (3.10) is used in any image/CI job
@@ -976,13 +1010,13 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    policy is scoped as the Phase 0 runtime-support alignment work package
    (§2.1 item 1; §5 Phase 0b) and is authorized, if at all, only by the
    separate implementation grant in item 7 below — Phase 0 must pass
-   (§6 item 6) before Phase 1 starts. **Outstanding owner decision:** the
-   specific per-image re-pin cadence or trigger policy, and its explicit
-   owner approval, are not recorded in this proposal (Choice 6 accepted
-   that digest pinning with a controlled cadence is required; no interval,
-   trigger, policy text, or approval is asserted here). Until that policy
-   is documented, explicitly owner-approved, and recorded, the Phase 0b
-   exit gate remains blocked (§6 item 6); evidence that the policy is
+   (§6 item 6) before Phase 1 starts. **Image re-pin policy recorded
+   2026-12-25:** the owner-directed on-demand per-image re-pin policy and
+   its dated approval (approver identity left for owner completion) are
+   recorded in §3 Choice 6. That approval covers the re-pin policy only,
+   not implementation. The Phase 0b exit gate remains blocked (§6 item 6)
+   until the separate implementation grant is recorded and
+   initial-compliance evidence exists; evidence that the policy is
    followed is an **ongoing-compliance** matter, required only when a
    re-pin event becomes due or is triggered, or as an explicit record
    that no event is yet due. Phase 0b evidence covers **initial
@@ -1012,8 +1046,10 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    requirement is not an ARES project-wide SQLite minimum version.
 
 7. **Implementation authorization remains outstanding:** all six owner
-   choices are recorded, but the separate implementation authorization
-   block remains ungranted. Phase 0.28.2 implementation is **NOT AUTHORIZED**
+   choices are recorded, and the image re-pin policy approval is recorded
+   under Choice 6 dated 2026-12-25 (a policy record only, not
+   implementation authorization), but the separate implementation
+   authorization block remains ungranted. Phase 0.28.2 implementation is **NOT AUTHORIZED**
    until the owner provides a separate explicit grant. Publication,
    review, and recorded owner choices do not constitute that grant. A
    grant, if made (scope: §2.1 only, including the Phase 0 runtime-support
