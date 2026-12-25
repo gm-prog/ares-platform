@@ -1,6 +1,6 @@
 # Phase 0.28.2 Phase 0b Runtime Evidence
 
-**Status: PHASE 0B RUNTIME EVIDENCE COMPLETE - PROVENANCE GATE PASS**
+**Status: HISTORICAL RUN #151 EVIDENCE CONFIRMED; CURRENT CORRECTION CI AND INDEPENDENT REVIEW PENDING**
 
 CI run history:
 - Original evidence-generating CI run: `51794934336` on implementation commit `6eac99fe0626759f353cd8e6e77bd142ff739ae5` (PASS)
@@ -11,7 +11,10 @@ CI run history:
 - Failed provenance gate run #148: `51807353156` on commit `170f0ac7dc3f9727cab2fe2a257ba8b2355d7c06` (FAIL - build-containers job failed, heredoc/pipe input conflict in torch_provenance_check)
 - Failed provenance gate run #149: `51808127089` on commit `b490644aa7d8e041e4b0f5f0b034726a453d55a5` (FAIL - build-containers job failed, same defects as #147 and #148)
 - Successful provenance gate run #150: `51812927320` on commit `ca2c2505e4730d7f5c7aed7a7cfb0341a70e96fe` (PASS - all defects corrected, provenance verification passing)
-- **Latest successful evidence run #151**: `51813777176` on commit `bc7dfd953f4893f105e208c1fe1b2ff3f31259d6` (PASS - provenance gate validated)
+- **Confirmed evidence run #151**: `51813777176` on commit `bc7dfd953f4893f105e208c1fe1b2ff3f31259d6` (PASS - provenance gate validated; service records below are bound to this run)
+- Successful documentation verification run #152: `51815255374` on commit `bca3000943f7cd46a1cf12154d9b287c0c532a0f` (PASS)
+- Successful documentation verification run #153: `51817592826` on commit `4c129b691cf805c6cd1333dcdcde59eb30166703` (PASS)
+- Failed assurance integration run #154: `51823073319` on commit `262fe1ff9f920d70c3579e52bba5d3f71e15de58` (FAIL - `build-containers` JSONL validator required a top-level `python_version`; the emitter correctly provides `expected_python` and nested `runtime_verification.python_version`)
 
 All
 four built service-image records below are populated from the actual CI run
@@ -77,8 +80,8 @@ Docker image IDs are content-addressable configuration digests that include
 build metadata such as the image creation timestamp. A later rebuild of the
 same source can therefore have a different image ID; every CI run binds its own
 runtime/test results to the exact image ID it built and tested. The digests in
-the four records below are the exact built service-image IDs tested by CI run
-`51794934336`.
+the four records below are the exact built service-image IDs tested by confirmed
+CI run #151 (`51813777176`); run #143 digests are labeled historical only.
 
 ## Owner-approved on-demand image re-pin policy
 
@@ -380,8 +383,8 @@ service-image digests below.
 
 - Built service image reference: `ares/base-service:ci`
 - Built service image digest (exact image ID tested by CI run #151):
-  `sha256:2e57c48c56d346baca5a9db8a512bcd77403bd36ffc3e18e38487fa9`
-  (Run #151, commit `bc7dfd9`)
+  `sha256:2e57c48c56d346baca5a9db8a2ca28d8a512bcd77403bd36ffc3e18e38487fa9`
+  (Run #151, commit `bc7dfd9`; restores the eight hex characters omitted in `262fe1f`)
 - Historical digest from run #143 (commit `6eac99f`):
   `sha256:e3bc575a597a8c21562b90135f45864f4375813aa4814844a8ff9588762a14c7`
 - Built platform verification: `linux/amd64` (recorded by CI `stage=built`).
@@ -418,7 +421,7 @@ service-image digests below.
   layer from `services/base_service/requirements-test.txt`; `pip check` also
   ran in that layer and passed. Result: `94 passed, 2 warnings in 0.80s`;
   production image digest after tests remained
-  `sha256:2e57c48c56d346baca5a9db8a512bcd77403bd36ffc3e18e38487fa9`
+  `sha256:2e57c48c56d346baca5a9db8a2ca28d8a512bcd77403bd36ffc3e18e38487fa9`
   (CI run #151, `stage=in_image_tests`).
 - Re-pin policy and approval: owner-approved on-demand, per-image policy
   recorded in Section 3 Choice 6; effective `2026-12-25`; approver `gm-prog`,

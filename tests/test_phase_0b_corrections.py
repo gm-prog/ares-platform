@@ -121,3 +121,18 @@ def test_jsonl_validation_script_exists():
 
     # Must check for required fields
     assert "service" in content and "stage" in content, "Must check required fields"
+
+
+def test_documented_run_151_digests_and_references_are_preserved(production_evidence, evidence_record):
+    """The confirmed evidence references and full 64-hex service digests stay intact."""
+    import re
+
+    content = (Path(__file__).parent.parent / "review-artifacts" / "phase-0.28.2-phase-0b-runtime-evidence.md").read_text()
+    for service in ('incident_service', 'anomaly_service', 'payment_service', 'base_service'):
+        section = re.search(rf'### [1-4]\. `{service}`\n(.*?)(?=\n### |\n## |\Z)', content, re.S).group(1)
+        digest = re.search(r'Built service image digest \(exact image ID tested by CI run #151\):\s+`(sha256:[a-f0-9]+)`', section).group(1)
+        assert len(digest.split(':', 1)[1]) == 64
+        assert digest == evidence_record(production_evidence, service, 'built')['built_digest']
+        assert '51813777176' in section
+        assert '160185251487' in section
+        assert '17859890712' in section
