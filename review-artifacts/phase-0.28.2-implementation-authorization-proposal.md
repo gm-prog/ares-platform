@@ -1,12 +1,13 @@
-# Phase 0.28.2 — Implementation-Authorization Proposal
+# Phase 0.28.2 — Implementation Authorization Record
 
-**Status: PROPOSAL ONLY. Phase 0.28.2 implementation is NOT AUTHORIZED —
-PENDING SEPARATE OWNER AUTHORIZATION.** This document asks the owner to
-decide whether to authorize implementation, and on what scope. Creating,
-reviewing, or publishing this proposal does not authorize implementation,
-does not start any phase below, and does not change any recorded decision.
+**Status: IMPLEMENTATION AUTHORIZED — §2.1 ONLY (owner grant recorded
+2026-12-25; Owner: `gm-prog`).** Implementation may begin within the
+authorized §2.1 scope, starting with Phase 0b. Phase 0b must pass its
+acceptance and independent-review gates before Phase 1 starts or merges.
+This grant does **not** authorize production deployment, production
+migration, production identity enablement, or any production-state change.
 
-**Preserved owner decisions (unchanged by this proposal):** OD-1(A)
+**Preserved owner decisions (unchanged by this record):** OD-1(A)
 `PRAGMA user_version` sole schema-version authority + exact shape
 validation; OD-2(A) trusted server-side internal `ActorContext` only, no
 production identity provider in this phase (B rejected, C not selected);
@@ -26,12 +27,14 @@ OD-1 and OD-4 remain separate decisions; neither implies the other.
   `review-artifacts/phase-0.28.2-owner-decision-brief.md` on the same
   review-branch baseline.
 - Readiness audit: delivered in session, status CONDITIONALLY READY. Its
-  conditions were the six owner choices in §3 of this proposal; all six
+  conditions were the six owner choices in §3 of this record; all six
   were explicitly resolved by the 2026-12-12 Owner Decision Session and
-  are recorded in §3. Implementation remains unauthorized (see the final
-  authorization block).
+  are recorded in §3. At the time the readiness audit was delivered,
+  implementation was unauthorized. The owner's separate §2.1
+  implementation grant is now explicitly recorded in §9 item 7 and the
+  final authorization block.
 
-**How to read this proposal.** Claims are tagged **[Verified]** (confirmed
+**How to read this record.** Claims are tagged **[Verified]** (confirmed
 at the pinned sources), **[Design requirement]** (specified in the addendum;
 not implemented), **[Required safeguard — not implemented]**, or
 **[Owner choice]** (an owner-selection point; consult the applicable choice entry in Section 3 for its recorded status and outcome).
@@ -96,15 +99,18 @@ No evidence, test result, or trust mechanism is invented.
   (<https://pytorch.org/blog/pytorch-2-15-release-blog/>, accessed
   2026-12-12) — resolved-version compatibility must be re-verified for
   any chosen floor. This is **Owner Choice 6** (§3), separate from the
-  SQLite minimum (Choice 2); no runtime file is changed by this proposal.
+  SQLite minimum (Choice 2); no runtime file is changed by this
+  authorization record, while implementation changes are authorized
+  under §2.1 item 1 only when supported by their own build and test
+  evidence.
 - **[Design requirement]** Addendum §8 items 1–143 are future acceptance
   specifications. **None have been run.** No DDL has been executed and no
   database migrated for Phase 0.28.2. Addendum §10 ticks record design
   review, not executed tests (see §7 below).
 
-## 2. Scope proposed for authorization
+## 2. Authorized implementation scope and explicit non-goals
 
-### 2.1 In scope (if authorized, subject to §3 choices)
+### 2.1 Authorized scope (subject to recorded choices and phase gates)
 
 1. **Phase 0 runtime-support alignment** (first implementation work package,
    before migration foundations; §5 Phase 0b, §6 item 6): implementing the
@@ -121,15 +127,16 @@ No evidence, test result, or trust mechanism is invented.
    by a demonstrated compatibility requirement, unrelated dependency
    upgrades excluded, and resolved dependency versions verified through
    actual image builds and tests (no dependency file or version is
-   asserted here); pin each image's base **by digest** under a documented
-   per-image re-pin cadence or trigger policy that is explicitly
-   owner-approved and recorded — Phase 0b requires evidence of that
-   recorded owner approval and of initial policy compliance; subsequent
-   re-pin compliance is evidenced only when a re-pin event becomes due
-   or is triggered, under the ongoing-compliance rules below (no digest,
-   interval, trigger, or approval is asserted by this proposal — absent
-   that recorded owner approval, the policy is an **outstanding owner
-   decision** and Phase 0b cannot pass). Phase 0b
+   asserted here); pin each image's base **by digest** under the
+   recorded owner-approved on-demand, owner-directed per-image re-pin
+   policy (§3 Choice 6; approval dated 2026-12-25) — Phase 0b initial
+   compliance requires the future evidence artifact to cite that
+   recorded policy and approval and to evidence initial policy
+   compliance; subsequent re-pin compliance is evidenced only when a
+   re-pin event becomes due or is triggered, under the
+   ongoing-compliance rules below (no digest, resolved version, or
+   test result is asserted by this record; the implementation grant is
+   recorded in §9 item 7 and the final authorization block). Phase 0b
    distinguishes **initial compliance** (all four service images built
    from base-image references pinned by digest, policies documented
    and owner-approved, initial images compliant, and the re-pin
@@ -138,30 +145,34 @@ No evidence, test result, or trust mechanism is invented.
    due, with an explicit record when no event is yet due). The one
    consistent initial-compliance re-pin requirement at the Phase 0b exit
    gate is: Any re-pin due by the Phase 0b exit gate must be completed.
-   An unapproved policy, missing initial evidence, or failure to meet
-   that requirement blocks Phase 0b. In CI, build all four service
+   Missing initial-compliance evidence, a non-compliant initial image,
+   or failure to meet that requirement blocks Phase 0b. In CI, build all four service
    images, run appropriate compatibility/smoke tests **inside each built
    image**, and verify the actual Python runtime **inside each built
    image**; host-only tests do not satisfy this requirement. Record the
    required per-image runtime evidence in the future artifact specified
    in §6 item 6, `review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md`
-   (specified here, **not created by this proposal**), as four
+   (specified here, **not created by this record**), as four
    identifiable image records covering: the built service-image
    reference and digest (the exact built service-image digest tested
    by CI), stated separately from the base-image reference and digest;
-   selected Python runtime; re-pin policy and effective date; explicit
-   owner approval with approver identity and decision date; in-image
+   selected Python runtime; recorded re-pin policy and effective date;
+   recorded explicit owner approval with approver identity and decision
+   date; in-image
    compatibility/smoke test results and the verified actual Python
    runtime version inside the built image, each bound to that exact
    built service-image digest; and build, compatibility, and
    re-pin evidence references (incident-image SQLite diagnostics per
-   Choice 2 remain incident-specific). This item is part
-   of the §2.1 scope below, so the final grant (scope: §2.1 only) would
-   cover it **if granted**, including the explicitly listed dependency
-   changes above; the Choice 6 policy decision alone does not implement
-   or authorize it (see §2.2). No image digest, resolved dependency
-   version, re-pin interval/trigger, owner approval, or test result is
-   claimed here.
+   Choice 2 remain incident-specific). This item is part of the §2.1
+   scope, so the recorded final grant (scope: §2.1 only) covers it,
+   including the explicitly listed dependency changes above; the
+   Choice 6 policy decision alone does not implement or authorize it
+   (see §2.2). The owner-approved on-demand, owner-directed per-image
+   re-pin policy and its approval dated 2026-12-25 are recorded in §3
+   Choice 6. Actual image digests, resolved dependency versions, build
+   results, and test results are not yet established and require
+   implementation evidence; they are not outstanding owner-approval
+   items.
 2. **Migration runner** per addendum §3.8/§7: exact-shape classification of
    `user_version` 0/1/2, single `BEGIN IMMEDIATE` transaction, separate-`if`
    progression to v2 in one invocation, verify-before-COMMIT, bounded busy
@@ -184,7 +195,7 @@ No evidence, test result, or trust mechanism is invented.
    freshness inside the write transaction, blocked-event transaction only
    after confirmed rollback, exactly-one audit event per outcome class.
 7. **Acceptance suite** implementing §8 items 1–143 as future tests
-   (NOT RUN at proposal time), plus the additions in §6 below.
+   (NOT RUN by this authorization record), plus the additions in §6 below.
 
 ### 2.2 Explicit non-goals (require separate design + authorization)
 
@@ -209,16 +220,17 @@ No evidence, test result, or trust mechanism is invented.
   precisely:** recording Choice 6 decided the Python support policy and
   satisfied the policy-decision prerequisite; it did not implement or
   authorize any `requires-python`, CI, Dockerfile, dependency-manifest,
-  requirements, constraint, or lockfile change. Those changes are
-  implementation work scoped in §2.1 item 1 (Phase 0
-  runtime-support alignment) and become authorized only through the
-  separate explicit implementation grant in the final authorization block
-  (scope: §2.1 only), if granted; its Phase 0b evidence record is the
+  requirements, constraint, or lockfile change. Those changes are implementation work scoped in §2.1 item 1 (Phase 0 runtime-support alignment) and are authorized only to the extent covered by the explicit implementation grant recorded in §9 item 7 and the final authorization block (scope: §2.1 only); its Phase 0b evidence record is the
   future artifact specified in §6 item 6. Runtime/CI/container changes
   **beyond** §2.1 item 1 remain non-goals requiring separate design +
   authorization.
   The CPython 3.13 SQLite build requirement is not an ARES SQLite minimum.
-- No direct commits to main, no merge, under this proposal.
+- **No direct commits to `main`.** Implementation changes must use
+  reviewed pull requests and satisfy the recorded phase, CI, and
+  independent-review gates. This authorization-record PR itself may
+  merge through the normal repository review process once its own
+  review requirements are satisfied; its merge does not establish
+  Phase 0b completion or any production authorization.
 
 ### 2.3 First-deployment posture **[Owner Choice 5 confirmed 2026-12-12]**
 
@@ -262,7 +274,7 @@ producer, production `test_identity` rejection, and trusted-clock expiry
 checks are separately specified, implemented, and tested under a **separate
 future identity-enablement milestone** (separate design + separate owner
 authorization; named here so the deferral is auditable, not created by
-this proposal). **Required acceptance proof under Option A:** an automated
+this record). **Required acceptance proof under Option A:** an automated
 test of the **actual production-reachable composition/surface** proving no
 production path can create proposals in this phase: no production route,
 dependency, service registration, or startup composition in the production
@@ -450,7 +462,7 @@ closed** before integrity/schema/`user_version`/data verification begins.
 **Operational policy values (owner/operational decisions — no values are
 invented or pre-filled here).** Each must be **settled and recorded before
 any production migration**; deferring any of them keeps the production gate
-closed even if implementation is separately granted:
+closed even though implementation is authorized under §2.1:
 
 - Retention: ______________
 - Encryption / access control for backups: ______________
@@ -499,7 +511,7 @@ coordination design + concurrency tests + architecture review;
 single-instance is ARES conservative policy, not a SQLite mandate (owner
 decision session, 2026-12-12).**
 
-### Owner Choice 6 — Python runtime support and CI/container alignment **[Owner choice accepted 2026-12-12; implementation separately gated]**
+### Owner Choice 6 — Python runtime support and CI/container alignment **[Owner choice accepted 2026-12-12; image re-pin policy and §2.1 implementation grant recorded 2026-12-25]**
 
 **[Verified]** Python 3.10 reached end-of-life **2026-10-01** (final
 release 3.10.22; no further security updates); 3.11 is security-only until
@@ -544,9 +556,11 @@ temporary EOL acceptance requires a separately explicit, **time-bounded**
 owner risk record with an expiry — it must not be inferred from silence,
 publication, or marking any other choice. **The Python support-floor decision was recorded on 2026-12-12 and
 satisfies this owner-decision prerequisite for implementation consideration.**
-It does not authorize implementation or alter Choice 2 (SQLite) or the
-Choice 4/5 production gates. No `pyproject.toml`, CI, Dockerfile, or
-requirement is changed by this proposal.
+The Choice 6 decision alone did not authorize implementation or alter
+Choice 2 (SQLite) or the Choice 4/5 production gates; the separate §2.1
+implementation grant is now recorded in §9 item 7 and the final
+authorization block. No `pyproject.toml`, CI, Dockerfile, or requirement
+is changed by this authorization record itself.
 
 - ☑ **Accept recommendation** (`>=3.13` floor + CI/container alignment +
   digest pinning/cadence as above).
@@ -570,6 +584,35 @@ floor distinct from Choice 2 (SQLite minimum remains deferred/UNAPPROVED;
 CPython 3.13 SQLite build requirement is not an ARES minimum) (owner
 decision session, 2026-12-12).**
 
+**Owner-directed image re-pin policy — recorded 2026-12-25 (Choice 6 cadence/trigger policy).**
+This is an on-demand engineering policy, not a recurring maintenance contract.
+
+- **No fixed schedule.** No fixed monthly, quarterly, or other
+  calendar-based re-pin schedule applies.
+- **Owner-requested reviews.** The owner may request an image review or
+  re-pin at any time and as frequently as desired.
+- **Review triggers.** Reviews are triggered by: relevant Python
+  patch/security releases; official base-image security rebuilds;
+  applicable OS CVEs; runtime support/EOL changes; dependency security
+  issues affecting an image; and owner instructions.
+- **Per-image evaluation.** Each of the four service images
+  (`incident_service`, `anomaly_service`, `payment_service`,
+  `base_service`) is evaluated independently.
+- **Re-pin decision and record.** Re-pin when required by the trigger or
+  owner decision. If a triggered review does not result in re-pinning,
+  record the reason and the risk decision.
+- **Record required.** Record the review date, trigger, old and new
+  base-image digest, resulting service-image digest, runtime, and
+  verification evidence.
+- **No production change.** No automatic deployment or production change
+  is made under this policy.
+
+**Policy approval: explicit owner approval recorded, dated
+2026-12-25. Approver identity: `gm-prog`.** This approval covers the
+image re-pin policy. The separate implementation grant is now recorded
+in §9 item 7 and the final Implementation authorization block. Production
+deployment and migration remain separately gated and unauthorized.
+
 **Owner decision session record (2026-12-12):** Choices 1–6 explicitly
 selected and recorded above — 1: A (production creation disabled); 2:
 Defer minimum (none adopted, SQLite minimum UNAPPROVED); 3: Accept as
@@ -577,10 +620,11 @@ binding (split by trust boundary); 4: Confirm documented backup sequence
 (four policy values blank — production-migration gate closed); 5: Confirm
 single-instance/local same-host posture; 6: Accept recommendation
 (`>=3.13` floor). No implementation authorization and no production
-authorization were granted or marked in this session; both gates below
-remain blank.
+authorization had been granted or marked at the close of that 2026-12-12
+session. The implementation grant is now recorded below; production
+remains separately gated and ungranted.
 
-## 4. Contract-wording reconciliation (proposal only — no source edited)
+## 4. Contract-wording reconciliation (documentation only — no source edited by this record)
 
 **Mismatch [Verified]:** `execution_capabilities.py:75` describes
 `IdentityProvider` as “the coordinator never reads identity fields,” while
@@ -588,9 +632,10 @@ the addendum coordinator correctly consumes trusted `actor.actor_id` for
 server-derived idempotency scope and audit attribution (§6.1/§6.3). The
 shorthand is wrong as a coordinator fact and must never be quoted as one.
 
-**Proposed replacement wording** (recorded here as a **future authorized
-source change**, to be applied only under a future implementation
-authorization; not applied by this proposal or this task):
+**Proposed replacement wording** (recorded here as an **authorized future
+source change**, to be applied under the recorded §2.1 implementation
+grant and subject to the applicable phase gates; not applied by this
+authorization record or this task):
 
 > “Trusted identity boundary. The coordinator does not authenticate
 > callers and does not derive identity from client input; it consumes the
@@ -598,16 +643,17 @@ authorization; not applied by this proposal or this task):
 > idempotency scoping and audit attribution. `ActorContext` is data, not
 > authentication proof.”
 
-## 5. Phased plan, rollback, and migration (effective only if authorized)
+## 5. Phased plan, rollback, and migration (implementation authorized; phase gates apply)
 
 - **Phase 0a — Request settlement (owner decisions recorded 2026-12-12;
   decision part of Phase 0):**
   all six owner choices are explicitly recorded in §3; no decision is
   inferred from silence. Choice 6's accepted Python support floor satisfies
   the owner-decision prerequisite for implementation consideration. The
-  owner-decision recording work is complete; **this does not authorize
-  implementation**. A separate explicit owner implementation grant in the
-  final authorization block is still required. The §7 editorial
+  owner-decision recording work is complete; the owner-decision recording
+  alone did not authorize implementation, and the separate explicit
+  implementation grant is now recorded in §9 item 7 and the final
+  authorization block below. The §7 editorial
   annotations have been published in this docs-only review branch. The §8
   acceptance list remains a future verification scope, not evidence of
   executed tests. Production deployment and migration remain separately
@@ -615,9 +661,7 @@ authorization; not applied by this proposal or this task):
   be settled and the recovery sequence rehearsed before production migration;
   Choice 5's recorded posture does not itself authorize production deployment.
 - **Phase 0b — Runtime-support alignment (implementation part of Phase 0;
-  §2.1 item 1):** the first implementation work package, effective only if
-  the separate implementation grant (final authorization block, scope:
-  §2.1 only) is made. Raise `pyproject.toml` to `requires-python >=3.13`;
+  §2.1 item 1):** the first implementation work package, authorized under the recorded §2.1-only implementation grant in the final authorization block. Raise `pyproject.toml` to `requires-python >=3.13`;
   align CI to the decided floor and to each service image's actual runtime;
   update all four service Dockerfiles to per-service container Pythons
   chosen after per-service dependency/platform verification (including
@@ -626,12 +670,12 @@ authorization; not applied by this proposal or this task):
   needed to support the selected runtimes (each justified by a
   demonstrated compatibility requirement; unrelated upgrades excluded;
   resolved versions verified through actual builds/tests); pin each base
-  image by digest under a documented per-image re-pin cadence or trigger
-  policy that is explicitly owner-approved and recorded, with evidence
-  of that documented owner approval for **initial compliance** (no
-  interval, trigger, or approval is asserted here — until the policy is
-  documented, owner-approved, and recorded, it is an outstanding owner
-  decision and this gate stays blocked); **ongoing compliance** is
+  image by digest under the recorded owner-approved on-demand,
+  owner-directed per-image re-pin policy (§3 Choice 6; approval dated
+  2026-12-25), with that recorded owner approval cited for **initial
+  compliance** (no digest, resolved version, or test result is asserted
+  here, and this gate stays blocked until initial-compliance evidence
+  exists and all required criteria pass); **ongoing compliance** is
   evidenced separately, only when a re-pin event becomes due or is
   triggered, or by an explicit record that no event is yet due; in CI,
   build all four service images, run appropriate compatibility/smoke
@@ -644,7 +688,7 @@ authorization; not applied by this proposal or this task):
   digest-pinned base-image reference/digest — in the future artifact
   specified in §6 item 6
   (`review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md`,
-  specified, not created, by this proposal). **Initial compliance**
+  specified, not created, by this record). **Initial compliance**
   requires all four service images built from base-image references
   pinned by digest, policies documented and owner-approved, and
   initial images compliant. The one consistent
@@ -652,12 +696,14 @@ authorization; not applied by this proposal or this task):
   Any re-pin due by the Phase 0b exit gate must be completed.
   **Ongoing compliance** requires subsequent re-pin events to be
   evidenced when triggered or due, with an explicit record when no
-  event is yet due. An unapproved policy, missing initial evidence, or
-  failure to meet the initial-compliance re-pin requirement above
-  blocks Phase 0b. No digest, resolved version, or test
+  event is yet due. Missing initial-compliance evidence, a
+  non-compliant initial image, or failure to meet the
+  initial-compliance re-pin requirement above blocks Phase 0b. No
+  digest, resolved version, or test
   result is asserted in advance. Gate: independent review (§8) with the
-  §6 item 6 evidence artifact complete for initial compliance and the
-  re-pin policy approvals recorded — the gate is the initial-compliance
+  §6 item 6 evidence artifact complete for initial compliance (the
+  re-pin policy and owner approval are already recorded in §3 Choice 6)
+  — the gate is the initial-compliance
   gate; ongoing re-pin evidence is required thereafter, when an event
   becomes due or is triggered, or as an explicit record that no event
   is yet due. **Phase 0 must pass in full — Phase 0a
@@ -747,9 +793,11 @@ authorization; not applied by this proposal or this task):
 
 ## 6. Acceptance criteria (future tests — NOT RUN)
 
-Authorization, if granted, is conditional on the implementation demonstrating
-the following. Item 6 (Choice 6 / §2.1 item 1) is the Phase 0b exit gate:
-Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
+The implementation grant recorded in §9 item 7 authorizes work within
+§2.1 and is subject to the implementation demonstrating the following
+before the applicable phase exits and merges. Item 6 (Choice 6 / §2.1
+item 1) is the Phase 0b exit gate: Phase 0 must pass (item 6 evidence
+complete) before Phase 1 starts (§5).
 
 1. **§8 items 1–143 executed and passing**, grouped: migration (1–11,
    65–78), snapshot hashes/envelope (12–18, 122–129), DDL/audit
@@ -790,7 +838,7 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    persistence/logs/audit/errors (item 52).
 5. Full existing test suite at the implementation base remains green;
    exact commands and results reported — no claim of execution without
-   output (this proposal itself runs nothing).
+   output (this authorization record itself runs nothing).
 6. **Choice 6 evidence — Phase 0b exit gate (project-wide, all four
    service images; §2.1 item 1):** the implementation must demonstrate
    all of the following. The `pyproject.toml` support floor is raised to
@@ -816,24 +864,27 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    built service image's reference/digest separately from its
    digest-pinned base-image reference/digest (incident-image SQLite
    diagnostics per item 2 remain incident-specific; no digest,
-   version, or result is asserted by this proposal — those are future
+   version, or result is asserted by this record — those are future
    implementation evidence).
    **Evidence artifact (future; specified here, not created by this
-   proposal):** `review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md`
+   record):** `review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md`
    must contain four identifiable image records, one per service image,
    each covering: (1) the built service-image reference and digest —
    the exact built service-image digest tested by CI — stated
    separately from the base-image reference and digest;
-   (2) selected Python runtime; (3) re-pin policy and its effective date;
-   (4) explicit owner approval, with approver identity and decision date;
+   (2) selected Python runtime; (3) the recorded re-pin policy and its
+   effective date; (4) the recorded explicit owner approval, with
+   approver identity `gm-prog` and decision date 2026-12-25 (recorded
+   in §3 Choice 6; the artifact cites it);
    (5) in-image compatibility/smoke test results for that built image,
    bound to the exact built service-image digest in (1) tested by CI;
    (6) the verified actual Python runtime version inside that built
    image, likewise bound to that exact built service-image digest; and
-   (7) build, compatibility, and re-pin evidence references. Fields
-   not yet resolved are left blank or marked PENDING; missing owner
-   approval or any required initial
-   evidence blocks Phase 0b.
+   (7) build, compatibility, and re-pin evidence references.
+   Implementation-evidence fields not yet resolved are left blank or
+   marked PENDING; missing required initial-compliance evidence blocks
+   Phase 0b. The re-pin policy owner approval is already recorded (§3
+   Choice 6) and is not a pending approval item.
    **Re-pin compliance — initial vs ongoing:** *initial* Phase 0b
    compliance requires, for all four service images, base-image
    references pinned by digest, documented and owner-approved re-pin
@@ -848,12 +899,16 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    *Ongoing* compliance requires each subsequent re-pin event to be
    evidenced in the artifact when its policy trigger occurs or falls
    due, together with an explicit per-image entry recording when no
-   re-pin event is yet due. An unapproved policy, missing initial
-   evidence, or failure to meet the initial-compliance re-pin
-   requirement above blocks Phase 0b; no interval, trigger, or approval
-   is asserted here, so until that approval is recorded this item
-   remains an **outstanding owner decision** and the Phase 0b gate stays
-   blocked.
+   re-pin event is yet due. Missing initial-compliance evidence, a
+   non-compliant initial image, or failure to meet the
+   initial-compliance re-pin requirement above blocks Phase 0b; the
+   owner-directed re-pin policy and its dated approval are recorded in
+   §3 Choice 6 (approval dated 2026-12-25; no digest, resolved version,
+   or test result is asserted here), and the Phase 0b exit gate stays
+   blocked until the required initial-compliance evidence exists and
+   all §6 item 6 acceptance criteria pass; implementation itself is
+   authorized by the grant recorded in §9 item 7 and the final
+   authorization block.
    Per-service dependency/platform compatibility, including the resolved
    CPU PyTorch dependency for anomaly, is verified for each chosen
    container Python. No EOL interpreter (3.10) is used in any image/CI job
@@ -861,7 +916,7 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    do not substitute for this gate: Phase 1 must not start until this item
    passes in full (§5 Phase 0b).
 
-## 7. Documentation hygiene items (F2/F4) recorded by this proposal
+## 7. Documentation hygiene items (F2/F4) recorded by this authorization record
 
 - The “all four owner decisions remain UNAPPROVED” preservation statements
   in the addendum’s round-history subsections (§3.11–§3.16) are
@@ -874,7 +929,7 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
   contract is §8 (NOT RUN). Any stale publication-scope wording in §10 is
   labelled there as a historical/superseded snapshot and must not be relied
   on at current HEAD.
-- The six owner choices in §3 of this proposal were explicitly recorded by
+- The six owner choices in §3 of this record were explicitly recorded by
   the 2026-12-12 Owner Decision Session (see the dated session record in
   §3). The genuinely still-UNAPPROVED decision in the addendum remains
   only the separate project-wide SQLite minimum version (§7.6.5) —
@@ -884,11 +939,11 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
   ARES project-wide SQLite minimum version (CPython’s SQLite build
   requirement is not an ARES minimum-version policy).
 
-## 8. Independent review and CI gates (if authorized)
+## 8. Independent review and CI gates (mandatory for authorized implementation)
 
 1. Each phase (§5) merged only after independent review against the addendum
    section it implements; reviewer checks pinned-line citations anew rather
-   than trusting this proposal. Phase 0b (runtime-support alignment) must
+   than trusting this authorization record. Phase 0b (runtime-support alignment) must
    pass its §6 item 6 gate and independent review before Phase 1 starts
    or merges — Phase 0 must pass before Phase 1.
 2. CI must execute the §8-derived suite (Choice 2 runtime evidence included)
@@ -903,17 +958,22 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    its base-image reference/digest, plus the recorded owner-approved
    re-pin cadence/trigger policy for each image) on the implementation
    branch;
-   failures block promotion. An unapproved or unrecorded re-pin policy,
-   missing initial evidence, or failure to meet the initial-compliance
-   re-pin requirement blocks the Phase 0b gate. That requirement is:
+   failures block promotion. The owner-approved re-pin policy and its
+   approval dated 2026-12-25 are recorded in §3 Choice 6; missing or
+   non-compliant initial-compliance evidence, or failure to meet the
+   initial-compliance re-pin requirement, blocks the Phase 0b exit
+   gate. That requirement is:
    Any re-pin due by the Phase 0b exit gate must be completed.
    After initial compliance,
    each triggered or due re-pin — or an explicit “no event yet due”
    entry — must be evidenced in that artifact (§6 item 6).
-3. No implementation PR merges to main without explicit owner authorization
-   for that phase; this proposal is not that authorization. The Choice 6
-   policy decision is likewise not that authorization for Phase 0b —
-   Phase 0b implementation requires the §2.1 implementation grant (§9 item 7).
+3. Implementation pull requests merge to `main` only after satisfying the
+   applicable CI, independent-review, and phase-exit gates. This
+   authorization record contains the explicit §2.1 implementation grant
+   in §9 item 7 and the final authorization block; that grant authorizes
+   implementation work within §2.1 but does not waive any recorded gate
+   or automatically authorize any merge. Scope expansion and production
+   activities remain separately gated (§8 item 5; §9 item 8).
 4. Security-sensitive diffs (coordinator trust boundary, §7.6 detection,
    audit writers) require review evidence recorded in the PR/report.
    Phase 0b runtime diffs (`pyproject.toml`, CI, Dockerfiles, and the
@@ -929,7 +989,7 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    `>=3.13` per Choice 6; the project-wide SQLite minimum version remains
    deferred/UNAPPROVED per Choice 2 — §9 items 2 and 6.)
 
-## 9. Recorded owner decisions and remaining authorization dependencies
+## 9. Recorded owner decisions, implementation grant, and production gates
 
 1. **Choice 1 (F1/OD-2) - Option A recorded (2026-12-12):** production
    privileged proposal creation remains disabled throughout Phase 0.28.2.
@@ -974,15 +1034,17 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    support-policy decision only; no runtime, source, CI, or container change
    has been implemented or authorized **by it**. Implementation of that
    policy is scoped as the Phase 0 runtime-support alignment work package
-   (§2.1 item 1; §5 Phase 0b) and is authorized, if at all, only by the
-   separate implementation grant in item 7 below — Phase 0 must pass
-   (§6 item 6) before Phase 1 starts. **Outstanding owner decision:** the
-   specific per-image re-pin cadence or trigger policy, and its explicit
-   owner approval, are not recorded in this proposal (Choice 6 accepted
-   that digest pinning with a controlled cadence is required; no interval,
-   trigger, policy text, or approval is asserted here). Until that policy
-   is documented, explicitly owner-approved, and recorded, the Phase 0b
-   exit gate remains blocked (§6 item 6); evidence that the policy is
+   (§2.1 item 1; §5 Phase 0b) and is authorized by the explicit
+   implementation grant recorded in item 7 below — Phase 0 must pass
+   (§6 item 6) before Phase 1 starts. **Image re-pin policy recorded
+   2026-12-25:** the owner-directed on-demand per-image re-pin policy and
+   its dated approval (approver identity `gm-prog`) are recorded
+   in §3 Choice 6. That policy approval is distinct from the separate
+   implementation grant, which is now recorded in §9 item 7 and the
+   final authorization block. The Phase 0b exit gate remains blocked
+   (§6 item 6) until initial-compliance evidence exists and all acceptance
+   criteria pass; the implementation grant permits work but does not
+   itself satisfy the exit gate. Evidence that the policy is
    followed is an **ongoing-compliance** matter, required only when a
    re-pin event becomes due or is triggered, or as an explicit record
    that no event is yet due. Phase 0b evidence covers **initial
@@ -1006,24 +1068,28 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    reference/digest), recorded in the future artifact specified in
    §6 item 6
    (`review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md`,
-   specified, not created, by this proposal), with blank/PENDING fields
-   for unresolved decisions; missing approval blocks Phase 0b, as does
-   missing required initial evidence. The CPython 3.13 SQLite build
+   specified, not created, by this record), with
+   implementation-evidence fields not yet resolved left blank or marked
+   PENDING; missing required initial-compliance evidence blocks the
+   Phase 0b exit gate. The re-pin policy and its owner approval (owner
+   `gm-prog`, date 2026-12-25) are already recorded in §3 Choice 6. The
+   CPython 3.13 SQLite build
    requirement is not an ARES project-wide SQLite minimum version.
 
-7. **Implementation authorization remains outstanding:** all six owner
-   choices are recorded, but the separate implementation authorization
-   block remains ungranted. Phase 0.28.2 implementation is **NOT AUTHORIZED**
-   until the owner provides a separate explicit grant. Publication,
-   review, and recorded owner choices do not constitute that grant. A
-   grant, if made (scope: §2.1 only, including the Phase 0 runtime-support
-   alignment package at §2.1 item 1), remains subject to the Choice 6
-   gate in the final authorization block and to the Phase 0b-before-
-   Phase 1 order in §5/§6/§8. It grants none of the separate production
-   gates: production identity (Choice 1 / §9 item 1), backup and recovery
-   prerequisites (Choice 4 / §9 item 4), deployment posture (Choice 5 /
-   §9 item 5), or production deployment and migration authorization
-   (§9 item 8) — each remains separate from implementation authorization.
+7. **Implementation authorization granted 2026-12-25:** the owner
+   explicitly grants Phase 0.28.2 implementation authorization under
+   §2.1, including Phase 0b. Owner: `gm-prog`. Date: 2026-12-25.
+   The grant covers §2.1 only and is subject to all recorded choices and
+   safeguards. Work starts with Phase 0b runtime-support alignment.
+   Phase 0b must pass the complete §6 item 6 acceptance gate and
+   independent review before Phase 1 starts or merges (§5/§6/§8).
+   This grant does not waive any required evidence, digest pinning,
+   owner-approved re-pin policy, compatibility test, or independent
+   review. It grants none of the separate production gates: production
+   identity (Choice 1 / §9 item 1), backup and recovery prerequisites
+   (Choice 4 / §9 item 4), deployment posture (Choice 5 / §9 item 5),
+   or production deployment and migration authorization (§9 item 8).
+   Those remain separately gated and unauthorized.
 
 8. **Production deployment and migration remain separately gated:** the
    confirmed Choice 5 posture does not grant deployment permission. Choice
@@ -1059,7 +1125,7 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
 - `PRAGMA foreign_keys` — enablement/verification behavior:
   <https://sqlite.org/pragma.html#pragma_foreign_keys>
 
-**Implementation authorization requested** (scope: §2.1 only, as
+**Implementation authorization granted** (scope: §2.1 only, as
 conditioned by the marked choices; **valid only if Choices 1, 2, 3, 4, 5,
 and 6 are each explicitly marked and decided in §3** — a grant with any
 choice blank is not a grant — **and Choice 6 is not marked “Defer”**:
@@ -1068,8 +1134,10 @@ checkbox below is marked. The pre-implementation Python decision gate is
 satisfied **only** by one of: (a) an accepted supported floor, (b) an
 evidence-backed supported alternative recorded in §3 Choice 6, or (c) an
 explicitly recorded time-bounded EOL risk acceptance in §3 Choice 6):
-**☐ Granted (Choices 1–6 as marked in §3) ☐ Deferred ☐ Declined.
-Owner: ____________ Date: ____________**
+**☑ Granted (Choices 1–6 as marked in §3) ☐ Deferred ☐ Declined.
+Owner: `gm-prog` Date: 2026-12-25**
+
+**Grant record: `Granted | Owner: gm-prog | Date: 2026-12-25 | Scope: §2.1 only`.**
 
 *Prerequisites preserved by a grant above: Choice 1-B (if marked) still
 requires its separately specified and reviewed non-IdP trust mechanism
@@ -1077,7 +1145,7 @@ before Phase 4 work; Choice 2 deferral (if marked) is a valid recorded
 choice that creates no project-wide SQLite minimum version; Choice 6
 (Python floor) must satisfy the gate above before implementation begins,
 distinct from Choice 2 — a Choice 6 “Defer” marking makes any “Granted”
-marking above invalid. A grant above, if made, would cover §2.1 including
+marking above invalid. The recorded grant above covers §2.1 including
 the Phase 0 runtime-support alignment package (§2.1 item 1; §5 Phase 0b),
 which must pass before Phase 1 starts — initial Phase 0b compliance (all four
 service images built from base-image references pinned by digest,
@@ -1093,8 +1161,9 @@ consistent initial-compliance re-pin requirement at the Phase 0b exit
 gate is: Any re-pin due by the Phase 0b exit gate must be completed.
 Ongoing compliance thereafter requires re-pins to be evidenced when
 triggered or due or explicitly recorded as not yet due; the Choice 6
-recording alone
-grants none of it, and no production identity, deployment, or migration
+policy recording alone
+granted none of the implementation, and no production identity,
+deployment, or migration
 is granted.*
 
 **Production deployment / production migration (SEPARATE — an
@@ -1122,10 +1191,10 @@ Owner: ____________ Date: ____________**
 explicitly recorded above.** Deferred Choice 4 values or an unreviewed /
 unaccepted Choice 5 alternative keep this production gate **closed**.
 
-*Until the separate Implementation authorization block above is explicitly
-marked Granted and completed with owner and date: Phase 0.28.2
-implementation remains NOT AUTHORIZED — PENDING SEPARATE OWNER
-AUTHORIZATION. Production authorization remains a separate decision in
-its separate block above; neither authorization substitutes for the
-other. OD-1(A)–OD-4(A) stand as recorded;
-existing-route and deployment security remain unverified.*
+*Implementation authorization is explicitly Granted under §2.1,
+with Owner `gm-prog` and Date 2026-12-25, as recorded above.
+Phase 0b is the first implementation package and must pass its full
+acceptance and independent-review gates before Phase 1. Production
+deployment and migration remain unauthorized pending their separate
+authorization block and prerequisites. OD-1(A)–OD-4(A) stand as
+recorded; existing-route and deployment security remain unverified.*
