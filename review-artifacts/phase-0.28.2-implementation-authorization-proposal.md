@@ -876,8 +876,9 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    requirement above blocks Phase 0b; the owner-directed re-pin policy
    and its dated approval are recorded in §3 Choice 6 (no digest,
    resolved version, or test result is asserted here), and the Phase 0b
-   gate stays blocked until the separate implementation grant and
-   initial-compliance evidence exist.
+   gate stays blocked until the required initial-compliance evidence
+   exists and all §6 item 6 acceptance criteria pass; the implementation
+   grant is recorded in §9 item 7 and the final authorization block.
    Per-service dependency/platform compatibility, including the resolved
    CPU PyTorch dependency for anomaly, is verified for each chosen
    container Python. No EOL interpreter (3.10) is used in any image/CI job
