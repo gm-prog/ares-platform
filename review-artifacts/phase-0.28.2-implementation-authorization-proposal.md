@@ -608,8 +608,9 @@ binding (split by trust boundary); 4: Confirm documented backup sequence
 (four policy values blank — production-migration gate closed); 5: Confirm
 single-instance/local same-host posture; 6: Accept recommendation
 (`>=3.13` floor). No implementation authorization and no production
-authorization were granted or marked in this session; both gates below
-remain blank.
+authorization had been granted or marked at the close of that 2026-12-12
+session. The implementation grant is now recorded below; production
+remains separately gated and ungranted.
 
 ## 4. Contract-wording reconciliation (proposal only — no source edited)
 
@@ -1007,15 +1008,17 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    support-policy decision only; no runtime, source, CI, or container change
    has been implemented or authorized **by it**. Implementation of that
    policy is scoped as the Phase 0 runtime-support alignment work package
-   (§2.1 item 1; §5 Phase 0b) and is authorized, if at all, only by the
-   separate implementation grant in item 7 below — Phase 0 must pass
+   (§2.1 item 1; §5 Phase 0b) and is authorized by the explicit
+   implementation grant recorded in item 7 below — Phase 0 must pass
    (§6 item 6) before Phase 1 starts. **Image re-pin policy recorded
    2026-12-25:** the owner-directed on-demand per-image re-pin policy and
    its dated approval (approver identity `gm-prog`) are recorded
-   in §3 Choice 6. That approval covers the re-pin policy only,
-   not implementation. The Phase 0b exit gate remains blocked (§6 item 6)
-   until the separate implementation grant is recorded and
-   initial-compliance evidence exists; evidence that the policy is
+   in §3 Choice 6. That policy approval is distinct from the separate
+   implementation grant, which is now recorded in §9 item 7 and the
+   final authorization block. The Phase 0b exit gate remains blocked
+   (§6 item 6) until initial-compliance evidence exists and all acceptance
+   criteria pass; the implementation grant permits work but does not
+   itself satisfy the exit gate. Evidence that the policy is
    followed is an **ongoing-compliance** matter, required only when a
    re-pin event becomes due or is triggered, or as an explicit record
    that no event is yet due. Phase 0b evidence covers **initial
@@ -1093,7 +1096,7 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
 - `PRAGMA foreign_keys` — enablement/verification behavior:
   <https://sqlite.org/pragma.html#pragma_foreign_keys>
 
-**Implementation authorization requested** (scope: §2.1 only, as
+**Implementation authorization granted** (scope: §2.1 only, as
 conditioned by the marked choices; **valid only if Choices 1, 2, 3, 4, 5,
 and 6 are each explicitly marked and decided in §3** — a grant with any
 choice blank is not a grant — **and Choice 6 is not marked “Defer”**:
@@ -1111,7 +1114,7 @@ before Phase 4 work; Choice 2 deferral (if marked) is a valid recorded
 choice that creates no project-wide SQLite minimum version; Choice 6
 (Python floor) must satisfy the gate above before implementation begins,
 distinct from Choice 2 — a Choice 6 “Defer” marking makes any “Granted”
-marking above invalid. A grant above, if made, would cover §2.1 including
+marking above invalid. The recorded grant above covers §2.1 including
 the Phase 0 runtime-support alignment package (§2.1 item 1; §5 Phase 0b),
 which must pass before Phase 1 starts — initial Phase 0b compliance (all four
 service images built from base-image references pinned by digest,
