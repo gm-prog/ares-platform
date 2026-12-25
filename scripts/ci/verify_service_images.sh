@@ -383,7 +383,7 @@ torch_provenance_check() {
 
   # Validate provenance record structure
   local validation
-  validation="$(echo "$provenance" | python3 -c "
+  validation="$(echo "$provenance" | python3 - << 'PYVALIDATE'
 import json, sys
 try:
     p = json.load(sys.stdin)
@@ -393,29 +393,32 @@ try:
         print(f'missing fields: {missing}')
         sys.exit(1)
     if p['package'] != 'torch':
-        print(f'unexpected package: {p[\"package\"]}')
+        print(f'unexpected package: {p["package"]}')
         sys.exit(1)
     if p['version'] != '2.16.0+cpu':
-        print(f'unexpected version: {p[\"version\"]}')
+        print(f'unexpected version: {p["version"]}')
         sys.exit(1)
     if p['verification_status'] != 'verified':
-        print(f'unverified status: {p[\"verification_status\"]}')
+        print(f'unverified status: {p["verification_status"]}')
         sys.exit(1)
     if not p['wheel_url'].startswith('https://download.pytorch.org/whl/cpu/'):
-        print(f'unexpected origin: {p[\"wheel_url\"]}')
+        print(f'unexpected origin: {p["wheel_url"]}')
         sys.exit(1)
     if len(p['sha256']) != 64:
-        print(f'invalid sha256 length: {len(p[\"sha256\"])}')
+        print(f'invalid sha256 length: {len(p["sha256"])}')
         sys.exit(1)
     print('valid')
 except Exception as e:
     print(f'validation error: {e}')
     sys.exit(1)
-")"
+PYVALIDATE
+)"
   [ "$validation" = "valid" ] || fail "$service: torch provenance validation failed: $validation"
 
   record "service=$service" "stage=torch_provenance" "image_digest=$image_digest" "provenance=$provenance"
 }
+
+
 
 verify_service() {
   local service="$1" image_ref="$2" dockerfile="$3" context="$4" expected_python="$5" expected_base="$6"
