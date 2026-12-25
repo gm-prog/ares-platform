@@ -495,7 +495,7 @@ coordination design + concurrency tests + architecture review;
 single-instance is ARES conservative policy, not a SQLite mandate (owner
 decision session, 2026-12-12).**
 
-### Owner Choice 6 — Python runtime support and CI/container alignment **[Owner choice accepted 2026-12-12; image re-pin policy recorded 2026-12-25; implementation separately gated]**
+### Owner Choice 6 — Python runtime support and CI/container alignment **[Owner choice accepted 2026-12-12; image re-pin policy and §2.1 implementation grant recorded 2026-12-25]**
 
 **[Verified]** Python 3.10 reached end-of-life **2026-10-01** (final
 release 3.10.22; no further security updates); 3.11 is security-only until
