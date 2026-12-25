@@ -10,7 +10,8 @@ CI run history:
 - Failed provenance gate run #147: `51806591609` on commit `c39e23c0a65ba8684d678b0b4832280ad3401dab` (FAIL - build-containers job failed, provenance origin validation rejected download-r2.pytorch.org)
 - Failed provenance gate run #148: `51807353156` on commit `170f0ac7dc3f9727cab2fe2a257ba8b2355d7c06` (FAIL - build-containers job failed, heredoc/pipe input conflict in torch_provenance_check)
 - Failed provenance gate run #149: `51808127089` on commit `b490644aa7d8e041e4b0f5f0b034726a453d55a5` (FAIL - build-containers job failed, same defects as #147 and #148)
-- **Successful provenance gate run**: `51812927320` on commit `ca2c250` (PASS - all defects corrected, provenance verification passing)
+- Successful provenance gate run #150: `51812927320` on commit `ca2c2505e4730d7f5c7aed7a7cfb0341a70e96fe` (PASS - all defects corrected, provenance verification passing)
+- **Latest successful evidence run #151**: `51813777176` on commit `bc7dfd953f4893f105e208c1fe1b2ff3f31259d6` (PASS - provenance gate validated)
 
 All
 four built service-image records below are populated from the actual CI run
@@ -52,8 +53,15 @@ independent review has occurred and does not merge the implementation PR.
   - `ruff check services/ scripts/`: `All checks passed!`.
   - Full test suite: `1992 passed, 9 skipped, 2 warnings in 54.87s` (CI run `51794934336`).
   - Correction CI run `51804600165`: `1999 passed, 9 skipped, 2 warnings` (7 additional tests for corrections A-F and JSONL serialization).
+  - Provenance gate run #151 `51813777176`: `2024 passed, 9 skipped, 2 warnings` (16 PyTorch provenance tests including 9 regression tests).
 - CI job `hook-governance-windows` (job ID `160124644978`): `success`;
   `scripts/test_git_hooks.py` on Python 3.13: `39 passed in 48.07s`.
+  - Provenance gate run #151 `51813777176`: `39 passed` (Windows hook governance tests).
+- Phase 0b runtime evidence artifact (run #151 `51813777176`):
+  - Artifact ID: `17859890712`
+  - Artifact SHA-256: `260a0f1a243438422a81dbded528b0c2d5439080f19b4cabfd084634b610c999`
+  - Valid JSONL records: `33` (all required service/stage combinations present)
+  - Contains verified PyTorch provenance record for anomaly_service
 - The CI script builds all four service images with `--pull --platform
   linux/amd64`, records each built image's exact image ID (`{{.Id}}`), checks
   the built platform, verifies the actual Python interpreter, `pip check`,
@@ -167,6 +175,8 @@ service-image digests below.
 
 ## Service image records
 
+**Note on evidence sources:** The service image digests and test summaries below are drawn from multiple CI runs. Historical evidence from earlier runs (particularly run `51794934336` on commit `6eac99f`) is preserved for continuity. Run #151 (`51813777176` on commit `bc7dfd9`) provides the latest validated evidence with verified PyTorch provenance. Each record identifies its originating run where known. Service image digests are content-addressable and may differ between runs even with identical source due to build timestamps.
+
 ### 1. `incident_service`
 
 - Built service image reference: `ares/incident-manager:ci`
@@ -248,7 +258,7 @@ service-image digests below.
   https://download.pytorch.org/whl/cpu` from
   `services/anomaly_service/requirements.txt`; added explicit
   `services/anomaly_service/requirements-torch-cpu.txt` containing
-  `--extra-index-url https://download.pytorch.org/whl/cpu` and
+  `--index-url https://download.pytorch.org/whl/cpu` and
   `torch==2.16.0+cpu`. No unrelated dependency upgrade was made.
 - Verified actual Python runtime inside built image (bound to built digest
   `sha256:23ea19bd...486f9`): Python `3.15.3` (`sys_version_info [3, 15, 3]`,
