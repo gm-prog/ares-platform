@@ -1,6 +1,7 @@
 """Negative tests for JSONL evidence validation."""
-import json
+import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -15,16 +16,15 @@ def run_validator(jsonl_content):
     
     try:
         script = Path('scripts/ci/verify_service_images.sh').read_text()
-        validator_start = script.find('# Validate JSONL evidence:')
-        validator_code = script[validator_start:]
-        
-        test_script = f"""
-#!/usr/bin/env bash
-set -euo pipefail
-export EVIDENCE_JSONL="{evidence_file}"
-{validator_code}
-"""
-        result = subprocess.run(['bash', '-c', test_script], capture_output=True, text=True)
+        marker = "python3 - <<'PYVALIDATE'\n"
+        assert marker in script
+        validator_code = script.split(marker, 1)[1].split('\nPYVALIDATE', 1)[0]
+        result = subprocess.run(
+            [sys.executable, '-c', validator_code],
+            env={**os.environ, 'EVIDENCE_JSONL': evidence_file},
+            capture_output=True,
+            text=True,
+        )
         return result.returncode, result.stdout, result.stderr
     finally:
         Path(evidence_file).unlink()
@@ -304,6 +304,31 @@ def test_validator_rejects_critical_runtime_version_mismatch(production_evidence
     if reverse:
         production_evidence.reverse()
     assert_rejected(run_evidence_validator(production_evidence), 'critical_checks.python_version mismatch')
+
+
+def test_validator_rejects_consistently_rewritten_runtime_below_support_floor(production_evidence, evidence_record, run_evidence_validator):
+    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
+    runtime['expected_python'] = '3.12.9'
+    runtime['runtime_verification']['python_version'] = '3.12.9'
+    runtime['runtime_verification']['python_full_version'] = '3.12.9 (test fixture)'
+    runtime['runtime_verification']['sys_version_info'] = [3, 12, 9]
+    evidence_record(production_evidence, 'incident_service', 'critical_checks')['critical_check']['python_version'] = '3.12.9'
+    assert_rejected(run_evidence_validator(production_evidence), "below project support floor 3.13")
+
+
+def test_validator_rejects_consistently_rewritten_wrong_service_runtime(production_evidence, evidence_record, run_evidence_validator):
+    runtime = evidence_record(production_evidence, 'anomaly_service', 'runtime')
+    runtime['expected_python'] = '3.14.11'
+    runtime['runtime_verification']['python_version'] = '3.14.11'
+    runtime['runtime_verification']['python_full_version'] = '3.14.11 (test fixture)'
+    runtime['runtime_verification']['sys_version_info'] = [3, 14, 11]
+    evidence_record(production_evidence, 'anomaly_service', 'critical_checks')['critical_check']['python_version'] = '3.14.11'
+    assert_rejected(run_evidence_validator(production_evidence), "'expected_python' for service 'anomaly_service' must be 3.15.3")
+
+
+def test_validator_rejects_service_stage_mismatch_for_torch_provenance(production_evidence, evidence_record, run_evidence_validator):
+    evidence_record(production_evidence, 'anomaly_service', 'torch_provenance')['service'] = 'payment_service'
+    assert_rejected(run_evidence_validator(production_evidence), "stage 'torch_provenance' is not expected for service 'payment_service'")
 
 
 @pytest.mark.parametrize(('field', 'value'), [('package', []), ('wheel_url', True), ('sha256', 123)])

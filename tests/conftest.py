@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,7 @@ SERVICES = {
         "python": "3.15.3",
         "full": "3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
         "routes": 17,
-        "deps": {"fastapi": "0.168.4", "uvicorn": "0.58.0", "pydantic": "2.14.4"},
+        "deps": {"fastapi": "0.168.5", "uvicorn": "0.58.0", "pydantic": "2.14.4"},
         "absent": ["pytest", "httpx"],
         "command": "python -m pytest services/incident_service -q",
         "summary": "1110 passed, 1 warning in 7.48s",
@@ -33,7 +34,7 @@ SERVICES = {
         "python": "3.15.3",
         "full": "3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
         "routes": 7,
-        "deps": {"fastapi": "0.168.4", "uvicorn": "0.58.0", "pydantic": "2.14.4", "numpy": "2.5.5", "torch": "2.16.0+cpu"},
+        "deps": {"fastapi": "0.168.5", "uvicorn": "0.58.0", "pydantic": "2.14.4", "numpy": "2.5.5", "torch": "2.16.0+cpu"},
         "absent": ["pytest", "httpx", "requests"],
         "command": "python -m pytest services/anomaly_service -q",
         "summary": "127 passed, 1 warning in 2.61s",
@@ -45,7 +46,7 @@ SERVICES = {
         "python": "3.15.3",
         "full": "3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
         "routes": 8,
-        "deps": {"fastapi": "0.168.4", "uvicorn": "0.58.0", "pydantic": "2.14.4", "requests": "2.34.2"},
+        "deps": {"fastapi": "0.168.5", "uvicorn": "0.58.0", "pydantic": "2.14.4", "requests": "2.34.2"},
         "absent": ["pytest"],
         "command": "python -m pytest services/payment_service/test_payment.py -q",
         "summary": "3 passed, 1 warning in 0.40s",
@@ -57,7 +58,7 @@ SERVICES = {
         "python": "3.14.11",
         "full": "3.14.11 (main, Dec 19 2026, 03:01:15) [GCC 14.2.0]",
         "routes": 8,
-        "deps": {"fastapi": "0.168.4", "uvicorn": "0.58.0", "pydantic": "2.14.4", "prometheus-client": "0.27.0", "prometheus-fastapi-instrumentator": "8.1.1", "python-json-logger": "4.2.0", "httpx": "0.29.0"},
+        "deps": {"fastapi": "0.168.5", "uvicorn": "0.58.0", "pydantic": "2.14.4", "prometheus-client": "0.27.0", "prometheus-fastapi-instrumentator": "8.1.1", "python-json-logger": "4.2.0", "httpx": "0.29.0"},
         "absent": ["pytest"],
         "command": "python -m pytest test_chaos.py -q",
         "summary": "94 passed, 2 warnings in 0.80s",
@@ -155,10 +156,11 @@ def run_evidence_validator(tmp_path):
         else:
             evidence_file.write_text("".join(json.dumps(record, separators=(",", ":")) + "\n" for record in records), encoding="utf-8")
         script = SCRIPT.read_text(encoding="utf-8")
-        marker = "# Validate JSONL evidence:"
+        marker = "python3 - <<'PYVALIDATE'\n"
         assert marker in script
+        validator = script.split(marker, 1)[1].split("\nPYVALIDATE", 1)[0]
         return subprocess.run(
-            ["bash", "-c", "set -euo pipefail\n" + script[script.index(marker):]],
+            [sys.executable, "-c", validator],
             cwd=ROOT,
             env={**os.environ, "EVIDENCE_JSONL": str(evidence_file)},
             capture_output=True,

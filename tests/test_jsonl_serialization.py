@@ -171,76 +171,24 @@ def test_jsonl_validation_accepts_representative_production_runtime(production_e
     assert result.returncode == 0, result.stderr
 
 
-def test_jsonl_validation_rejects_incomplete_record():
+def test_jsonl_validation_rejects_incomplete_record(run_evidence_validator):
     """Test that the JSONL validator rejects incomplete evidence."""
-    script = Path('scripts/ci/verify_service_images.sh').read_text()
-    validator_start = script.find('# Validate JSONL evidence:')
-    validator_code = script[validator_start:]
-
-    with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.jsonl') as f:
-        evidence_file = f.name
-        # Write incomplete evidence (missing stages)
-        f.write('{"service": "incident_service", "stage": "base"}\n')
-        f.write('{"service": "anomaly_service", "stage": "base"}\n')
-
-    test_script = f"""
-#!/usr/bin/env bash
-set -euo pipefail
-export EVIDENCE_JSONL="{evidence_file}"
-{validator_code}
-"""
-
-    result = subprocess.run(['bash', '-c', test_script], capture_output=True, text=True)
+    content = '{"service": "incident_service", "stage": "base"}\n{"service": "anomaly_service", "stage": "base"}\n'
+    result = run_evidence_validator(content)
     assert result.returncode != 0, "Validator should reject incomplete evidence"
 
-    Path(evidence_file).unlink()
 
-
-def test_jsonl_validation_rejects_malformed_json():
+def test_jsonl_validation_rejects_malformed_json(run_evidence_validator):
     """Test that the JSONL validator rejects malformed JSON."""
-    script = Path('scripts/ci/verify_service_images.sh').read_text()
-    validator_start = script.find('# Validate JSONL evidence:')
-    validator_code = script[validator_start:]
-
-    with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.jsonl') as f:
-        evidence_file = f.name
-        f.write('NOT VALID JSON\n')
-
-    test_script = f"""
-#!/usr/bin/env bash
-set -euo pipefail
-export EVIDENCE_JSONL="{evidence_file}"
-{validator_code}
-"""
-
-    result = subprocess.run(['bash', '-c', test_script], capture_output=True, text=True)
+    result = run_evidence_validator('NOT VALID JSON\n')
     assert result.returncode != 0, "Validator should reject malformed JSON"
     assert "invalid JSON" in result.stderr
 
-    Path(evidence_file).unlink()
 
-
-def test_jsonl_validation_rejects_truncated_record():
+def test_jsonl_validation_rejects_truncated_record(run_evidence_validator):
     """Test that the JSONL validator rejects truncated JSON records."""
-    script = Path('scripts/ci/verify_service_images.sh').read_text()
-    validator_start = script.find('# Validate JSONL evidence:')
-    validator_code = script[validator_start:]
-
-    with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.jsonl') as f:
-        evidence_file = f.name
-        f.write('{"service": "test_service", "stage": "base"\n')  # Missing closing brace
-
-    test_script = f"""
-#!/usr/bin/env bash
-set -euo pipefail
-export EVIDENCE_JSONL="{evidence_file}"
-{validator_code}
-"""
-
-    result = subprocess.run(['bash', '-c', test_script], capture_output=True, text=True)
+    result = run_evidence_validator('{"service": "test_service", "stage": "base"\n')
     assert result.returncode != 0, "Validator should reject truncated JSON"
-
-    Path(evidence_file).unlink()
 
 
 def test_jsonl_validation_requires_torch_provenance_for_anomaly(production_evidence, run_evidence_validator):

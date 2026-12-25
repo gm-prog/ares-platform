@@ -205,7 +205,7 @@ service-image digests below.
   executable `/usr/local/bin/python`, platform
   `Linux-7.0.0-1024-azure-x86_64-with-glibc2.41` (CI `stage=runtime`).
 - Resolved critical production dependencies (bound to built digest from run #151):
-  `fastapi 0.168.4`, `pydantic 2.14.4`, `uvicorn 0.58.0` (CI
+  `fastapi 0.168.5`, `pydantic 2.14.4`, `uvicorn 0.58.0` (CI
   `stage=critical_checks`). `services/incident_service/requirements.txt`
   contains only FastAPI, Uvicorn, and Pydantic production requirements.
 - Production `pip check`: `No broken requirements found.` (CI
@@ -276,7 +276,7 @@ service-image digests below.
   executable `/usr/local/bin/python`, platform
   `Linux-7.0.0-1024-azure-x86_64-with-glibc2.41` (CI `stage=runtime`).
 - Resolved critical production dependencies (bound to built digest from run #151):
-  `fastapi 0.168.4`, `numpy 2.5.5`, `pydantic 2.14.4`,
+  `fastapi 0.168.5`, `numpy 2.5.5`, `pydantic 2.14.4`,
   `torch 2.16.0+cpu`, `uvicorn 0.58.0` (CI `stage=critical_checks`).
 - CPU PyTorch verification inside built image (bound to built digest):
   `torch.__version__ == "2.16.0+cpu"`; installed `torch` distribution version
@@ -348,7 +348,7 @@ service-image digests below.
   executable `/usr/local/bin/python`, platform
   `Linux-7.0.0-1024-azure-x86_64-with-glibc2.41` (CI `stage=runtime`).
 - Resolved critical production dependencies (bound to built digest):
-  `fastapi 0.168.4`, `pydantic 2.14.4`, `requests 2.34.2`,
+  `fastapi 0.168.5`, `pydantic 2.14.4`, `requests 2.34.2`,
   `uvicorn 0.58.0` (CI `stage=critical_checks`); route count `8`.
 - Production `pip check`: `No broken requirements found.` (CI
   `stage=pip_check`, bound to built digest).
@@ -406,7 +406,7 @@ service-image digests below.
   executable `/usr/local/bin/python`, platform
   `Linux-7.0.0-1024-azure-x86_64-with-glibc2.41` (CI `stage=runtime`).
 - Resolved critical production dependencies (bound to built digest):
-  `fastapi 0.168.4`, `httpx 0.29.0`, `prometheus-client 0.27.0`,
+  `fastapi 0.168.5`, `httpx 0.29.0`, `prometheus-client 0.27.0`,
   `prometheus-fastapi-instrumentator 8.1.1`, `pydantic 2.14.4`,
   `python-json-logger 4.2.0`, `uvicorn 0.58.0` (CI `stage=critical_checks`);
   route count `8`.

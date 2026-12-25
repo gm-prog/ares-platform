@@ -550,6 +550,13 @@ from urllib.parse import unquote, urlparse
 
 evidence_file = os.environ["EVIDENCE_JSONL"]
 required_services = {"incident_service", "anomaly_service", "payment_service", "base_service"}
+expected_python_by_service = {
+    "incident_service": "3.15.3",
+    "anomaly_service": "3.15.3",
+    "payment_service": "3.15.3",
+    "base_service": "3.14.11",
+}
+python_support_floor = (3, 13, 0)
 base_stages = {"base", "built", "runtime", "pip_check", "production_isolation", "critical_checks", "in_image_tests", "complete"}
 required_stages_by_service = {
     "incident_service": base_stages,
@@ -683,12 +690,20 @@ def runtime_evidence(record, line):
         error(line, f"'{parent}.service' does not match record service: {service} != {record['service']}")
     python = nested_text(runtime, "python_version", parent, line)
     if python is not None:
-        version(python, f"{parent}.python_version", line)
+        if version(python, f"{parent}.python_version", line):
+            observed_version = tuple(int(part) for part in python.split("."))
+            if observed_version < python_support_floor:
+                error(line, f"'{parent}.python_version' is below project support floor 3.13: {python}")
     expected = record.get("expected_python")
     if python is not None and isinstance(expected, str) and expected and python != expected:
         error(line, f"runtime version mismatch: runtime_verification.python_version {python} does not match expected_python {expected}")
     if isinstance(expected, str) and expected:
-        version(expected, "expected_python", line)
+        if version(expected, "expected_python", line):
+            if tuple(int(part) for part in expected.split(".")) < python_support_floor:
+                error(line, f"'expected_python' is below project support floor 3.13: {expected}")
+            required_python = expected_python_by_service[record["service"]]
+            if expected != required_python:
+                error(line, f"'expected_python' for service '{record['service']}' must be {required_python}: {expected}")
     full = nested_text(runtime, "python_full_version", parent, line)
     if python is not None and full is not None and (full != python and not full.startswith(python + " ")):
         error(line, f"'{parent}.python_full_version' does not start with runtime_verification.python_version {python}")
