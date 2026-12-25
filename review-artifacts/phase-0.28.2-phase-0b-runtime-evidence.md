@@ -1,6 +1,6 @@
 # Phase 0.28.2 Phase 0b Runtime Evidence
 
-**Status: RUN #155 IMPLEMENTATION EVIDENCE VERIFIED; DOCUMENTATION-COMMIT CI AND INDEPENDENT REVIEW PENDING**
+**Status: RUN #155 IMPLEMENTATION EVIDENCE AND DOCUMENTATION CI #156 VERIFIED; SECTION 8 INDEPENDENT REVIEW PENDING**
 
 CI run history:
 - Original evidence-generating CI run: `51794934336` on implementation commit `6eac99fe0626759f353cd8e6e77bd142ff739ae5` (PASS)
@@ -16,6 +16,7 @@ CI run history:
 - Successful documentation verification run #153: `51817592826` on commit `4c129b691cf805c6cd1333dcdcde59eb30166703` (PASS)
 - Failed assurance integration run #154: `51823073319` on commit `262fe1ff9f920d70c3579e52bba5d3f71e15de58` (FAIL - `build-containers` JSONL validator required a top-level `python_version`; the emitter correctly provides `expected_python` and nested `runtime_verification.python_version`)
 - **Latest verified implementation-evidence run #155**: `51844939600` on exact implementation commit `f8e0ded8eac1ffd86e2f15342d5bb9c5b73b84e2` (PASS - all three jobs passed; verified against live PR #22 and run evidence)
+- **Documentation verification run #156**: `51852484917` on evidence-report commit `23de147ea56cf4221109381be8a34a12d2228c2a` (PASS - all three jobs passed; documentation-only verification)
 
 ## Latest verified implementation evidence (run #155)
 
@@ -32,7 +33,26 @@ The run #155 evidence artifact is ID `17871102974`; verified ZIP SHA-256: `e94ee
 - Payment: `sha256:fd8d0797635dc3827a5e936257a4aef32584437d1b6df06806c8d928c4cb1c59`
 - Base: `sha256:ce3180aa96d5c5d3014ab450d529da98e384191cbc761321c83f19fa82c7f7d4`
 
-These results are implementation evidence for `f8e0ded8eac1ffd86e2f15342d5bb9c5b73b84e2`. They do not describe or test the later documentation-only correction commit. CI for that exact documentation commit and the independent review remain pending gates; run #155 does not establish formal Phase 0b acceptance.
+These results are implementation evidence for `f8e0ded8eac1ffd86e2f15342d5bb9c5b73b84e2`. They do not describe or test the later documentation-only correction commit. Run #156 below passed on that documentation commit; run #155 does not establish formal Phase 0b acceptance. The separate Section 8 independent-review gate remains pending and not yet formally recorded.
+
+## Documentation correction verification (run #156)
+
+Run #156 (`51852484917`, https://github.com/gm-prog/ares-platform/actions/runs/51852484917) passed on the exact documentation-only evidence-report commit `23de147ea56cf4221109381be8a34a12d2228c2a` (parent `f8e0ded8eac1ffd86e2f15342d5bb9c5b73b84e2`). It verifies this report correction; it is not a new implementation change and does not establish formal Phase 0b acceptance.
+
+- `lint-and-test`: PASS on Python `3.13.18`; configured Ruff scope passed; full suite `2151 passed, 9 skipped, 2 warnings`.
+- `hook-governance-windows`: PASS; `39 passed`.
+- `build-containers`: PASS; all four images built and in-image tests passed: incident `1110`, anomaly `127`, payment `3`, base `94`. All `33` JSONL evidence records validated.
+
+Run #156 artifact: `phase-0b-runtime-evidence`, ID `17874910668`, size `1903` bytes. GitHub-reported artifact digest: `sha256:d828b847241073cc851ef8a9a788345196cdcec9a7f6d63d733a1e376b8e6c37`.
+
+Built-image digests from the run #156 build job logs:
+
+- Incident: `sha256:6c1b05f5ef6e8fe86b676c8207705b3cadf1083ea3f628c7fca6b731b64d4824`
+- Anomaly: `sha256:2acca511479605680784fde9066ae03b3b253e86dda6580a6f442b18256692d8`
+- Payment: `sha256:917fa1ed9358cee1a6e6773691c10c4b84a5cbdc5a2d1b8880c9c2a3d195bcc0`
+- Base: `sha256:1745369bc945b4c605f307e7743e8cc623f1a3b65701caf4e1363be95bd7fe2c`
+
+CI for evidence-report commit `23de147...` passed in run #156. The Section 8 independent review remains pending and not yet formally recorded.
 
 PyTorch provenance assurance limitation: the pip install-report SHA-256 field is format-checked, but the installed runtime binary is not independently hashed against a separately pinned trusted digest. This remains a documented assurance limitation.
 
@@ -43,9 +63,7 @@ Phase 0b runtime-support alignment under the implementation authorization in
 only. It does not start Phase 1 and does not record any production deployment,
 migration, DDL, identity, or production-state change.
 
-Fresh CI on the commit that adds this artifact update, and independent review
-under Section 8, remain merge gates; this document does not assert that an
-independent review has occurred and does not merge the implementation PR.
+CI run #156 on evidence-report commit `23de147ea56cf4221109381be8a34a12d2228c2a` passed all three jobs. Independent review under Section 8 remains a separate merge gate; this document does not assert that an independent review has occurred and does not merge the implementation PR.
 
 ## Authorization and evidence source
 
@@ -479,4 +497,4 @@ service-image digests below.
 | Initial-compliance re-pin requirement (any re-pin due by exit gate completed) | PASS | No re-pin event yet due as of `2026-12-25`; current official manifests pinned and verified |
 | Full existing suite green at base plus new CI checks | PASS | CI run #151: full suite 2024 passed, 9 skipped; `build-containers` in-image checks passed; Python 3.13 floor verified; PyTorch provenance checks passed, subject to the documented assurance limitation |
 
-**Historical Phase 0b Section 6 item 6 evidence status: PASS for CI run #151 (`51813777176`).** Run #155 is the latest verified implementation-evidence run and passed all three jobs on `f8e0ded8eac1ffd86e2f15342d5bb9c5b73b84e2`. This evidence report does not declare Phase 0b formally accepted. CI for the later documentation-only correction commit and independent review under Section 8 remain pending gates.
+**Historical Phase 0b Section 6 item 6 evidence status: PASS for CI run #151 (`51813777176`).** Run #155 remains the latest verified implementation-evidence run and passed all three jobs on `f8e0ded8eac1ffd86e2f15342d5bb9c5b73b84e2`. Documentation-only evidence-report commit `23de147ea56cf4221109381be8a34a12d2228c2a` passed all three CI jobs in run #156 (`51852484917`). The separate Section 8 independent review remains pending and not yet formally recorded. This evidence report does not declare Phase 0b formally accepted.
