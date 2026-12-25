@@ -1,6 +1,6 @@
 # Phase 0.28.2 Phase 0b Runtime Evidence
 
-**Status: PHASE 0B PROVENANCE GATE IN PROGRESS - AWAITING GREEN CI**
+**Status: PHASE 0B RUNTIME EVIDENCE COMPLETE - PROVENANCE GATE PASS**
 
 CI run history:
 - Original evidence-generating CI run: `51794934336` on implementation commit `6eac99fe0626759f353cd8e6e77bd142ff739ae5` (PASS)
@@ -10,6 +10,7 @@ CI run history:
 - Failed provenance gate run #147: `51806591609` on commit `c39e23c0a65ba8684d678b0b4832280ad3401dab` (FAIL - build-containers job failed, provenance origin validation rejected download-r2.pytorch.org)
 - Failed provenance gate run #148: `51807353156` on commit `170f0ac7dc3f9727cab2fe2a257ba8b2355d7c06` (FAIL - build-containers job failed, heredoc/pipe input conflict in torch_provenance_check)
 - Failed provenance gate run #149: `51808127089` on commit `b490644aa7d8e041e4b0f5f0b034726a453d55a5` (FAIL - build-containers job failed, same defects as #147 and #148)
+- **Successful provenance gate run**: `51812927320` on commit `ca2c250` (PASS - all defects corrected, provenance verification passing)
 
 All
 four built service-image records below are populated from the actual CI run
