@@ -142,9 +142,9 @@ if abi_tag != python_tag:
     print(f"ERROR: ABI tag {abi_tag} does not match Python tag {python_tag}", file=sys.stderr)
     sys.exit(1)
 
-# Verify platform tag is a manylinux variant (CPU-only)
-if not re.match(r'^manylinux_\d+_\d+_(x86_64|aarch64)$', platform_tag):
-    print(f"ERROR: Unexpected platform tag: {platform_tag} (expected manylinux variant)", file=sys.stderr)
+# The service image target is linux/amd64; a CPU wheel for another architecture is not valid.
+if not re.fullmatch(r'manylinux_\d+_\d+_x86_64', platform_tag):
+    print(f"ERROR: Unexpected platform tag: {platform_tag} (expected manylinux_*_x86_64 for linux/amd64)", file=sys.stderr)
     sys.exit(1)
 
 # Output provenance record

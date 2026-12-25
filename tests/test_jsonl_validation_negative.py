@@ -4,6 +4,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import pytest
+
 
 def run_validator(jsonl_content):
     """Run the JSONL validator and return (returncode, stdout, stderr)."""
@@ -109,94 +111,206 @@ def test_validator_rejects_invalid_sha256_format():
     assert "invalid SHA256 format" in stderr
 
 
-def test_validator_rejects_image_digest_inconsistency():
-    """Test that validator rejects inconsistent image digests across stages."""
-    built_digest = 'sha256:' + 'a'*64
-    different_digest = 'sha256:' + 'b'*64
-    
-    jsonl = (
-        f'{{"service": "incident_service", "stage": "built", "built_ref": "test", "built_digest": "{built_digest}", "built_platform": "linux/amd64"}}\n'
-        f'{{"service": "incident_service", "stage": "runtime", "image_digest": "{different_digest}", "python_version": "3.15.3", "runtime_verification": "{{}}"}}\n'
-    )
-    returncode, stdout, stderr = run_validator(jsonl)
-    assert returncode != 0
-    assert "image_digest mismatch" in stderr
+def assert_rejected(result, message):
+    assert result.returncode != 0
+    assert message in result.stderr, result.stderr
 
 
-def test_validator_rejects_post_test_digest_mismatch():
-    """Test that validator rejects post-test digest that differs from built digest."""
-    built_digest = 'sha256:' + 'a'*64
-    different_digest = 'sha256:' + 'b'*64
-    
-    jsonl = (
-        f'{{"service": "incident_service", "stage": "built", "built_ref": "test", "built_digest": "{built_digest}", "built_platform": "linux/amd64"}}\n'
-        f'{{"service": "incident_service", "stage": "in_image_tests", "image_digest": "{built_digest}", "test_requirements": "test.txt", "test_command": "pytest", "test_summary": "1 passed", "production_image_digest_after_tests": "{different_digest}"}}\n'
-    )
-    returncode, stdout, stderr = run_validator(jsonl)
-    assert returncode != 0
-    assert "post-test digest differs" in stderr
+@pytest.mark.parametrize('stage', ['runtime', 'pip_check', 'production_isolation', 'critical_checks', 'in_image_tests', 'torch_provenance'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_validator_rejects_image_digest_inconsistency(production_evidence, evidence_record, run_evidence_validator, stage, reverse):
+    record = evidence_record(production_evidence, 'anomaly_service', stage)
+    record['image_digest'] = 'sha256:' + 'b' * 64
+    if reverse:
+        production_evidence.reverse()
+    assert_rejected(run_evidence_validator(production_evidence), f"image_digest mismatch in stage '{stage}'")
 
 
-def test_validator_rejects_unverified_completion():
-    """Test that validator rejects completion records with status != 'verified'."""
-    jsonl = '{"service": "incident_service", "stage": "complete", "built_ref": "test", "built_digest": "sha256:' + 'a'*64 + '", "status": "failed"}\n'
-    returncode, stdout, stderr = run_validator(jsonl)
-    assert returncode != 0
-    assert "completion status is not 'verified'" in stderr
+@pytest.mark.parametrize('reverse', [False, True])
+def test_validator_rejects_post_test_digest_mismatch(production_evidence, evidence_record, run_evidence_validator, reverse):
+    record = evidence_record(production_evidence, 'incident_service', 'in_image_tests')
+    record['production_image_digest_after_tests'] = 'sha256:' + 'b' * 64
+    if reverse:
+        production_evidence.reverse()
+    assert_rejected(run_evidence_validator(production_evidence), 'post-test digest differs')
 
 
-def test_validator_rejects_missing_services():
-    """Test that validator rejects when required services are missing."""
-    # Only provide incident_service, missing the other three
-    jsonl = '{"service": "incident_service", "stage": "base", "base_ref": "test", "base_digest": "sha256:' + 'a'*64 + '"}\n'
-    returncode, stdout, stderr = run_validator(jsonl)
-    assert returncode != 0
-    assert "Missing evidence for services" in stderr
+@pytest.mark.parametrize('reverse', [False, True])
+def test_validator_rejects_completion_digest_mismatch(production_evidence, evidence_record, run_evidence_validator, reverse):
+    record = evidence_record(production_evidence, 'payment_service', 'complete')
+    record['built_digest'] = 'sha256:' + 'b' * 64
+    if reverse:
+        production_evidence.reverse()
+    assert_rejected(run_evidence_validator(production_evidence), "built_digest mismatch in stage 'complete'")
 
 
-def test_validator_rejects_missing_stages():
-    """Test that validator rejects when required stages are missing for a service."""
-    # Provide all 4 services but only base stage for incident_service
-    # Need to provide minimal required fields for each stage
-    jsonl = (
-        '{"service": "incident_service", "stage": "base", "base_ref": "test", "base_digest": "sha256:' + 'a'*64 + '"}\n'
-        '{"service": "anomaly_service", "stage": "base", "base_ref": "test", "base_digest": "sha256:' + 'a'*64 + '"}\n'
-        '{"service": "payment_service", "stage": "base", "base_ref": "test", "base_digest": "sha256:' + 'a'*64 + '"}\n'
-        '{"service": "base_service", "stage": "base", "base_ref": "test", "base_digest": "sha256:' + 'a'*64 + '"}\n'
-    )
-    returncode, stdout, stderr = run_validator(jsonl)
-    assert returncode != 0
-    assert "missing stages" in stderr
+def test_validator_rejects_unverified_completion(production_evidence, evidence_record, run_evidence_validator):
+    evidence_record(production_evidence, 'incident_service', 'complete')['status'] = 'failed'
+    assert_rejected(run_evidence_validator(production_evidence), "completion status is not 'verified'")
 
 
-def test_validator_rejects_anomaly_missing_torch_provenance():
-    """Test that validator requires torch_provenance stage for anomaly_service."""
-    # Provide all 4 services with all required stages, but omit torch_provenance for anomaly_service
-    built_digest = 'sha256:' + 'a'*64
-    
-    # Create a helper function to generate records for a service
-    def make_service_records(service, include_torch_provenance=False):
-        records = [
-            f'{{"service": "{service}", "stage": "base", "base_ref": "test", "base_digest": "{built_digest}"}}\n',
-            f'{{"service": "{service}", "stage": "built", "built_ref": "test", "built_digest": "{built_digest}", "built_platform": "linux/amd64"}}\n',
-            f'{{"service": "{service}", "stage": "runtime", "image_digest": "{built_digest}", "python_version": "3.15.3", "runtime_verification": "{{}}"}}\n',
-            f'{{"service": "{service}", "stage": "pip_check", "image_digest": "{built_digest}", "pip_check": "ok"}}\n',
-            f'{{"service": "{service}", "stage": "production_isolation", "image_digest": "{built_digest}", "isolation_report": "{{}}"}}\n',
-            f'{{"service": "{service}", "stage": "critical_checks", "image_digest": "{built_digest}", "critical_check": "{{}}"}}\n',
-            f'{{"service": "{service}", "stage": "in_image_tests", "image_digest": "{built_digest}", "test_requirements": "test.txt", "test_command": "pytest", "test_summary": "1 passed", "production_image_digest_after_tests": "{built_digest}"}}\n',
-            f'{{"service": "{service}", "stage": "complete", "built_ref": "test", "built_digest": "{built_digest}", "status": "verified"}}\n',
-        ]
-        if include_torch_provenance:
-            records.append(f'{{"service": "{service}", "stage": "torch_provenance", "image_digest": "{built_digest}", "provenance": "{{}}"}}\n')
-        return ''.join(records)
-    
-    jsonl = (
-        make_service_records('incident_service', include_torch_provenance=False) +
-        make_service_records('anomaly_service', include_torch_provenance=False) +  # Missing torch_provenance
-        make_service_records('payment_service', include_torch_provenance=False) +
-        make_service_records('base_service', include_torch_provenance=False)
-    )
-    
-    returncode, stdout, stderr = run_validator(jsonl)
-    assert returncode != 0
-    assert "torch_provenance" in stderr
+def test_validator_rejects_missing_services(production_evidence, run_evidence_validator):
+    records = [record for record in production_evidence if record['service'] == 'incident_service']
+    assert_rejected(run_evidence_validator(records), 'Missing evidence for services')
+
+
+def test_validator_rejects_missing_stages(production_evidence, run_evidence_validator):
+    records = [record for record in production_evidence if not (record['service'] == 'incident_service' and record['stage'] == 'runtime')]
+    assert_rejected(run_evidence_validator(records), 'missing stages')
+
+
+def test_validator_rejects_anomaly_missing_torch_provenance(production_evidence, run_evidence_validator):
+    records = [record for record in production_evidence if record['stage'] != 'torch_provenance']
+    assert_rejected(run_evidence_validator(records), 'torch_provenance')
+
+
+@pytest.mark.parametrize('field', ['service', 'python_version', 'python_full_version', 'sys_version_info', 'implementation', 'executable', 'platform'])
+def test_validator_rejects_missing_runtime_nested_fields(production_evidence, evidence_record, run_evidence_validator, field):
+    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
+    del runtime['runtime_verification'][field]
+    assert_rejected(run_evidence_validator(production_evidence), f'runtime_verification.{field}')
+
+
+@pytest.mark.parametrize('value', [None, '', 'not an object', '[]', [], True, 42, {}])
+def test_validator_rejects_wrong_runtime_object_types(production_evidence, evidence_record, run_evidence_validator, value):
+    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
+    runtime['runtime_verification'] = value
+    result = run_evidence_validator(production_evidence)
+    assert_rejected(result, 'runtime_verification')
+    if value != {}:
+        assert 'must be an object' in result.stderr
+
+
+@pytest.mark.parametrize(('field', 'value'), [
+    ('service', []), ('python_version', 3153), ('python_full_version', []),
+    ('sys_version_info', '3.15.3'), ('sys_version_info', [3, 15, True]),
+    ('implementation', {}), ('executable', 1), ('platform', []),
+])
+def test_validator_rejects_wrong_runtime_nested_field_types(production_evidence, evidence_record, run_evidence_validator, field, value):
+    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
+    runtime['runtime_verification'][field] = value
+    assert_rejected(run_evidence_validator(production_evidence), f'runtime_verification.{field}')
+
+
+@pytest.mark.parametrize('expected', [None, 3153, '3.15.2', '3.14.11'])
+def test_validator_rejects_missing_or_mismatched_expected_python(production_evidence, evidence_record, run_evidence_validator, expected):
+    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
+    if expected is None:
+        del runtime['expected_python']
+    else:
+        runtime['expected_python'] = expected
+    result = run_evidence_validator(production_evidence)
+    assert_rejected(result, 'expected_python')
+    if isinstance(expected, str):
+        assert 'runtime version mismatch' in result.stderr
+
+
+def test_validator_compares_nested_python_version_not_top_level(production_evidence, evidence_record, run_evidence_validator):
+    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
+    runtime['runtime_verification']['python_version'] = '3.15.2'
+    runtime['python_version'] = '3.15.3'
+    result = run_evidence_validator(production_evidence)
+    assert_rejected(result, 'runtime_verification.python_version 3.15.2 does not match expected_python 3.15.3')
+
+
+def test_validator_rejects_inconsistent_runtime_version_info(production_evidence, evidence_record, run_evidence_validator):
+    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
+    runtime['runtime_verification']['sys_version_info'] = [3, 15, 2]
+    assert_rejected(run_evidence_validator(production_evidence), 'sys_version_info')
+
+
+@pytest.mark.parametrize(('stage', 'field'), [
+    ('production_isolation', 'isolation_report'), ('critical_checks', 'critical_check'), ('torch_provenance', 'provenance'),
+])
+@pytest.mark.parametrize('value', [None, 'object', [], True, {}])
+def test_validator_rejects_wrong_nested_object_types(production_evidence, evidence_record, run_evidence_validator, stage, field, value):
+    evidence_record(production_evidence, 'anomaly_service', stage)[field] = value
+    result = run_evidence_validator(production_evidence)
+    assert_rejected(result, field)
+    if value != {}:
+        assert 'must be an object' in result.stderr
+
+
+@pytest.mark.parametrize(('stage', 'field', 'nested', 'value'), [
+    ('production_isolation', 'isolation_report', 'checked_absent', []),
+    ('production_isolation', 'isolation_report', 'unexpected_present', ['pytest']),
+    ('critical_checks', 'critical_check', 'critical_deps', {}),
+    ('critical_checks', 'critical_check', 'route_count', True),
+    ('critical_checks', 'critical_check', 'model_output_shape', [True, 2]),
+    ('critical_checks', 'critical_check', 'torch_cuda_is_available', True),
+    ('torch_provenance', 'provenance', 'platform_tag', 'manylinux_2_28_aarch64'),
+    ('torch_provenance', 'provenance', 'sha256', 'a' * 63),
+])
+def test_validator_rejects_meaningless_nested_evidence(production_evidence, evidence_record, run_evidence_validator, stage, field, nested, value):
+    evidence_record(production_evidence, 'anomaly_service', stage)[field][nested] = value
+    assert_rejected(run_evidence_validator(production_evidence), f'{field}.{nested}')
+
+
+@pytest.mark.parametrize('field', ['package', 'version', 'python_tag', 'platform_tag', 'wheel_name', 'wheel_url', 'sha256', 'verification_status'])
+def test_validator_rejects_missing_provenance_fields(production_evidence, evidence_record, run_evidence_validator, field):
+    del evidence_record(production_evidence, 'anomaly_service', 'torch_provenance')['provenance'][field]
+    assert_rejected(run_evidence_validator(production_evidence), f'provenance.{field}')
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('field', ['base_ref', 'base_digest'])
+def test_validator_rejects_base_reference_digest_mismatch(production_evidence, evidence_record, run_evidence_validator, reverse, field):
+    record = evidence_record(production_evidence, 'incident_service', 'base')
+    different = 'sha256:' + 'b' * 64
+    if field == 'base_ref':
+        record[field] = record[field].split('@', 1)[0] + '@' + different
+    else:
+        record[field] = different
+    if reverse:
+        production_evidence.reverse()
+    assert_rejected(run_evidence_validator(production_evidence), 'base_ref digest does not match base_digest')
+
+
+@pytest.mark.parametrize(('stage', 'field', 'value'), [
+    ('base', 'base_ref', []), ('base', 'base_digest', 1), ('built', 'built_platform', []),
+    ('pip_check', 'pip_check', {}), ('in_image_tests', 'test_command', []),
+    ('in_image_tests', 'test_summary', 1), ('complete', 'status', True),
+])
+def test_validator_rejects_wrong_top_level_field_types(production_evidence, evidence_record, run_evidence_validator, stage, field, value):
+    evidence_record(production_evidence, 'incident_service', stage)[field] = value
+    assert_rejected(run_evidence_validator(production_evidence), field)
+
+
+def test_validator_rejects_wrong_built_platform(production_evidence, evidence_record, run_evidence_validator):
+    evidence_record(production_evidence, 'incident_service', 'built')['built_platform'] = 'linux/arm64'
+    assert_rejected(run_evidence_validator(production_evidence), 'built_platform must be linux/amd64')
+
+
+def test_validator_rejects_unhashable_service_and_stage(run_evidence_validator):
+    result = run_evidence_validator([{'service': [], 'stage': 'base'}, {'service': 'incident_service', 'stage': {}}])
+    assert_rejected(result, "'service' must be a string")
+    assert "'stage' must be a string" in result.stderr
+
+
+def test_validator_rejects_duplicate_records_in_complete_evidence(production_evidence, run_evidence_validator):
+    production_evidence.append(production_evidence[0].copy())
+    assert_rejected(run_evidence_validator(production_evidence), 'duplicate record')
+
+
+def test_validator_rejects_top_level_python_version_as_nested_substitute(production_evidence, evidence_record, run_evidence_validator):
+    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
+    runtime['python_version'] = runtime['runtime_verification'].pop('python_version')
+    assert_rejected(run_evidence_validator(production_evidence), 'runtime_verification.python_version')
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_validator_rejects_critical_runtime_version_mismatch(production_evidence, evidence_record, run_evidence_validator, reverse):
+    evidence_record(production_evidence, 'base_service', 'critical_checks')['critical_check']['python_version'] = '3.14.10'
+    if reverse:
+        production_evidence.reverse()
+    assert_rejected(run_evidence_validator(production_evidence), 'critical_checks.python_version mismatch')
+
+
+@pytest.mark.parametrize(('field', 'value'), [('package', []), ('wheel_url', True), ('sha256', 123)])
+def test_validator_rejects_wrong_provenance_field_types(production_evidence, evidence_record, run_evidence_validator, field, value):
+    evidence_record(production_evidence, 'anomaly_service', 'torch_provenance')['provenance'][field] = value
+    assert_rejected(run_evidence_validator(production_evidence), f'provenance.{field}')
+
+
+def test_validator_rejects_non_object_json_record(run_evidence_validator):
+    assert_rejected(run_evidence_validator([[]]), 'not a JSON object')

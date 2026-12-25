@@ -110,72 +110,65 @@ record "service=test_service" "stage=test_stage" "message=path\\\\to\\\\file"
     Path(evidence_file).unlink()
 
 
-def test_jsonl_serialization_with_nested_json():
-    """Test that record() correctly handles nested JSON values."""
+def test_jsonl_serialization_with_nested_json(production_evidence, evidence_record):
+    """The actual runtime record serializes its nested object, not a top-level version."""
     record_func = extract_record_function()
+    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
 
     with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.jsonl') as f:
         evidence_file = f.name
 
-    nested_json = '{"python_version": "3.15.3", "implementation": "CPython"}'
+    nested_json = json.dumps(runtime['runtime_verification'])
     test_script = f"""
 #!/usr/bin/env bash
 set -euo pipefail
 EVIDENCE_JSONL="{evidence_file}"
 {record_func}
 NESTED='{nested_json}'
-record "service=test_service" "stage=runtime" "runtime_verification=$NESTED"
+record "service=incident_service" "stage=runtime" "image_digest={runtime['image_digest']}" "expected_python={runtime['expected_python']}" "runtime_verification=$NESTED"
 """
 
     result = subprocess.run(['bash', '-c', test_script], capture_output=True, text=True)
     assert result.returncode == 0, f"record() failed: {result.stderr}"
 
     record = json.loads(Path(evidence_file).read_text())
-    # The nested JSON should be parsed into an object
+    assert record == runtime
+    assert 'python_version' not in record
     assert isinstance(record['runtime_verification'], dict)
-    assert record['runtime_verification']['python_version'] == '3.15.3'
+    assert record['runtime_verification']['python_version'] == record['expected_python']
 
     Path(evidence_file).unlink()
 
 
-def test_jsonl_validation_accepts_complete_record():
-    """Test that the JSONL validator accepts a complete valid record."""
-    script = Path('scripts/ci/verify_service_images.sh').read_text()
-    validator_start = script.find('# Validate JSONL evidence:')
-    validator_code = script[validator_start:]
+def test_jsonl_validation_accepts_complete_record(production_evidence, run_evidence_validator):
+    """All 33 production-shaped records pass without a top-level runtime version."""
+    assert len(production_evidence) == 33
+    assert all('python_version' not in record for record in production_evidence if record['stage'] == 'runtime')
+    result = run_evidence_validator(production_evidence)
+    assert result.returncode == 0, result.stderr
+    assert '33 records for 4 services' in result.stdout
 
-    with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.jsonl') as f:
-        evidence_file = f.name
-        # Write minimal complete evidence for all services with all required fields
-        built_digest = 'sha256:' + 'a'*64
-        base_stages = ["base", "built", "runtime", "pip_check", "production_isolation",
-                      "critical_checks", "in_image_tests", "complete"]
-        services = ["incident_service", "anomaly_service", "payment_service", "base_service"]
 
-        for service in services:
-            f.write(f'{{"service": "{service}", "stage": "base", "base_ref": "test", "base_digest": "{built_digest}"}}\n')
-            f.write(f'{{"service": "{service}", "stage": "built", "built_ref": "test", "built_digest": "{built_digest}", "built_platform": "linux/amd64"}}\n')
-            f.write(f'{{"service": "{service}", "stage": "runtime", "image_digest": "{built_digest}", "python_version": "3.15.3", "runtime_verification": "{{}}"}}\n')
-            f.write(f'{{"service": "{service}", "stage": "pip_check", "image_digest": "{built_digest}", "pip_check": "ok"}}\n')
-            f.write(f'{{"service": "{service}", "stage": "production_isolation", "image_digest": "{built_digest}", "isolation_report": "{{}}"}}\n')
-            f.write(f'{{"service": "{service}", "stage": "critical_checks", "image_digest": "{built_digest}", "critical_check": "{{}}"}}\n')
-            f.write(f'{{"service": "{service}", "stage": "in_image_tests", "image_digest": "{built_digest}", "test_requirements": "test.txt", "test_command": "pytest", "test_summary": "1 passed", "production_image_digest_after_tests": "{built_digest}"}}\n')
-            f.write(f'{{"service": "{service}", "stage": "complete", "built_ref": "test", "built_digest": "{built_digest}", "status": "verified"}}\n')
-            # Add torch_provenance for anomaly_service
-            if service == "anomaly_service":
-                f.write(f'{{"service": "{service}", "stage": "torch_provenance", "image_digest": "{built_digest}", "provenance": "{{}}"}}\n')
-
-    test_script = f"""
-#!/usr/bin/env bash
-set -euo pipefail
-export EVIDENCE_JSONL="{evidence_file}"
-{validator_code}
-"""
-
-    result = subprocess.run(['bash', '-c', test_script], capture_output=True, text=True)
-    assert result.returncode == 0, f"Validator failed: {result.stderr}"
-
-    Path(evidence_file).unlink()
+def test_jsonl_validation_accepts_representative_production_runtime(production_evidence, evidence_record, run_evidence_validator):
+    """A representative CI runtime has expected_python and a complete nested object."""
+    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
+    assert runtime == {
+        'service': 'incident_service',
+        'stage': 'runtime',
+        'image_digest': 'sha256:6ea1da9436d6ea5f804ca3382b3331c9d4711d90757043c196210225f861b129',
+        'expected_python': '3.15.3',
+        'runtime_verification': {
+            'service': 'incident_service',
+            'python_version': '3.15.3',
+            'python_full_version': '3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]',
+            'sys_version_info': [3, 15, 3],
+            'implementation': 'CPython',
+            'executable': '/usr/local/bin/python',
+            'platform': 'Linux-7.0.0-1024-azure-x86_64-with-glibc2.41',
+        },
+    }
+    result = run_evidence_validator(production_evidence)
+    assert result.returncode == 0, result.stderr
 
 
 def test_jsonl_validation_rejects_incomplete_record():
@@ -250,38 +243,22 @@ export EVIDENCE_JSONL="{evidence_file}"
     Path(evidence_file).unlink()
 
 
-def test_jsonl_validation_requires_torch_provenance_for_anomaly():
-    """Test that the validator requires torch_provenance stage for anomaly_service."""
-    script = Path('scripts/ci/verify_service_images.sh').read_text()
-    validator_start = script.find('# Validate JSONL evidence:')
-    validator_code = script[validator_start:]
+def test_jsonl_validation_requires_torch_provenance_for_anomaly(production_evidence, run_evidence_validator):
+    """A complete production-shaped file still requires anomaly provenance."""
+    records = [record for record in production_evidence if record['stage'] != 'torch_provenance']
+    result = run_evidence_validator(records)
+    assert result.returncode != 0
+    assert 'torch_provenance' in result.stderr
 
-    with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.jsonl') as f:
-        evidence_file = f.name
-        # Write complete evidence for all services EXCEPT torch_provenance for anomaly
-        built_digest = 'sha256:' + 'a'*64
-        services = ["incident_service", "anomaly_service", "payment_service", "base_service"]
 
-        for service in services:
-            f.write(f'{{"service": "{service}", "stage": "base", "base_ref": "test", "base_digest": "{built_digest}"}}\n')
-            f.write(f'{{"service": "{service}", "stage": "built", "built_ref": "test", "built_digest": "{built_digest}", "built_platform": "linux/amd64"}}\n')
-            f.write(f'{{"service": "{service}", "stage": "runtime", "image_digest": "{built_digest}", "python_version": "3.15.3", "runtime_verification": "{{}}"}}\n')
-            f.write(f'{{"service": "{service}", "stage": "pip_check", "image_digest": "{built_digest}", "pip_check": "ok"}}\n')
-            f.write(f'{{"service": "{service}", "stage": "production_isolation", "image_digest": "{built_digest}", "isolation_report": "{{}}"}}\n')
-            f.write(f'{{"service": "{service}", "stage": "critical_checks", "image_digest": "{built_digest}", "critical_check": "{{}}"}}\n')
-            f.write(f'{{"service": "{service}", "stage": "in_image_tests", "image_digest": "{built_digest}", "test_requirements": "test.txt", "test_command": "pytest", "test_summary": "1 passed", "production_image_digest_after_tests": "{built_digest}"}}\n')
-            f.write(f'{{"service": "{service}", "stage": "complete", "built_ref": "test", "built_digest": "{built_digest}", "status": "verified"}}\n')
-        # Deliberately omit torch_provenance for anomaly_service
-
-    test_script = f"""
-#!/usr/bin/env bash
-set -euo pipefail
-export EVIDENCE_JSONL="{evidence_file}"
-{validator_code}
-"""
-
-    result = subprocess.run(['bash', '-c', test_script], capture_output=True, text=True)
-    assert result.returncode != 0, "Validator should require torch_provenance for anomaly_service"
-    assert "torch_provenance" in result.stderr
-
-    Path(evidence_file).unlink()
+def test_jsonl_validation_is_order_independent(production_evidence, run_evidence_validator):
+    """Cross-stage references work when built follows dependent stages or services interleave."""
+    orders = [
+        list(reversed(production_evidence)),
+        sorted(production_evidence, key=lambda record: (record['stage'], record['service'])),
+        sorted(production_evidence, key=lambda record: (record['stage'] == 'built', record['service'])),
+    ]
+    for records in orders:
+        result = run_evidence_validator(records)
+        assert result.returncode == 0, result.stderr
+        assert '33 records for 4 services' in result.stdout

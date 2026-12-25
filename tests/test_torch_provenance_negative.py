@@ -138,6 +138,24 @@ def test_provenance_rejects_non_manylinux_platform():
     assert "Unexpected platform tag" in stderr
 
 
+def test_provenance_rejects_aarch64_wheel_for_amd64_target():
+    """A manylinux ARM wheel must not be accepted for the linux/amd64 image."""
+    report = {
+        "install": [{
+            "metadata": {"name": "torch", "version": "2.16.0+cpu"},
+            "download_info": {
+                "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu-cp315-cp315-manylinux_2_28_aarch64.whl",
+                "archive_info": {"hash": "sha256=" + "a"*64}
+            }
+        }]
+    }
+    returncode, stdout, stderr = run_provenance_check(report)
+    assert returncode != 0
+    assert "Unexpected platform tag" in stderr
+    assert "manylinux_2_28_aarch64" in stderr
+    assert "linux/amd64" in stderr
+
+
 def test_provenance_rejects_url_path_mismatch():
     """Test that provenance verification rejects URL path that doesn't match filename."""
     report = {
