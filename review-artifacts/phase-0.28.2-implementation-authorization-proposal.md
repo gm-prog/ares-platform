@@ -130,8 +130,8 @@ No evidence, test result, or trust mechanism is invented.
    or is triggered, under the ongoing-compliance rules below (the
    owner-directed re-pin policy and its dated approval are recorded in
    §3 Choice 6; no digest, resolved version, or test result is asserted
-   by this proposal; the separate implementation grant remains
-   outstanding). Phase 0b
+   by this record; the separate implementation grant is recorded
+   in §9 item 7 and the final authorization block). Phase 0b
    distinguishes **initial compliance** (all four service images built
    from base-image references pinned by digest, policies documented
    and owner-approved, initial images compliant, and the re-pin
@@ -1011,8 +1011,8 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    separate implementation grant in item 7 below — Phase 0 must pass
    (§6 item 6) before Phase 1 starts. **Image re-pin policy recorded
    2026-12-25:** the owner-directed on-demand per-image re-pin policy and
-   its dated approval (approver identity left for owner completion) are
-   recorded in §3 Choice 6. That approval covers the re-pin policy only,
+   its dated approval (approver identity `gm-prog`) are recorded
+   in §3 Choice 6. That approval covers the re-pin policy only,
    not implementation. The Phase 0b exit gate remains blocked (§6 item 6)
    until the separate implementation grant is recorded and
    initial-compliance evidence exists; evidence that the policy is
