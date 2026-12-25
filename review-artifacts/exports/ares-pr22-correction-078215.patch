@@ -1,0 +1,1505 @@
+From 078215bc1318f0dbf65268e4e891cc44f031730b Mon Sep 17 00:00:00 2001
+From: gm-prog <123478952+gm-prog@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 18:26:57 +0000
+Subject: [PATCH] fix: align runtime JSONL assurance with emitted evidence
+
+Validate nested runtime data and cross-stage digests independently of record order, enforce linux/amd64 PyTorch provenance, and replace synthetic fixtures with production-shaped evidence. Restore the full confirmed run #151 base-service digest and document the failed integration run without claiming fresh CI for this correction.
+
+Co-authored-by: arena-ai-coding-agent[bot] <298482267+arena-ai-coding-agent[bot]@users.noreply.github.com>
+---
+ .../phase-0.28.2-phase-0b-runtime-evidence.md |  17 +-
+ scripts/ci/verify_service_images.sh           | 463 ++++++++++++++----
+ scripts/verify_torch_provenance.sh            |   6 +-
+ tests/conftest.py                             | 184 +++++++
+ tests/test_jsonl_serialization.py             | 135 +++--
+ tests/test_jsonl_validation_negative.py       | 276 ++++++++---
+ tests/test_phase_0b_corrections.py            |  15 +
+ tests/test_torch_provenance.py                | 127 +----
+ tests/test_torch_provenance_negative.py       |  18 +
+ 9 files changed, 879 insertions(+), 362 deletions(-)
+ create mode 100644 tests/conftest.py
+
+diff --git a/review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md b/review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md
+index eff1af87e19f824ea87b79e27f7abe06f1397d8b..a49d84be7625073646b36f4db183822ad68959ae 100644
+--- a/review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md
++++ b/review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md
+@@ -1,6 +1,6 @@
+ # Phase 0.28.2 Phase 0b Runtime Evidence
+ 
+-**Status: PHASE 0B RUNTIME EVIDENCE COMPLETE - PROVENANCE GATE PASS**
++**Status: HISTORICAL RUN #151 EVIDENCE CONFIRMED; CURRENT CORRECTION CI AND INDEPENDENT REVIEW PENDING**
+ 
+ CI run history:
+ - Original evidence-generating CI run: `51794934336` on implementation commit `6eac99fe0626759f353cd8e6e77bd142ff739ae5` (PASS)
+@@ -11,7 +11,10 @@ CI run history:
+ - Failed provenance gate run #148: `51807353156` on commit `170f0ac7dc3f9727cab2fe2a257ba8b2355d7c06` (FAIL - build-containers job failed, heredoc/pipe input conflict in torch_provenance_check)
+ - Failed provenance gate run #149: `51808127089` on commit `b490644aa7d8e041e4b0f5f0b034726a453d55a5` (FAIL - build-containers job failed, same defects as #147 and #148)
+ - Successful provenance gate run #150: `51812927320` on commit `ca2c2505e4730d7f5c7aed7a7cfb0341a70e96fe` (PASS - all defects corrected, provenance verification passing)
+-- **Latest successful evidence run #151**: `51813777176` on commit `bc7dfd953f4893f105e208c1fe1b2ff3f31259d6` (PASS - provenance gate validated)
++- **Confirmed evidence run #151**: `51813777176` on commit `bc7dfd953f4893f105e208c1fe1b2ff3f31259d6` (PASS - provenance gate validated; service records below are bound to this run)
++- Successful documentation verification run #152: `51815255374` on commit `bca3000943f7cd46a1cf12154d9b287c0c532a0f` (PASS)
++- Successful documentation verification run #153: `51817592826` on commit `4c129b691cf805c6cd1333dcdcde59eb30166703` (PASS)
++- Failed assurance integration run #154: `51823073319` on commit `262fe1ff9f920d70c3579e52bba5d3f71e15de58` (FAIL - `build-containers` JSONL validator required a top-level `python_version`; the emitter correctly provides `expected_python` and nested `runtime_verification.python_version`)
+ 
+ All
+ four built service-image records below are populated from the actual CI run
+@@ -77,8 +80,8 @@ Docker image IDs are content-addressable configuration digests that include
+ build metadata such as the image creation timestamp. A later rebuild of the
+ same source can therefore have a different image ID; every CI run binds its own
+ runtime/test results to the exact image ID it built and tested. The digests in
+-the four records below are the exact built service-image IDs tested by CI run
+-`51794934336`.
++the four records below are the exact built service-image IDs tested by confirmed
++CI run #151 (`51813777176`); run #143 digests are labeled historical only.
+ 
+ ## Owner-approved on-demand image re-pin policy
+ 
+@@ -380,8 +383,8 @@ service-image digests below.
+ 
+ - Built service image reference: `ares/base-service:ci`
+ - Built service image digest (exact image ID tested by CI run #151):
+-  `sha256:2e57c48c56d346baca5a9db8a512bcd77403bd36ffc3e18e38487fa9`
+-  (Run #151, commit `bc7dfd9`)
++  `sha256:2e57c48c56d346baca5a9db8a2ca28d8a512bcd77403bd36ffc3e18e38487fa9`
++  (Run #151, commit `bc7dfd9`; restores the eight hex characters omitted in `262fe1f`)
+ - Historical digest from run #143 (commit `6eac99f`):
+   `sha256:e3bc575a597a8c21562b90135f45864f4375813aa4814844a8ff9588762a14c7`
+ - Built platform verification: `linux/amd64` (recorded by CI `stage=built`).
+@@ -418,7 +421,7 @@ service-image digests below.
+   layer from `services/base_service/requirements-test.txt`; `pip check` also
+   ran in that layer and passed. Result: `94 passed, 2 warnings in 0.80s`;
+   production image digest after tests remained
+-  `sha256:2e57c48c56d346baca5a9db8a512bcd77403bd36ffc3e18e38487fa9`
++  `sha256:2e57c48c56d346baca5a9db8a2ca28d8a512bcd77403bd36ffc3e18e38487fa9`
+   (CI run #151, `stage=in_image_tests`).
+ - Re-pin policy and approval: owner-approved on-demand, per-image policy
+   recorded in Section 3 Choice 6; effective `2026-12-25`; approver `gm-prog`,
+diff --git a/scripts/ci/verify_service_images.sh b/scripts/ci/verify_service_images.sh
+index eea7107a96f6e8aad4d347a2463658670ea3db2f..5f2c487f1a3f13177fd3702dd1fd66e441b7f380 100644
+--- a/scripts/ci/verify_service_images.sh
++++ b/scripts/ci/verify_service_images.sh
+@@ -394,11 +394,18 @@ try:
+         sys.exit(1)
+ 
+     p = json.loads(provenance_json)
++    if not isinstance(p, dict):
++        print('provenance must be an object')
++        sys.exit(1)
+     required = ['package', 'version', 'python_tag', 'platform_tag', 'wheel_name', 'wheel_url', 'sha256', 'verification_status']
+     missing = [k for k in required if k not in p]
+     if missing:
+         print(f'missing fields: {missing}')
+         sys.exit(1)
++    for field in required:
++        if not isinstance(p[field], str) or not p[field].strip():
++            print(f'{field} must be a non-empty string')
++            sys.exit(1)
+ 
+     if p['package'] != 'torch':
+         print(f'unexpected package: {p["package"]}')
+@@ -412,6 +419,17 @@ try:
+         print(f'unverified status: {p["verification_status"]}')
+         sys.exit(1)
+ 
++    if p['python_tag'] != 'cp315':
++        print(f'unexpected Python tag: {p["python_tag"]}')
++        sys.exit(1)
++    if not re.fullmatch(r'manylinux_[0-9]+_[0-9]+_x86_64', p['platform_tag']):
++        print(f'unexpected platform tag: {p["platform_tag"]} (expected manylinux_*_x86_64 for linux/amd64)')
++        sys.exit(1)
++    wheel = re.fullmatch(r'torch-2\.16\.0\+cpu-cp315-cp315-(manylinux_[0-9]+_[0-9]+_x86_64)\.whl', p['wheel_name'])
++    if not wheel or wheel.group(1) != p['platform_tag']:
++        print(f'wheel filename does not match the approved CPU platform: {p["wheel_name"]}')
++        sys.exit(1)
++
+     # Validate URL origin (accept only download.pytorch.org or download-r2.pytorch.org with /whl/cpu/ path)
+     wheel_url = p['wheel_url']
+     parsed = urlparse(wheel_url)
+@@ -430,10 +448,17 @@ try:
+     if not parsed.path.startswith('/whl/cpu/'):
+         print(f'URL path outside /whl/cpu/: {parsed.path}')
+         sys.exit(1)
++    from urllib.parse import unquote
++    if unquote(parsed.path) != f'/whl/cpu/{p["wheel_name"]}':
++        print(f'URL path does not match wheel filename: {parsed.path}')
++        sys.exit(1)
++    if parsed.query or parsed.fragment:
++        print('URL contains query string or fragment')
++        sys.exit(1)
+ 
+     # Validate SHA-256 is exactly 64 hexadecimal characters
+     sha256 = p['sha256']
+-    if not re.match(r'^[a-f0-9]{64}$', sha256):
++    if not re.fullmatch(r'[a-f0-9]{64}', sha256):
+         print(f'invalid SHA-256: not 64 hex characters')
+         sys.exit(1)
+ 
+@@ -519,13 +544,12 @@ export EVIDENCE_JSONL
+ python3 - <<'PYVALIDATE'
+ import json
+ import os
+-import sys
+ import re
++import sys
++from urllib.parse import unquote, urlparse
+ 
+ evidence_file = os.environ["EVIDENCE_JSONL"]
+ required_services = {"incident_service", "anomaly_service", "payment_service", "base_service"}
+-
+-# Service-specific required stages
+ base_stages = {"base", "built", "runtime", "pip_check", "production_isolation", "critical_checks", "in_image_tests", "complete"}
+ required_stages_by_service = {
+     "incident_service": base_stages,
+@@ -533,12 +557,10 @@ required_stages_by_service = {
+     "payment_service": base_stages,
+     "base_service": base_stages,
+ }
+-
+-# Stage-specific required fields
+ stage_required_fields = {
+     "base": ["service", "stage", "base_ref", "base_digest"],
+     "built": ["service", "stage", "built_ref", "built_digest", "built_platform"],
+-    "runtime": ["service", "stage", "image_digest", "python_version", "runtime_verification"],
++    "runtime": ["service", "stage", "image_digest", "expected_python", "runtime_verification"],
+     "pip_check": ["service", "stage", "image_digest", "pip_check"],
+     "production_isolation": ["service", "stage", "image_digest", "isolation_report"],
+     "critical_checks": ["service", "stage", "image_digest", "critical_check"],
+@@ -546,21 +568,283 @@ stage_required_fields = {
+     "torch_provenance": ["service", "stage", "image_digest", "provenance"],
+     "complete": ["service", "stage", "built_ref", "built_digest", "status"],
+ }
+-
+-# SHA256 digest pattern
+-sha256_pattern = re.compile(r'^sha256:[a-f0-9]{64}$')
+-
++object_fields = {"runtime_verification", "isolation_report", "critical_check", "provenance"}
++digest_fields = {"base_digest", "built_digest", "image_digest", "production_image_digest_after_tests"}
++image_stages = ("runtime", "pip_check", "production_isolation", "critical_checks", "in_image_tests", "torch_provenance")
++sha256_pattern = re.compile(r"sha256:[a-f0-9]{64}")
++version_pattern = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
++platform_pattern = re.compile(r"manylinux_[0-9]+_[0-9]+_x86_64")
++wheel_pattern = re.compile(r"torch-2\.16\.0\+cpu-cp315-cp315-(manylinux_[0-9]+_[0-9]+_x86_64)\.whl")
++critical_dependencies = {
++    "incident_service": {"fastapi", "uvicorn", "pydantic"},
++    "anomaly_service": {"fastapi", "uvicorn", "pydantic", "numpy", "torch"},
++    "payment_service": {"fastapi", "uvicorn", "pydantic", "requests"},
++    "base_service": {"fastapi", "uvicorn", "pydantic", "prometheus-client", "prometheus-fastapi-instrumentator", "python-json-logger", "httpx"},
++}
++absent_dependencies = {
++    "incident_service": {"pytest", "httpx"},
++    "anomaly_service": {"pytest", "httpx", "requests"},
++    "payment_service": {"pytest"},
++    "base_service": {"pytest"},
++}
+ found_services = {}
+-found_records = {}  # (service, stage) -> record
+-built_digests = {}  # service -> built_digest
+-line_count = 0
++found_records = {}  # (service, stage) -> (line number, record); cross-stage checks run after parsing
+ errors = []
++line_count = 0
++
++
++def error(line, message):
++    errors.append(f"Line {line}: {message}")
++
++
++def text(value, field, line):
++    if not isinstance(value, str):
++        error(line, f"'{field}' must be a string")
++        return False
++    if not value.strip():
++        error(line, f"empty value for required field '{field}'")
++        return False
++    return True
++
++
++def object_value(value, field, line):
++    if not isinstance(value, dict):
++        error(line, f"'{field}' must be an object")
++        return False
++    if not value:
++        error(line, f"empty value for required field '{field}' (expected a non-empty object)")
++        return False
++    return True
++
++
++def nested(obj, field, parent, line):
++    if field not in obj:
++        error(line, f"missing field '{parent}.{field}' (required nested field)")
++        return None
++    return obj[field]
++
++
++def nested_text(obj, field, parent, line):
++    if field not in obj:
++        nested(obj, field, parent, line)
++        return None
++    value = obj[field]
++    if text(value, f"{parent}.{field}", line):
++        return value
++    return None
++
++
++def string_list(value, field, line, nonempty=False):
++    if not isinstance(value, list):
++        error(line, f"'{field}' must be an array of strings")
++        return False
++    if nonempty and not value:
++        error(line, f"'{field}' must be a non-empty array of strings")
++        return False
++    if any(not isinstance(item, str) or not item.strip() for item in value):
++        error(line, f"'{field}' must contain only non-empty strings")
++        return False
++    return True
++
++
++def integer(value, field, line, minimum=0):
++    if type(value) is not int or value < minimum:
++        error(line, f"'{field}' must be an integer >= {minimum}")
++        return False
++    return True
++
++
++def version(value, field, line):
++    if text(value, field, line):
++        if not version_pattern.fullmatch(value):
++            error(line, f"'{field}' must be a dotted numeric Python version: {value}")
++            return False
++        return True
++    return False
++
++
++def digest(value, field, line):
++    if value == "":
++        error(line, f"empty value for required field '{field}'")
++        return False
++    if not isinstance(value, str) or not sha256_pattern.fullmatch(value):
++        error(line, f"invalid SHA256 format for '{field}': {value}")
++        return False
++    return True
++
++
++def runtime_evidence(record, line):
++    runtime = record.get("runtime_verification")
++    if not isinstance(runtime, dict):
++        return
++    parent = "runtime_verification"
++    service = nested_text(runtime, "service", parent, line)
++    if service is not None and service != record["service"]:
++        error(line, f"'{parent}.service' does not match record service: {service} != {record['service']}")
++    python = nested_text(runtime, "python_version", parent, line)
++    if python is not None:
++        version(python, f"{parent}.python_version", line)
++    expected = record.get("expected_python")
++    if python is not None and isinstance(expected, str) and expected and python != expected:
++        error(line, f"runtime version mismatch: runtime_verification.python_version {python} does not match expected_python {expected}")
++    if isinstance(expected, str) and expected:
++        version(expected, "expected_python", line)
++    full = nested_text(runtime, "python_full_version", parent, line)
++    if python is not None and full is not None and (full != python and not full.startswith(python + " ")):
++        error(line, f"'{parent}.python_full_version' does not start with runtime_verification.python_version {python}")
++    if "sys_version_info" in runtime:
++        info = runtime["sys_version_info"]
++        if not isinstance(info, list) or len(info) != 3 or any(type(item) is not int or item < 0 for item in info):
++            error(line, f"'{parent}.sys_version_info' must be an array of three non-negative integers")
++        elif python is not None and version_pattern.fullmatch(python) and info != [int(item) for item in python.split(".")]:
++            error(line, f"'{parent}.sys_version_info' does not match runtime_verification.python_version {python}")
++    else:
++        nested(runtime, "sys_version_info", parent, line)
++    implementation = nested_text(runtime, "implementation", parent, line)
++    if implementation is not None and implementation != "CPython":
++        error(line, f"'{parent}.implementation' must be CPython: {implementation}")
++    nested_text(runtime, "executable", parent, line)
++    nested_text(runtime, "platform", parent, line)
++
++
++def isolation_evidence(record, line):
++    report = record.get("isolation_report")
++    if not isinstance(report, dict):
++        return
++    parent = "isolation_report"
++    checked = nested(report, "checked_absent", parent, line)
++    if "checked_absent" in report and string_list(checked, f"{parent}.checked_absent", line, nonempty=True):
++        missing = absent_dependencies[record["service"]] - set(checked)
++        if missing:
++            error(line, f"'{parent}.checked_absent' missing required checks: {sorted(missing)}")
++    unexpected = nested(report, "unexpected_present", parent, line)
++    if "unexpected_present" in report and string_list(unexpected, f"{parent}.unexpected_present", line) and unexpected:
++        error(line, f"'{parent}.unexpected_present' must be empty: {unexpected}")
++
++
++def critical_evidence(record, line):
++    report = record.get("critical_check")
++    if not isinstance(report, dict):
++        return
++    parent = "critical_check"
++    service = nested_text(report, "service", parent, line)
++    if service is not None and service != record["service"]:
++        error(line, f"'{parent}.service' does not match record service: {service} != {record['service']}")
++    python = nested_text(report, "python_version", parent, line)
++    if python is not None:
++        version(python, f"{parent}.python_version", line)
++    routes = nested(report, "route_count", parent, line)
++    if "route_count" in report:
++        integer(routes, f"{parent}.route_count", line, minimum=1)
++    deps = nested(report, "critical_deps", parent, line)
++    if "critical_deps" in report and object_value(deps, f"{parent}.critical_deps", line):
++        for name in sorted(critical_dependencies[record["service"]]):
++            nested_text(deps, name, f"{parent}.critical_deps", line)
++        for name, value in deps.items():
++            text(value, f"{parent}.critical_deps.{name}", line)
++        if record["service"] == "anomaly_service" and isinstance(deps.get("torch"), str) and deps["torch"] != "2.16.0+cpu":
++            error(line, f"'{parent}.critical_deps.torch' must be 2.16.0+cpu: {deps['torch']}")
++    if record["service"] == "incident_service":
++        sqlite = nested_text(report, "sqlite3_sqlite_version", parent, line)
++        if sqlite is not None and not version_pattern.fullmatch(sqlite):
++            error(line, f"'{parent}.sqlite3_sqlite_version' must be a dotted numeric version: {sqlite}")
++        info = nested(report, "sqlite3_sqlite_version_info", parent, line)
++        if "sqlite3_sqlite_version_info" in report:
++            if not isinstance(info, list) or len(info) != 3 or any(type(item) is not int or item < 0 for item in info):
++                error(line, f"'{parent}.sqlite3_sqlite_version_info' must be an array of three non-negative integers")
++            elif sqlite is not None and version_pattern.fullmatch(sqlite) and info != [int(item) for item in sqlite.split(".")]:
++                error(line, f"'{parent}.sqlite3_sqlite_version_info' does not match sqlite3_sqlite_version {sqlite}")
++        for field, expected in (("pragma_foreign_keys", [0]), ("json_valid_empty_object", 1), ("pragma_user_version", 0)):
++            value = nested(report, field, parent, line)
++            if field in report and (type(value) is not type(expected) or value != expected or (isinstance(value, list) and any(type(item) is not int for item in value))):
++                error(line, f"'{parent}.{field}' must be {expected}: {value}")
++    if record["service"] == "anomaly_service":
++        for field in ("torch_version", "torch_distribution_version"):
++            value = nested_text(report, field, parent, line)
++            if value is not None and value != "2.16.0+cpu":
++                error(line, f"'{parent}.{field}' must be 2.16.0+cpu: {value}")
++        for field, expected in (("torch_version_cuda", None), ("torch_cuda_is_available", False), ("cuda_related_distributions", []), ("model_output_shape", [1, 2])):
++            value = nested(report, field, parent, line)
++            if field in report and (type(value) is not type(expected) or value != expected or (field == "model_output_shape" and isinstance(value, list) and any(type(item) is not int for item in value))):
++                error(line, f"'{parent}.{field}' must be {expected}: {value}")
++
++
++def provenance_evidence(record, line):
++    provenance = record.get("provenance")
++    if not isinstance(provenance, dict):
++        return
++    parent = "provenance"
++    for field, expected in (("package", "torch"), ("version", "2.16.0+cpu"), ("python_tag", "cp315"), ("verification_status", "verified")):
++        value = nested_text(provenance, field, parent, line)
++        if value is not None and value != expected:
++            error(line, f"'{parent}.{field}' must be {expected}: {value}")
++    platform = nested_text(provenance, "platform_tag", parent, line)
++    if platform is not None and not platform_pattern.fullmatch(platform):
++        error(line, f"'{parent}.platform_tag' must target linux/amd64 (manylinux_*_x86_64): {platform}")
++    wheel = nested_text(provenance, "wheel_name", parent, line)
++    if wheel is not None:
++        match = wheel_pattern.fullmatch(wheel)
++        if not match:
++            error(line, f"'{parent}.wheel_name' is not the approved CPU wheel for linux/amd64: {wheel}")
++        elif platform is not None and match.group(1) != platform:
++            error(line, f"'{parent}.wheel_name' platform does not match platform_tag {platform}: {wheel}")
++    wheel_url = nested_text(provenance, "wheel_url", parent, line)
++    if wheel_url is not None:
++        try:
++            parsed = urlparse(wheel_url)
++            if parsed.scheme != "https" or parsed.hostname not in ("download.pytorch.org", "download-r2.pytorch.org"):
++                error(line, f"'{parent}.wheel_url' must come from the official HTTPS PyTorch CPU index: {wheel_url}")
++            if parsed.username or parsed.password or parsed.port or parsed.query or parsed.fragment:
++                error(line, f"'{parent}.wheel_url' contains credentials, a port, query, or fragment")
++            if wheel is not None and unquote(parsed.path) != f"/whl/cpu/{wheel}":
++                error(line, f"'{parent}.wheel_url' path does not match wheel_name: {wheel_url}")
++        except ValueError as exc:
++            error(line, f"'{parent}.wheel_url' is invalid: {exc}")
++    sha256 = nested_text(provenance, "sha256", parent, line)
++    if sha256 is not None and not re.fullmatch(r"[a-f0-9]{64}", sha256):
++        error(line, f"'{parent}.sha256' must be exactly 64 lowercase hexadecimal characters")
++
++
++def stage_evidence(record, line):
++    stage = record["stage"]
++    if stage == "base":
++        reference = record.get("base_ref")
++        if isinstance(reference, str) and reference:
++            name, separator, ref_digest = reference.rpartition("@")
++            if not separator or not name or not sha256_pattern.fullmatch(ref_digest):
++                error(line, f"base_ref must be digest-pinned with @sha256:<64 hex>: {reference}")
++            elif isinstance(record.get("base_digest"), str) and sha256_pattern.fullmatch(record["base_digest"]) and ref_digest != record["base_digest"]:
++                error(line, f"base reference digest mismatch: base_ref digest does not match base_digest ({ref_digest} != {record['base_digest']})")
++    elif stage == "built":
++        if "built_platform" in record and record["built_platform"] != "linux/amd64":
++            error(line, f"built_platform must be linux/amd64: {record['built_platform']}")
++    elif stage == "runtime":
++        runtime_evidence(record, line)
++    elif stage == "pip_check":
++        if isinstance(record.get("pip_check"), str) and record["pip_check"] and "No broken requirements found." not in record["pip_check"]:
++            error(line, f"pip_check does not report 'No broken requirements found.': {record['pip_check']}")
++    elif stage == "production_isolation":
++        isolation_evidence(record, line)
++    elif stage == "critical_checks":
++        critical_evidence(record, line)
++    elif stage == "in_image_tests":
++        if isinstance(record.get("test_summary"), str) and record["test_summary"]:
++            summary = record["test_summary"]
++            match = re.search(r"\b([0-9]+) passed\b", summary)
++            if not match or int(match.group(1)) < 1 or re.search(r"\b[1-9][0-9]* (?:failed|errors?)\b", summary):
++                error(line, f"test_summary must report at least one passed test and no failures: {summary}")
++    elif stage == "torch_provenance":
++        provenance_evidence(record, line)
++    elif stage == "complete":
++        if "status" in record and record["status"] != "verified":
++            error(line, f"completion status is not 'verified': {record['status']}")
++
+ 
+ if not os.path.exists(evidence_file):
+     print(f"ERROR: Evidence file not found: {evidence_file}", file=sys.stderr)
+     sys.exit(1)
+ 
+-with open(evidence_file, 'r') as f:
++with open(evidence_file, encoding="utf-8") as f:
+     for line_num, line in enumerate(f, 1):
+         line = line.strip()
+         if not line:
+@@ -568,98 +852,105 @@ with open(evidence_file, 'r') as f:
+         line_count += 1
+         try:
+             record = json.loads(line)
+-        except json.JSONDecodeError as e:
+-            errors.append(f"Line {line_num}: invalid JSON: {e}")
++        except json.JSONDecodeError as exc:
++            error(line_num, f"invalid JSON: {exc}")
+             continue
+-        
+         if not isinstance(record, dict):
+-            errors.append(f"Line {line_num}: not a JSON object")
++            error(line_num, "not a JSON object")
+             continue
+-        
+-        # Check service field
+         if "service" not in record:
+-            errors.append(f"Line {line_num}: missing 'service' field")
++            error(line_num, "missing 'service' field")
+             continue
+         service = record["service"]
++        if not text(service, "service", line_num):
++            continue
+         if service not in required_services:
+-            errors.append(f"Line {line_num}: unknown service '{service}'")
++            error(line_num, f"unknown service '{service}'")
+             continue
+-        
+-        # Check stage field
+         if "stage" not in record:
+-            errors.append(f"Line {line_num}: missing 'stage' field")
++            error(line_num, "missing 'stage' field")
+             continue
+         stage = record["stage"]
++        if not text(stage, "stage", line_num):
++            continue
+         if stage not in stage_required_fields:
+-            errors.append(f"Line {line_num}: unknown stage '{stage}'")
++            error(line_num, f"unknown stage '{stage}'")
+             continue
+-        
+-        # Check for duplicates
++        if stage not in required_stages_by_service[service]:
++            error(line_num, f"stage '{stage}' is not expected for service '{service}'")
++        found_services.setdefault(service, set()).add(stage)
+         key = (service, stage)
+         if key in found_records:
+-            errors.append(f"Line {line_num}: duplicate record for service={service}, stage={stage}")
++            error(line_num, f"duplicate record for service={service}, stage={stage}")
+             continue
+-        found_records[key] = record
+-        
+-        if service not in found_services:
+-            found_services[service] = set()
+-        found_services[service].add(stage)
+-        
+-        # Check required fields for this stage
+-        required_fields = stage_required_fields[stage]
+-        for field in required_fields:
++        found_records[key] = (line_num, record)
++        for field in stage_required_fields[stage]:
+             if field not in record:
+-                errors.append(f"Line {line_num}: missing required field '{field}' for stage '{stage}'")
+-            elif not record[field] and record[field] != 0:  # Allow 0 but not empty/None
+-                errors.append(f"Line {line_num}: empty value for required field '{field}' in stage '{stage}'")
+-        
+-        # Validate SHA256 digests
+-        for field in ["base_digest", "built_digest", "image_digest", "production_image_digest_after_tests"]:
+-            if field in record and record[field]:
+-                if not sha256_pattern.match(str(record[field])):
+-                    errors.append(f"Line {line_num}: invalid SHA256 format for '{field}': {record[field]}")
+-        
+-        # Track built digest for consistency checking
+-        if stage == "built" and "built_digest" in record:
+-            built_digests[service] = record["built_digest"]
+-        
+-        # Check image digest consistency
+-        if stage in ["runtime", "pip_check", "production_isolation", "critical_checks", "in_image_tests"]:
+-            if "image_digest" in record and service in built_digests:
+-                if record["image_digest"] != built_digests[service]:
+-                    errors.append(f"Line {line_num}: image_digest mismatch in stage '{stage}': expected {built_digests[service]}, got {record['image_digest']}")
+-        
+-        # Check post-test digest equals built digest
+-        if stage == "in_image_tests" and "production_image_digest_after_tests" in record:
+-            if service in built_digests:
+-                if record["production_image_digest_after_tests"] != built_digests[service]:
+-                    errors.append(f"Line {line_num}: post-test digest differs from built digest for service '{service}'")
+-        
+-        # Check completion status
+-        if stage == "complete":
+-            if "status" in record and record["status"] != "verified":
+-                errors.append(f"Line {line_num}: completion status is not 'verified': {record['status']}")
+-
++                error(line_num, f"missing required field '{field}' for stage '{stage}'")
++                continue
++            value = record[field]
++            if field in object_fields:
++                object_value(value, field, line_num)
++            elif field in digest_fields:
++                digest(value, field, line_num)
++            else:
++                text(value, field, line_num)
++        stage_evidence(record, line_num)
++
++# Cross-stage checks must not depend on record order.
++for service in sorted(required_services):
++    built_entry = found_records.get((service, "built"))
++    if built_entry:
++        _, built = built_entry
++        built_digest = built.get("built_digest")
++        if isinstance(built_digest, str) and sha256_pattern.fullmatch(built_digest):
++            for stage in image_stages:
++                entry = found_records.get((service, stage))
++                if not entry:
++                    continue
++                line, record = entry
++                image_digest = record.get("image_digest")
++                if isinstance(image_digest, str) and sha256_pattern.fullmatch(image_digest) and image_digest != built_digest:
++                    error(line, f"image_digest mismatch in stage '{stage}': expected {built_digest}, got {image_digest}")
++            entry = found_records.get((service, "complete"))
++            if entry:
++                line, record = entry
++                complete_digest = record.get("built_digest")
++                if isinstance(complete_digest, str) and sha256_pattern.fullmatch(complete_digest) and complete_digest != built_digest:
++                    error(line, f"built_digest mismatch in stage 'complete': expected {built_digest}, got {complete_digest}")
++            entry = found_records.get((service, "in_image_tests"))
++            if entry:
++                line, record = entry
++                after = record.get("production_image_digest_after_tests")
++                if isinstance(after, str) and sha256_pattern.fullmatch(after) and after != built_digest:
++                    error(line, f"post-test digest differs from built digest for service '{service}': expected {built_digest}, got {after}")
++        entry = found_records.get((service, "complete"))
++        if entry and isinstance(built.get("built_ref"), str) and built["built_ref"] and isinstance(entry[1].get("built_ref"), str) and entry[1]["built_ref"] and built["built_ref"] != entry[1]["built_ref"]:
++            error(entry[0], f"built_ref mismatch in stage 'complete': expected {built['built_ref']}, got {entry[1]['built_ref']}")
++    runtime_entry = found_records.get((service, "runtime"))
++    critical_entry = found_records.get((service, "critical_checks"))
++    if runtime_entry and critical_entry:
++        runtime = runtime_entry[1].get("runtime_verification")
++        critical = critical_entry[1].get("critical_check")
++        if isinstance(runtime, dict) and isinstance(critical, dict):
++            runtime_python = runtime.get("python_version")
++            critical_python = critical.get("python_version")
++            if isinstance(runtime_python, str) and isinstance(critical_python, str) and runtime_python and critical_python and runtime_python != critical_python:
++                error(critical_entry[0], f"critical_checks.python_version mismatch: expected {runtime_python} from runtime_verification.python_version, got {critical_python}")
++
++missing_services = required_services - set(found_services)
++if missing_services:
++    errors.append(f"ERROR: Missing evidence for services: {sorted(missing_services)}")
++for service in sorted(required_services):
++    missing_stages = required_stages_by_service[service] - found_services.get(service, set())
++    if missing_stages:
++        errors.append(f"ERROR: Service {service} missing stages: {sorted(missing_stages)}")
+ if errors:
+     print("JSONL validation errors:", file=sys.stderr)
+-    for error in errors:
+-        print(f"  {error}", file=sys.stderr)
+-    sys.exit(1)
+-
+-# Check all required services are present
+-missing_services = required_services - set(found_services.keys())
+-if missing_services:
+-    print(f"ERROR: Missing evidence for services: {missing_services}", file=sys.stderr)
++    for message in errors:
++        print(f"  {message}", file=sys.stderr)
+     sys.exit(1)
+ 
+-# Check all required stages are present for each service
+-for service in required_services:
+-    required = required_stages_by_service[service]
+-    missing_stages = required - found_services.get(service, set())
+-    if missing_stages:
+-        print(f"ERROR: Service {service} missing stages: {missing_stages}", file=sys.stderr)
+-        sys.exit(1)
+-
+ print(f"JSONL validation passed: {line_count} records for {len(found_services)} services, all required stages present, all fields validated")
+ PYVALIDATE
+ 
+diff --git a/scripts/verify_torch_provenance.sh b/scripts/verify_torch_provenance.sh
+index 1ffcfa322f61793600a5d218125d16462c0b8eaa..1a15128be6fd37a49a7f088b723b1962e3acb6b2 100755
+--- a/scripts/verify_torch_provenance.sh
++++ b/scripts/verify_torch_provenance.sh
+@@ -142,9 +142,9 @@ if abi_tag != python_tag:
+     print(f"ERROR: ABI tag {abi_tag} does not match Python tag {python_tag}", file=sys.stderr)
+     sys.exit(1)
+ 
+-# Verify platform tag is a manylinux variant (CPU-only)
+-if not re.match(r'^manylinux_\d+_\d+_(x86_64|aarch64)$', platform_tag):
+-    print(f"ERROR: Unexpected platform tag: {platform_tag} (expected manylinux variant)", file=sys.stderr)
++# The service image target is linux/amd64; a CPU wheel for another architecture is not valid.
++if not re.fullmatch(r'manylinux_\d+_\d+_x86_64', platform_tag):
++    print(f"ERROR: Unexpected platform tag: {platform_tag} (expected manylinux_*_x86_64 for linux/amd64)", file=sys.stderr)
+     sys.exit(1)
+ 
+ # Output provenance record
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..58062802cbb268566929a28ee7ad56d90d5f69d8
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,184 @@
++"""Production-shaped Phase 0b evidence shared by the assurance tests."""
++
++import copy
++import json
++import os
++import subprocess
++from pathlib import Path
++
++import pytest
++
++
++ROOT = Path(__file__).resolve().parents[1]
++SCRIPT = ROOT / "scripts" / "ci" / "verify_service_images.sh"
++BASE_315 = "python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a"
++BASE_314 = "python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0"
++SERVICES = {
++    "incident_service": {
++        "ref": "ares/incident-manager:ci",
++        "base": BASE_315,
++        "digest": "sha256:6ea1da9436d6ea5f804ca3382b3331c9d4711d90757043c196210225f861b129",
++        "python": "3.15.3",
++        "full": "3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
++        "routes": 17,
++        "deps": {"fastapi": "0.168.4", "uvicorn": "0.58.0", "pydantic": "2.14.4"},
++        "absent": ["pytest", "httpx"],
++        "command": "python -m pytest services/incident_service -q",
++        "summary": "1110 passed, 1 warning in 7.48s",
++    },
++    "anomaly_service": {
++        "ref": "ares/anomaly-detector:ci",
++        "base": BASE_315,
++        "digest": "sha256:a1e4eab92f2404d44cff7948dfee78332299503b92057a3475245eed9abfb137",
++        "python": "3.15.3",
++        "full": "3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
++        "routes": 7,
++        "deps": {"fastapi": "0.168.4", "uvicorn": "0.58.0", "pydantic": "2.14.4", "numpy": "2.5.5", "torch": "2.16.0+cpu"},
++        "absent": ["pytest", "httpx", "requests"],
++        "command": "python -m pytest services/anomaly_service -q",
++        "summary": "127 passed, 1 warning in 2.61s",
++    },
++    "payment_service": {
++        "ref": "ares/payment-target:ci",
++        "base": BASE_315,
++        "digest": "sha256:9ed55b3d1ccd8f0d6b3c2ccc9313cb64c0f563b0c40333fd5542a7b26193fbbe",
++        "python": "3.15.3",
++        "full": "3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
++        "routes": 8,
++        "deps": {"fastapi": "0.168.4", "uvicorn": "0.58.0", "pydantic": "2.14.4", "requests": "2.34.2"},
++        "absent": ["pytest"],
++        "command": "python -m pytest services/payment_service/test_payment.py -q",
++        "summary": "3 passed, 1 warning in 0.40s",
++    },
++    "base_service": {
++        "ref": "ares/base-service:ci",
++        "base": BASE_314,
++        "digest": "sha256:2e57c48c56d346baca5a9db8a2ca28d8a512bcd77403bd36ffc3e18e38487fa9",
++        "python": "3.14.11",
++        "full": "3.14.11 (main, Dec 19 2026, 03:01:15) [GCC 14.2.0]",
++        "routes": 8,
++        "deps": {"fastapi": "0.168.4", "uvicorn": "0.58.0", "pydantic": "2.14.4", "prometheus-client": "0.27.0", "prometheus-fastapi-instrumentator": "8.1.1", "python-json-logger": "4.2.0", "httpx": "0.29.0"},
++        "absent": ["pytest"],
++        "command": "python -m pytest test_chaos.py -q",
++        "summary": "94 passed, 2 warnings in 0.80s",
++    },
++}
++WHEEL = "torch-2.16.0+cpu-cp315-cp315-manylinux_2_28_x86_64.whl"
++PROVENANCE = {
++    "package": "torch",
++    "version": "2.16.0+cpu",
++    "python_tag": "cp315",
++    "platform_tag": "manylinux_2_28_x86_64",
++    "wheel_name": WHEEL,
++    "wheel_url": "https://download-r2.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-manylinux_2_28_x86_64.whl",
++    "sha256": "c04dcb9e8ec0660a8f71424c22969d3ac023a5f0e216d085aef4d4f80f139b9c",
++    "verification_status": "verified",
++}
++
++
++def production_records():
++    """Model the exact stages and nested shapes emitted by the CI shell script."""
++    records = []
++    for service, data in SERVICES.items():
++        def record(stage, **fields):
++            return {"service": service, "stage": stage, **fields}
++
++        digest = data["digest"]
++        python = data["python"]
++        runtime = {
++            "service": service,
++            "python_version": python,
++            "python_full_version": data["full"],
++            "sys_version_info": [int(part) for part in python.split(".")],
++            "implementation": "CPython",
++            "executable": "/usr/local/bin/python",
++            "platform": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.41",
++        }
++        critical = {
++            "service": service,
++            "python_version": python,
++            "route_count": data["routes"],
++            "critical_deps": copy.deepcopy(data["deps"]),
++        }
++        if service == "incident_service":
++            critical.update({
++                "sqlite3_sqlite_version": "3.46.1",
++                "sqlite3_sqlite_version_info": [3, 46, 1],
++                "pragma_foreign_keys": [0],
++                "json_valid_empty_object": 1,
++                "pragma_user_version": 0,
++            })
++        if service == "anomaly_service":
++            critical.update({
++                "torch_version": "2.16.0+cpu",
++                "torch_distribution_version": "2.16.0+cpu",
++                "torch_version_cuda": None,
++                "torch_cuda_is_available": False,
++                "cuda_related_distributions": [],
++                "model_output_shape": [1, 2],
++            })
++        records.extend([
++            record("base", base_ref=data["base"], base_digest=data["base"].split("@", 1)[1]),
++            record("built", built_ref=data["ref"], built_digest=digest, built_platform="linux/amd64"),
++            record("runtime", image_digest=digest, expected_python=python, runtime_verification=runtime),
++            record("pip_check", image_digest=digest, pip_check="No broken requirements found."),
++            record("production_isolation", image_digest=digest, isolation_report={"checked_absent": data["absent"][:], "unexpected_present": []}),
++            record("critical_checks", image_digest=digest, critical_check=critical),
++        ])
++        if service == "anomaly_service":
++            records.append(record("torch_provenance", image_digest=digest, provenance=copy.deepcopy(PROVENANCE)))
++        records.extend([
++            record("in_image_tests", image_digest=digest, test_requirements=f"services/{service}/requirements-test.txt", test_command=data["command"], test_summary=data["summary"], production_image_digest_after_tests=digest),
++            record("complete", built_ref=data["ref"], built_digest=digest, status="verified"),
++        ])
++    return records
++
++
++@pytest.fixture
++def production_evidence():
++    return production_records()
++
++
++@pytest.fixture
++def evidence_record():
++    def find(records, service, stage):
++        return next(record for record in records if record["service"] == service and record["stage"] == stage)
++    return find
++
++
++@pytest.fixture
++def run_evidence_validator(tmp_path):
++    def run(records):
++        evidence_file = tmp_path / "evidence.jsonl"
++        if isinstance(records, str):
++            evidence_file.write_text(records, encoding="utf-8")
++        else:
++            evidence_file.write_text("".join(json.dumps(record, separators=(",", ":")) + "\n" for record in records), encoding="utf-8")
++        script = SCRIPT.read_text(encoding="utf-8")
++        marker = "# Validate JSONL evidence:"
++        assert marker in script
++        return subprocess.run(
++            ["bash", "-c", "set -euo pipefail\n" + script[script.index(marker):]],
++            cwd=ROOT,
++            env={**os.environ, "EVIDENCE_JSONL": str(evidence_file)},
++            capture_output=True,
++            text=True,
++        )
++    return run
++
++
++@pytest.fixture
++def run_ci_provenance():
++    def run(provenance):
++        script = SCRIPT.read_text(encoding="utf-8")
++        function = script.split("torch_provenance_check() {", 1)[1].split("\nverify_service()", 1)[0]
++        code = function.split("python3 - << 'PYVALIDATE'\n", 1)[1].split("\nPYVALIDATE", 1)[0]
++        value = provenance if isinstance(provenance, str) else json.dumps(provenance)
++        return subprocess.run(
++            ["bash", "-c", "python3 - <<'PYVALIDATE'\n" + code + "\nPYVALIDATE"],
++            cwd=ROOT,
++            env={**os.environ, "PROVENANCE_JSON": value},
++            capture_output=True,
++            text=True,
++        )
++    return run
+diff --git a/tests/test_jsonl_serialization.py b/tests/test_jsonl_serialization.py
+index 74ae677df693990fb18647afb2c6e06c2f55b54d..b84e3ca33c6454f2078413b7e1632af19bfa7a38 100644
+--- a/tests/test_jsonl_serialization.py
++++ b/tests/test_jsonl_serialization.py
+@@ -110,72 +110,65 @@ record "service=test_service" "stage=test_stage" "message=path\\\\to\\\\file"
+     Path(evidence_file).unlink()
+ 
+ 
+-def test_jsonl_serialization_with_nested_json():
+-    """Test that record() correctly handles nested JSON values."""
++def test_jsonl_serialization_with_nested_json(production_evidence, evidence_record):
++    """The actual runtime record serializes its nested object, not a top-level version."""
+     record_func = extract_record_function()
++    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
+ 
+     with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.jsonl') as f:
+         evidence_file = f.name
+ 
+-    nested_json = '{"python_version": "3.15.3", "implementation": "CPython"}'
++    nested_json = json.dumps(runtime['runtime_verification'])
+     test_script = f"""
+ #!/usr/bin/env bash
+ set -euo pipefail
+ EVIDENCE_JSONL="{evidence_file}"
+ {record_func}
+ NESTED='{nested_json}'
+-record "service=test_service" "stage=runtime" "runtime_verification=$NESTED"
++record "service=incident_service" "stage=runtime" "image_digest={runtime['image_digest']}" "expected_python={runtime['expected_python']}" "runtime_verification=$NESTED"
+ """
+ 
+     result = subprocess.run(['bash', '-c', test_script], capture_output=True, text=True)
+     assert result.returncode == 0, f"record() failed: {result.stderr}"
+ 
+     record = json.loads(Path(evidence_file).read_text())
+-    # The nested JSON should be parsed into an object
++    assert record == runtime
++    assert 'python_version' not in record
+     assert isinstance(record['runtime_verification'], dict)
+-    assert record['runtime_verification']['python_version'] == '3.15.3'
++    assert record['runtime_verification']['python_version'] == record['expected_python']
+ 
+     Path(evidence_file).unlink()
+ 
+ 
+-def test_jsonl_validation_accepts_complete_record():
+-    """Test that the JSONL validator accepts a complete valid record."""
+-    script = Path('scripts/ci/verify_service_images.sh').read_text()
+-    validator_start = script.find('# Validate JSONL evidence:')
+-    validator_code = script[validator_start:]
+-
+-    with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.jsonl') as f:
+-        evidence_file = f.name
+-        # Write minimal complete evidence for all services with all required fields
+-        built_digest = 'sha256:' + 'a'*64
+-        base_stages = ["base", "built", "runtime", "pip_check", "production_isolation",
+-                      "critical_checks", "in_image_tests", "complete"]
+-        services = ["incident_service", "anomaly_service", "payment_service", "base_service"]
+-
+-        for service in services:
+-            f.write(f'{{"service": "{service}", "stage": "base", "base_ref": "test", "base_digest": "{built_digest}"}}\n')
+-            f.write(f'{{"service": "{service}", "stage": "built", "built_ref": "test", "built_digest": "{built_digest}", "built_platform": "linux/amd64"}}\n')
+-            f.write(f'{{"service": "{service}", "stage": "runtime", "image_digest": "{built_digest}", "python_version": "3.15.3", "runtime_verification": "{{}}"}}\n')
+-            f.write(f'{{"service": "{service}", "stage": "pip_check", "image_digest": "{built_digest}", "pip_check": "ok"}}\n')
+-            f.write(f'{{"service": "{service}", "stage": "production_isolation", "image_digest": "{built_digest}", "isolation_report": "{{}}"}}\n')
+-            f.write(f'{{"service": "{service}", "stage": "critical_checks", "image_digest": "{built_digest}", "critical_check": "{{}}"}}\n')
+-            f.write(f'{{"service": "{service}", "stage": "in_image_tests", "image_digest": "{built_digest}", "test_requirements": "test.txt", "test_command": "pytest", "test_summary": "1 passed", "production_image_digest_after_tests": "{built_digest}"}}\n')
+-            f.write(f'{{"service": "{service}", "stage": "complete", "built_ref": "test", "built_digest": "{built_digest}", "status": "verified"}}\n')
+-            # Add torch_provenance for anomaly_service
+-            if service == "anomaly_service":
+-                f.write(f'{{"service": "{service}", "stage": "torch_provenance", "image_digest": "{built_digest}", "provenance": "{{}}"}}\n')
+-
+-    test_script = f"""
+-#!/usr/bin/env bash
+-set -euo pipefail
+-export EVIDENCE_JSONL="{evidence_file}"
+-{validator_code}
+-"""
+-
+-    result = subprocess.run(['bash', '-c', test_script], capture_output=True, text=True)
+-    assert result.returncode == 0, f"Validator failed: {result.stderr}"
+-
+-    Path(evidence_file).unlink()
++def test_jsonl_validation_accepts_complete_record(production_evidence, run_evidence_validator):
++    """All 33 production-shaped records pass without a top-level runtime version."""
++    assert len(production_evidence) == 33
++    assert all('python_version' not in record for record in production_evidence if record['stage'] == 'runtime')
++    result = run_evidence_validator(production_evidence)
++    assert result.returncode == 0, result.stderr
++    assert '33 records for 4 services' in result.stdout
++
++
++def test_jsonl_validation_accepts_representative_production_runtime(production_evidence, evidence_record, run_evidence_validator):
++    """A representative CI runtime has expected_python and a complete nested object."""
++    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
++    assert runtime == {
++        'service': 'incident_service',
++        'stage': 'runtime',
++        'image_digest': 'sha256:6ea1da9436d6ea5f804ca3382b3331c9d4711d90757043c196210225f861b129',
++        'expected_python': '3.15.3',
++        'runtime_verification': {
++            'service': 'incident_service',
++            'python_version': '3.15.3',
++            'python_full_version': '3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]',
++            'sys_version_info': [3, 15, 3],
++            'implementation': 'CPython',
++            'executable': '/usr/local/bin/python',
++            'platform': 'Linux-7.0.0-1024-azure-x86_64-with-glibc2.41',
++        },
++    }
++    result = run_evidence_validator(production_evidence)
++    assert result.returncode == 0, result.stderr
+ 
+ 
+ def test_jsonl_validation_rejects_incomplete_record():
+@@ -250,38 +243,22 @@ export EVIDENCE_JSONL="{evidence_file}"
+     Path(evidence_file).unlink()
+ 
+ 
+-def test_jsonl_validation_requires_torch_provenance_for_anomaly():
+-    """Test that the validator requires torch_provenance stage for anomaly_service."""
+-    script = Path('scripts/ci/verify_service_images.sh').read_text()
+-    validator_start = script.find('# Validate JSONL evidence:')
+-    validator_code = script[validator_start:]
+-
+-    with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.jsonl') as f:
+-        evidence_file = f.name
+-        # Write complete evidence for all services EXCEPT torch_provenance for anomaly
+-        built_digest = 'sha256:' + 'a'*64
+-        services = ["incident_service", "anomaly_service", "payment_service", "base_service"]
+-
+-        for service in services:
+-            f.write(f'{{"service": "{service}", "stage": "base", "base_ref": "test", "base_digest": "{built_digest}"}}\n')
+-            f.write(f'{{"service": "{service}", "stage": "built", "built_ref": "test", "built_digest": "{built_digest}", "built_platform": "linux/amd64"}}\n')
+-            f.write(f'{{"service": "{service}", "stage": "runtime", "image_digest": "{built_digest}", "python_version": "3.15.3", "runtime_verification": "{{}}"}}\n')
+-            f.write(f'{{"service": "{service}", "stage": "pip_check", "image_digest": "{built_digest}", "pip_check": "ok"}}\n')
+-            f.write(f'{{"service": "{service}", "stage": "production_isolation", "image_digest": "{built_digest}", "isolation_report": "{{}}"}}\n')
+-            f.write(f'{{"service": "{service}", "stage": "critical_checks", "image_digest": "{built_digest}", "critical_check": "{{}}"}}\n')
+-            f.write(f'{{"service": "{service}", "stage": "in_image_tests", "image_digest": "{built_digest}", "test_requirements": "test.txt", "test_command": "pytest", "test_summary": "1 passed", "production_image_digest_after_tests": "{built_digest}"}}\n')
+-            f.write(f'{{"service": "{service}", "stage": "complete", "built_ref": "test", "built_digest": "{built_digest}", "status": "verified"}}\n')
+-        # Deliberately omit torch_provenance for anomaly_service
+-
+-    test_script = f"""
+-#!/usr/bin/env bash
+-set -euo pipefail
+-export EVIDENCE_JSONL="{evidence_file}"
+-{validator_code}
+-"""
+-
+-    result = subprocess.run(['bash', '-c', test_script], capture_output=True, text=True)
+-    assert result.returncode != 0, "Validator should require torch_provenance for anomaly_service"
+-    assert "torch_provenance" in result.stderr
+-
+-    Path(evidence_file).unlink()
++def test_jsonl_validation_requires_torch_provenance_for_anomaly(production_evidence, run_evidence_validator):
++    """A complete production-shaped file still requires anomaly provenance."""
++    records = [record for record in production_evidence if record['stage'] != 'torch_provenance']
++    result = run_evidence_validator(records)
++    assert result.returncode != 0
++    assert 'torch_provenance' in result.stderr
++
++
++def test_jsonl_validation_is_order_independent(production_evidence, run_evidence_validator):
++    """Cross-stage references work when built follows dependent stages or services interleave."""
++    orders = [
++        list(reversed(production_evidence)),
++        sorted(production_evidence, key=lambda record: (record['stage'], record['service'])),
++        sorted(production_evidence, key=lambda record: (record['stage'] == 'built', record['service'])),
++    ]
++    for records in orders:
++        result = run_evidence_validator(records)
++        assert result.returncode == 0, result.stderr
++        assert '33 records for 4 services' in result.stdout
+diff --git a/tests/test_jsonl_validation_negative.py b/tests/test_jsonl_validation_negative.py
+index 5e70a5b9a4e25a568b7928da74994bf2e6ad0e87..25fa9492e74015134a1e7c096d941d7396ce0ebd 100644
+--- a/tests/test_jsonl_validation_negative.py
++++ b/tests/test_jsonl_validation_negative.py
+@@ -4,6 +4,8 @@ import subprocess
+ import tempfile
+ from pathlib import Path
+ 
++import pytest
++
+ 
+ def run_validator(jsonl_content):
+     """Run the JSONL validator and return (returncode, stdout, stderr)."""
+@@ -109,94 +111,206 @@ def test_validator_rejects_invalid_sha256_format():
+     assert "invalid SHA256 format" in stderr
+ 
+ 
+-def test_validator_rejects_image_digest_inconsistency():
+-    """Test that validator rejects inconsistent image digests across stages."""
+-    built_digest = 'sha256:' + 'a'*64
+-    different_digest = 'sha256:' + 'b'*64
+-    
+-    jsonl = (
+-        f'{{"service": "incident_service", "stage": "built", "built_ref": "test", "built_digest": "{built_digest}", "built_platform": "linux/amd64"}}\n'
+-        f'{{"service": "incident_service", "stage": "runtime", "image_digest": "{different_digest}", "python_version": "3.15.3", "runtime_verification": "{{}}"}}\n'
+-    )
+-    returncode, stdout, stderr = run_validator(jsonl)
+-    assert returncode != 0
+-    assert "image_digest mismatch" in stderr
++def assert_rejected(result, message):
++    assert result.returncode != 0
++    assert message in result.stderr, result.stderr
+ 
+ 
+-def test_validator_rejects_post_test_digest_mismatch():
+-    """Test that validator rejects post-test digest that differs from built digest."""
+-    built_digest = 'sha256:' + 'a'*64
+-    different_digest = 'sha256:' + 'b'*64
+-    
+-    jsonl = (
+-        f'{{"service": "incident_service", "stage": "built", "built_ref": "test", "built_digest": "{built_digest}", "built_platform": "linux/amd64"}}\n'
+-        f'{{"service": "incident_service", "stage": "in_image_tests", "image_digest": "{built_digest}", "test_requirements": "test.txt", "test_command": "pytest", "test_summary": "1 passed", "production_image_digest_after_tests": "{different_digest}"}}\n'
+-    )
+-    returncode, stdout, stderr = run_validator(jsonl)
+-    assert returncode != 0
+-    assert "post-test digest differs" in stderr
++@pytest.mark.parametrize('stage', ['runtime', 'pip_check', 'production_isolation', 'critical_checks', 'in_image_tests', 'torch_provenance'])
++@pytest.mark.parametrize('reverse', [False, True])
++def test_validator_rejects_image_digest_inconsistency(production_evidence, evidence_record, run_evidence_validator, stage, reverse):
++    record = evidence_record(production_evidence, 'anomaly_service', stage)
++    record['image_digest'] = 'sha256:' + 'b' * 64
++    if reverse:
++        production_evidence.reverse()
++    assert_rejected(run_evidence_validator(production_evidence), f"image_digest mismatch in stage '{stage}'")
+ 
+ 
+-def test_validator_rejects_unverified_completion():
+-    """Test that validator rejects completion records with status != 'verified'."""
+-    jsonl = '{"service": "incident_service", "stage": "complete", "built_ref": "test", "built_digest": "sha256:' + 'a'*64 + '", "status": "failed"}\n'
+-    returncode, stdout, stderr = run_validator(jsonl)
+-    assert returncode != 0
+-    assert "completion status is not 'verified'" in stderr
++@pytest.mark.parametrize('reverse', [False, True])
++def test_validator_rejects_post_test_digest_mismatch(production_evidence, evidence_record, run_evidence_validator, reverse):
++    record = evidence_record(production_evidence, 'incident_service', 'in_image_tests')
++    record['production_image_digest_after_tests'] = 'sha256:' + 'b' * 64
++    if reverse:
++        production_evidence.reverse()
++    assert_rejected(run_evidence_validator(production_evidence), 'post-test digest differs')
+ 
+ 
+-def test_validator_rejects_missing_services():
+-    """Test that validator rejects when required services are missing."""
+-    # Only provide incident_service, missing the other three
+-    jsonl = '{"service": "incident_service", "stage": "base", "base_ref": "test", "base_digest": "sha256:' + 'a'*64 + '"}\n'
+-    returncode, stdout, stderr = run_validator(jsonl)
+-    assert returncode != 0
+-    assert "Missing evidence for services" in stderr
++@pytest.mark.parametrize('reverse', [False, True])
++def test_validator_rejects_completion_digest_mismatch(production_evidence, evidence_record, run_evidence_validator, reverse):
++    record = evidence_record(production_evidence, 'payment_service', 'complete')
++    record['built_digest'] = 'sha256:' + 'b' * 64
++    if reverse:
++        production_evidence.reverse()
++    assert_rejected(run_evidence_validator(production_evidence), "built_digest mismatch in stage 'complete'")
+ 
+ 
+-def test_validator_rejects_missing_stages():
+-    """Test that validator rejects when required stages are missing for a service."""
+-    # Provide all 4 services but only base stage for incident_service
+-    # Need to provide minimal required fields for each stage
+-    jsonl = (
+-        '{"service": "incident_service", "stage": "base", "base_ref": "test", "base_digest": "sha256:' + 'a'*64 + '"}\n'
+-        '{"service": "anomaly_service", "stage": "base", "base_ref": "test", "base_digest": "sha256:' + 'a'*64 + '"}\n'
+-        '{"service": "payment_service", "stage": "base", "base_ref": "test", "base_digest": "sha256:' + 'a'*64 + '"}\n'
+-        '{"service": "base_service", "stage": "base", "base_ref": "test", "base_digest": "sha256:' + 'a'*64 + '"}\n'
+-    )
+-    returncode, stdout, stderr = run_validator(jsonl)
+-    assert returncode != 0
+-    assert "missing stages" in stderr
++def test_validator_rejects_unverified_completion(production_evidence, evidence_record, run_evidence_validator):
++    evidence_record(production_evidence, 'incident_service', 'complete')['status'] = 'failed'
++    assert_rejected(run_evidence_validator(production_evidence), "completion status is not 'verified'")
+ 
+ 
+-def test_validator_rejects_anomaly_missing_torch_provenance():
+-    """Test that validator requires torch_provenance stage for anomaly_service."""
+-    # Provide all 4 services with all required stages, but omit torch_provenance for anomaly_service
+-    built_digest = 'sha256:' + 'a'*64
+-    
+-    # Create a helper function to generate records for a service
+-    def make_service_records(service, include_torch_provenance=False):
+-        records = [
+-            f'{{"service": "{service}", "stage": "base", "base_ref": "test", "base_digest": "{built_digest}"}}\n',
+-            f'{{"service": "{service}", "stage": "built", "built_ref": "test", "built_digest": "{built_digest}", "built_platform": "linux/amd64"}}\n',
+-            f'{{"service": "{service}", "stage": "runtime", "image_digest": "{built_digest}", "python_version": "3.15.3", "runtime_verification": "{{}}"}}\n',
+-            f'{{"service": "{service}", "stage": "pip_check", "image_digest": "{built_digest}", "pip_check": "ok"}}\n',
+-            f'{{"service": "{service}", "stage": "production_isolation", "image_digest": "{built_digest}", "isolation_report": "{{}}"}}\n',
+-            f'{{"service": "{service}", "stage": "critical_checks", "image_digest": "{built_digest}", "critical_check": "{{}}"}}\n',
+-            f'{{"service": "{service}", "stage": "in_image_tests", "image_digest": "{built_digest}", "test_requirements": "test.txt", "test_command": "pytest", "test_summary": "1 passed", "production_image_digest_after_tests": "{built_digest}"}}\n',
+-            f'{{"service": "{service}", "stage": "complete", "built_ref": "test", "built_digest": "{built_digest}", "status": "verified"}}\n',
+-        ]
+-        if include_torch_provenance:
+-            records.append(f'{{"service": "{service}", "stage": "torch_provenance", "image_digest": "{built_digest}", "provenance": "{{}}"}}\n')
+-        return ''.join(records)
+-    
+-    jsonl = (
+-        make_service_records('incident_service', include_torch_provenance=False) +
+-        make_service_records('anomaly_service', include_torch_provenance=False) +  # Missing torch_provenance
+-        make_service_records('payment_service', include_torch_provenance=False) +
+-        make_service_records('base_service', include_torch_provenance=False)
+-    )
+-    
+-    returncode, stdout, stderr = run_validator(jsonl)
+-    assert returncode != 0
+-    assert "torch_provenance" in stderr
++def test_validator_rejects_missing_services(production_evidence, run_evidence_validator):
++    records = [record for record in production_evidence if record['service'] == 'incident_service']
++    assert_rejected(run_evidence_validator(records), 'Missing evidence for services')
++
++
++def test_validator_rejects_missing_stages(production_evidence, run_evidence_validator):
++    records = [record for record in production_evidence if not (record['service'] == 'incident_service' and record['stage'] == 'runtime')]
++    assert_rejected(run_evidence_validator(records), 'missing stages')
++
++
++def test_validator_rejects_anomaly_missing_torch_provenance(production_evidence, run_evidence_validator):
++    records = [record for record in production_evidence if record['stage'] != 'torch_provenance']
++    assert_rejected(run_evidence_validator(records), 'torch_provenance')
++
++
++@pytest.mark.parametrize('field', ['service', 'python_version', 'python_full_version', 'sys_version_info', 'implementation', 'executable', 'platform'])
++def test_validator_rejects_missing_runtime_nested_fields(production_evidence, evidence_record, run_evidence_validator, field):
++    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
++    del runtime['runtime_verification'][field]
++    assert_rejected(run_evidence_validator(production_evidence), f'runtime_verification.{field}')
++
++
++@pytest.mark.parametrize('value', [None, '', 'not an object', '[]', [], True, 42, {}])
++def test_validator_rejects_wrong_runtime_object_types(production_evidence, evidence_record, run_evidence_validator, value):
++    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
++    runtime['runtime_verification'] = value
++    result = run_evidence_validator(production_evidence)
++    assert_rejected(result, 'runtime_verification')
++    if value != {}:
++        assert 'must be an object' in result.stderr
++
++
++@pytest.mark.parametrize(('field', 'value'), [
++    ('service', []), ('python_version', 3153), ('python_full_version', []),
++    ('sys_version_info', '3.15.3'), ('sys_version_info', [3, 15, True]),
++    ('implementation', {}), ('executable', 1), ('platform', []),
++])
++def test_validator_rejects_wrong_runtime_nested_field_types(production_evidence, evidence_record, run_evidence_validator, field, value):
++    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
++    runtime['runtime_verification'][field] = value
++    assert_rejected(run_evidence_validator(production_evidence), f'runtime_verification.{field}')
++
++
++@pytest.mark.parametrize('expected', [None, 3153, '3.15.2', '3.14.11'])
++def test_validator_rejects_missing_or_mismatched_expected_python(production_evidence, evidence_record, run_evidence_validator, expected):
++    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
++    if expected is None:
++        del runtime['expected_python']
++    else:
++        runtime['expected_python'] = expected
++    result = run_evidence_validator(production_evidence)
++    assert_rejected(result, 'expected_python')
++    if isinstance(expected, str):
++        assert 'runtime version mismatch' in result.stderr
++
++
++def test_validator_compares_nested_python_version_not_top_level(production_evidence, evidence_record, run_evidence_validator):
++    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
++    runtime['runtime_verification']['python_version'] = '3.15.2'
++    runtime['python_version'] = '3.15.3'
++    result = run_evidence_validator(production_evidence)
++    assert_rejected(result, 'runtime_verification.python_version 3.15.2 does not match expected_python 3.15.3')
++
++
++def test_validator_rejects_inconsistent_runtime_version_info(production_evidence, evidence_record, run_evidence_validator):
++    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
++    runtime['runtime_verification']['sys_version_info'] = [3, 15, 2]
++    assert_rejected(run_evidence_validator(production_evidence), 'sys_version_info')
++
++
++@pytest.mark.parametrize(('stage', 'field'), [
++    ('production_isolation', 'isolation_report'), ('critical_checks', 'critical_check'), ('torch_provenance', 'provenance'),
++])
++@pytest.mark.parametrize('value', [None, 'object', [], True, {}])
++def test_validator_rejects_wrong_nested_object_types(production_evidence, evidence_record, run_evidence_validator, stage, field, value):
++    evidence_record(production_evidence, 'anomaly_service', stage)[field] = value
++    result = run_evidence_validator(production_evidence)
++    assert_rejected(result, field)
++    if value != {}:
++        assert 'must be an object' in result.stderr
++
++
++@pytest.mark.parametrize(('stage', 'field', 'nested', 'value'), [
++    ('production_isolation', 'isolation_report', 'checked_absent', []),
++    ('production_isolation', 'isolation_report', 'unexpected_present', ['pytest']),
++    ('critical_checks', 'critical_check', 'critical_deps', {}),
++    ('critical_checks', 'critical_check', 'route_count', True),
++    ('critical_checks', 'critical_check', 'model_output_shape', [True, 2]),
++    ('critical_checks', 'critical_check', 'torch_cuda_is_available', True),
++    ('torch_provenance', 'provenance', 'platform_tag', 'manylinux_2_28_aarch64'),
++    ('torch_provenance', 'provenance', 'sha256', 'a' * 63),
++])
++def test_validator_rejects_meaningless_nested_evidence(production_evidence, evidence_record, run_evidence_validator, stage, field, nested, value):
++    evidence_record(production_evidence, 'anomaly_service', stage)[field][nested] = value
++    assert_rejected(run_evidence_validator(production_evidence), f'{field}.{nested}')
++
++
++@pytest.mark.parametrize('field', ['package', 'version', 'python_tag', 'platform_tag', 'wheel_name', 'wheel_url', 'sha256', 'verification_status'])
++def test_validator_rejects_missing_provenance_fields(production_evidence, evidence_record, run_evidence_validator, field):
++    del evidence_record(production_evidence, 'anomaly_service', 'torch_provenance')['provenance'][field]
++    assert_rejected(run_evidence_validator(production_evidence), f'provenance.{field}')
++
++
++@pytest.mark.parametrize('reverse', [False, True])
++@pytest.mark.parametrize('field', ['base_ref', 'base_digest'])
++def test_validator_rejects_base_reference_digest_mismatch(production_evidence, evidence_record, run_evidence_validator, reverse, field):
++    record = evidence_record(production_evidence, 'incident_service', 'base')
++    different = 'sha256:' + 'b' * 64
++    if field == 'base_ref':
++        record[field] = record[field].split('@', 1)[0] + '@' + different
++    else:
++        record[field] = different
++    if reverse:
++        production_evidence.reverse()
++    assert_rejected(run_evidence_validator(production_evidence), 'base_ref digest does not match base_digest')
++
++
++@pytest.mark.parametrize(('stage', 'field', 'value'), [
++    ('base', 'base_ref', []), ('base', 'base_digest', 1), ('built', 'built_platform', []),
++    ('pip_check', 'pip_check', {}), ('in_image_tests', 'test_command', []),
++    ('in_image_tests', 'test_summary', 1), ('complete', 'status', True),
++])
++def test_validator_rejects_wrong_top_level_field_types(production_evidence, evidence_record, run_evidence_validator, stage, field, value):
++    evidence_record(production_evidence, 'incident_service', stage)[field] = value
++    assert_rejected(run_evidence_validator(production_evidence), field)
++
++
++def test_validator_rejects_wrong_built_platform(production_evidence, evidence_record, run_evidence_validator):
++    evidence_record(production_evidence, 'incident_service', 'built')['built_platform'] = 'linux/arm64'
++    assert_rejected(run_evidence_validator(production_evidence), 'built_platform must be linux/amd64')
++
++
++def test_validator_rejects_unhashable_service_and_stage(run_evidence_validator):
++    result = run_evidence_validator([{'service': [], 'stage': 'base'}, {'service': 'incident_service', 'stage': {}}])
++    assert_rejected(result, "'service' must be a string")
++    assert "'stage' must be a string" in result.stderr
++
++
++def test_validator_rejects_duplicate_records_in_complete_evidence(production_evidence, run_evidence_validator):
++    production_evidence.append(production_evidence[0].copy())
++    assert_rejected(run_evidence_validator(production_evidence), 'duplicate record')
++
++
++def test_validator_rejects_top_level_python_version_as_nested_substitute(production_evidence, evidence_record, run_evidence_validator):
++    runtime = evidence_record(production_evidence, 'incident_service', 'runtime')
++    runtime['python_version'] = runtime['runtime_verification'].pop('python_version')
++    assert_rejected(run_evidence_validator(production_evidence), 'runtime_verification.python_version')
++
++
++@pytest.mark.parametrize('reverse', [False, True])
++def test_validator_rejects_critical_runtime_version_mismatch(production_evidence, evidence_record, run_evidence_validator, reverse):
++    evidence_record(production_evidence, 'base_service', 'critical_checks')['critical_check']['python_version'] = '3.14.10'
++    if reverse:
++        production_evidence.reverse()
++    assert_rejected(run_evidence_validator(production_evidence), 'critical_checks.python_version mismatch')
++
++
++@pytest.mark.parametrize(('field', 'value'), [('package', []), ('wheel_url', True), ('sha256', 123)])
++def test_validator_rejects_wrong_provenance_field_types(production_evidence, evidence_record, run_evidence_validator, field, value):
++    evidence_record(production_evidence, 'anomaly_service', 'torch_provenance')['provenance'][field] = value
++    assert_rejected(run_evidence_validator(production_evidence), f'provenance.{field}')
++
++
++def test_validator_rejects_non_object_json_record(run_evidence_validator):
++    assert_rejected(run_evidence_validator([[]]), 'not a JSON object')
+diff --git a/tests/test_phase_0b_corrections.py b/tests/test_phase_0b_corrections.py
+index bc1969473da85f29f0006836068f5c3aa7e1a325..1085b3aad05a2021243d7a94f6f7735ec5b4accd 100644
+--- a/tests/test_phase_0b_corrections.py
++++ b/tests/test_phase_0b_corrections.py
+@@ -121,3 +121,18 @@ def test_jsonl_validation_script_exists():
+ 
+     # Must check for required fields
+     assert "service" in content and "stage" in content, "Must check required fields"
++
++
++def test_documented_run_151_digests_and_references_are_preserved(production_evidence, evidence_record):
++    """The confirmed evidence references and full 64-hex service digests stay intact."""
++    import re
++
++    content = (Path(__file__).parent.parent / "review-artifacts" / "phase-0.28.2-phase-0b-runtime-evidence.md").read_text()
++    for service in ('incident_service', 'anomaly_service', 'payment_service', 'base_service'):
++        section = re.search(rf'### [1-4]\. `{service}`\n(.*?)(?=\n### |\n## |\Z)', content, re.S).group(1)
++        digest = re.search(r'Built service image digest \(exact image ID tested by CI run #151\):\s+`(sha256:[a-f0-9]+)`', section).group(1)
++        assert len(digest.split(':', 1)[1]) == 64
++        assert digest == evidence_record(production_evidence, service, 'built')['built_digest']
++        assert '51813777176' in section
++        assert '160185251487' in section
++        assert '17859890712' in section
+diff --git a/tests/test_torch_provenance.py b/tests/test_torch_provenance.py
+index a55fdea84fd3cd9da9a67f91b65d846fd97d592d..96813cab838d4962dbae8ba7a9f77a04e8a64078 100644
+--- a/tests/test_torch_provenance.py
++++ b/tests/test_torch_provenance.py
+@@ -593,112 +593,27 @@ def test_provenance_rejects_non_hex_sha256():
+         Path(output_file).unlink(missing_ok=True)
+ 
+ 
+-def test_ci_validation_with_valid_json():
+-    """Test that the CI validation logic correctly processes valid JSON."""
+-    import os
+-
+-    # Valid provenance JSON
+-    valid_provenance = json.dumps({
+-        'package': 'torch',
+-        'version': '2.16.0+cpu',
+-        'python_tag': 'cp315',
+-        'platform_tag': 'manylinux_2_28_x86_64',
+-        'wheel_name': 'torch-2.16.0+cpu-cp315-cp315-manylinux_2_28_x86_64.whl',
+-        'wheel_url': 'https://download-r2.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-manylinux_2_28_x86_64.whl',
+-        'sha256': 'a' * 64,
+-        'verification_status': 'verified'
+-    })
+-
+-    # Test the validation logic
+-    test_script = f"""
+-#!/usr/bin/env bash
+-set -euo pipefail
+-PROVENANCE_JSON='{valid_provenance}' python3 - << 'PYVALIDATE'
+-import json, sys, os, re
+-from urllib.parse import urlparse
+-
+-try:
+-    provenance_json = os.environ.get('PROVENANCE_JSON', '')
+-    if not provenance_json:
+-        print('missing PROVENANCE_JSON environment variable')
+-        sys.exit(1)
+-
+-    p = json.loads(provenance_json)
+-    required = ['package', 'version', 'python_tag', 'platform_tag', 'wheel_name', 'wheel_url', 'sha256', 'verification_status']
+-    missing = [k for k in required if k not in p]
+-    if missing:
+-        print(f'missing fields: {{missing}}')
+-        sys.exit(1)
+-
+-    if p['package'] != 'torch':
+-        print(f'unexpected package: {{p["package"]}}')
+-        sys.exit(1)
+-
+-    if p['version'] != '2.16.0+cpu':
+-        print(f'unexpected version: {{p["version"]}}')
+-        sys.exit(1)
+-
+-    if p['verification_status'] != 'verified':
+-        print(f'unverified status: {{p["verification_status"]}}')
+-        sys.exit(1)
+-
+-    wheel_url = p['wheel_url']
+-    parsed = urlparse(wheel_url)
+-    if parsed.scheme != 'https':
+-        print(f'non-HTTPS URL: {{wheel_url}}')
+-        sys.exit(1)
+-    if parsed.hostname not in ('download.pytorch.org', 'download-r2.pytorch.org'):
+-        print(f'unexpected origin host: {{parsed.hostname}}')
+-        sys.exit(1)
+-    if parsed.username or parsed.password:
+-        print(f'URL contains credentials')
+-        sys.exit(1)
+-    if parsed.port:
+-        print(f'URL contains non-standard port')
+-        sys.exit(1)
+-    if not parsed.path.startswith('/whl/cpu/'):
+-        print(f'URL path outside /whl/cpu/: {{parsed.path}}')
+-        sys.exit(1)
+-
+-    sha256 = p['sha256']
+-    if not re.match(r'^[a-f0-9]{{64}}$', sha256):
+-        print(f'invalid SHA-256: not 64 hex characters')
+-        sys.exit(1)
+-
+-    print('valid')
+-except Exception as e:
+-    print(f'validation error: {{e}}')
+-    sys.exit(1)
+-PYVALIDATE
+-"""
+-
+-    result = subprocess.run(['bash', '-c', test_script], capture_output=True, text=True)
+-    assert result.returncode == 0, f"Validation failed: {result.stderr}"
++def test_ci_validation_with_valid_json(production_evidence, evidence_record, run_ci_provenance):
++    """Exercise the actual CI heredoc with the production-shaped provenance object."""
++    provenance = evidence_record(production_evidence, 'anomaly_service', 'torch_provenance')['provenance']
++    result = run_ci_provenance(provenance)
++    assert result.returncode == 0, result.stdout + result.stderr
+     assert result.stdout.strip() == 'valid'
+ 
+ 
+-def test_ci_validation_rejects_malformed_json():
+-    """Test that the CI validation logic rejects malformed JSON."""
+-    malformed_json = '{"package": "torch", "version": "2.16.0+cpu"'  # Missing closing brace
+-
+-    test_script = f"""
+-#!/usr/bin/env bash
+-set -euo pipefail
+-PROVENANCE_JSON='{malformed_json}' python3 - << 'PYVALIDATE'
+-import json, sys, os
+-try:
+-    provenance_json = os.environ.get('PROVENANCE_JSON', '')
+-    if not provenance_json:
+-        print('missing PROVENANCE_JSON environment variable')
+-        sys.exit(1)
+-    p = json.loads(provenance_json)
+-    print('valid')
+-except Exception as e:
+-    print(f'validation error: {{e}}')
+-    sys.exit(1)
+-PYVALIDATE
+-"""
+-
+-    result = subprocess.run(['bash', '-c', test_script], capture_output=True, text=True)
+-    assert result.returncode != 0, "Should reject malformed JSON"
+-    assert "validation error" in result.stdout or "validation error" in result.stderr
++def test_ci_validation_rejects_malformed_json(run_ci_provenance):
++    """The actual CI heredoc rejects malformed JSON instead of a copied validator."""
++    result = run_ci_provenance('{"package": "torch", "version": "2.16.0+cpu"')
++    assert result.returncode != 0
++    assert 'validation error' in result.stdout + result.stderr
++
++
++def test_ci_validation_rejects_aarch64_provenance(production_evidence, evidence_record, run_ci_provenance):
++    provenance = evidence_record(production_evidence, 'anomaly_service', 'torch_provenance')['provenance']
++    provenance['platform_tag'] = 'manylinux_2_28_aarch64'
++    provenance['wheel_name'] = provenance['wheel_name'].replace('x86_64', 'aarch64')
++    provenance['wheel_url'] = provenance['wheel_url'].replace('x86_64', 'aarch64')
++    result = run_ci_provenance(provenance)
++    assert result.returncode != 0
++    assert 'platform tag' in result.stdout + result.stderr
++    assert 'linux/amd64' in result.stdout + result.stderr
+diff --git a/tests/test_torch_provenance_negative.py b/tests/test_torch_provenance_negative.py
+index 68540717e1076271e22d2750dad0e934229e084d..57f812683175a0deb4e8fad42c66663068af0888 100644
+--- a/tests/test_torch_provenance_negative.py
++++ b/tests/test_torch_provenance_negative.py
+@@ -138,6 +138,24 @@ def test_provenance_rejects_non_manylinux_platform():
+     assert "Unexpected platform tag" in stderr
+ 
+ 
++def test_provenance_rejects_aarch64_wheel_for_amd64_target():
++    """A manylinux ARM wheel must not be accepted for the linux/amd64 image."""
++    report = {
++        "install": [{
++            "metadata": {"name": "torch", "version": "2.16.0+cpu"},
++            "download_info": {
++                "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu-cp315-cp315-manylinux_2_28_aarch64.whl",
++                "archive_info": {"hash": "sha256=" + "a"*64}
++            }
++        }]
++    }
++    returncode, stdout, stderr = run_provenance_check(report)
++    assert returncode != 0
++    assert "Unexpected platform tag" in stderr
++    assert "manylinux_2_28_aarch64" in stderr
++    assert "linux/amd64" in stderr
++
++
+ def test_provenance_rejects_url_path_mismatch():
+     """Test that provenance verification rejects URL path that doesn't match filename."""
+     report = {
