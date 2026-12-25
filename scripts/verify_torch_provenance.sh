@@ -103,6 +103,9 @@ provenance = {
 with open(output_file, 'w') as f:
     json.dump(provenance, f, indent=2)
 
+print(f"DEBUG: Successfully parsed report for {wheel_name}", file=sys.stderr)
+print(f"DEBUG: URL: {url}", file=sys.stderr)
+print(f"DEBUG: SHA256: {actual_sha}", file=sys.stderr)
 print(f"PyTorch provenance verified and saved to {output_file}")
 print(f"  Wheel: {wheel_name}")
 print(f"  SHA-256: {actual_sha}")

@@ -377,9 +377,13 @@ run_image_tests() {
 
 torch_provenance_check() {
   local service="$1" image_digest="$2"
+  echo "=== DEBUG: Extracting torch provenance from $service image $image_digest ===" >&2
   local provenance
-  provenance="$(docker run --rm -i --platform "$PLATFORM" --entrypoint cat "$image_digest" /app/torch_provenance.json)"
-  [ -n "$provenance" ] || fail "$service: torch provenance record not found in image"
+  provenance="$(docker run --rm -i --platform "$PLATFORM" --entrypoint cat "$image_digest" /app/torch_provenance.json 2>&1)"
+  local docker_exit=$?
+  echo "=== DEBUG: docker exit code: $docker_exit ===" >&2
+  echo "=== DEBUG: provenance output length: ${#provenance} ===" >&2
+  [ -n "$provenance" ] || fail "$service: torch provenance record not found in image (docker exit: $docker_exit)"
 
   # Validate provenance record structure
   local validation
