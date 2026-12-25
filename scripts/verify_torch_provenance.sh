@@ -65,12 +65,38 @@ if not hash_info.startswith('sha256='):
 
 actual_sha = hash_info[7:]  # Remove "sha256=" prefix
 
+# Validate SHA-256 is exactly 64 hexadecimal characters
+if not re.match(r'^[a-f0-9]{64}$', actual_sha):
+    print(f"ERROR: Invalid SHA-256 hash: {actual_sha}", file=sys.stderr)
+    sys.exit(1)
+
 # Extract wheel filename from URL
 wheel_name = url.split('/')[-1].split('?')[0]
 
-# Verify origin: must be from official PyTorch index
-if not re.match(r'^https://download\.pytorch\.org/whl/cpu/', url):
-    print(f"ERROR: Unexpected wheel origin: {url}", file=sys.stderr)
+# Verify origin: must be from official PyTorch CPU index
+# Accept only these exact HTTPS hosts with /whl/cpu/ path:
+# - download.pytorch.org
+# - download-r2.pytorch.org
+from urllib.parse import urlparse
+try:
+    parsed = urlparse(url)
+    if parsed.scheme != 'https':
+        print(f"ERROR: Non-HTTPS URL: {url}", file=sys.stderr)
+        sys.exit(1)
+    if parsed.hostname not in ('download.pytorch.org', 'download-r2.pytorch.org'):
+        print(f"ERROR: Unexpected wheel origin host: {parsed.hostname}", file=sys.stderr)
+        sys.exit(1)
+    if parsed.username or parsed.password:
+        print(f"ERROR: URL contains credentials: {url}", file=sys.stderr)
+        sys.exit(1)
+    if parsed.port:
+        print(f"ERROR: URL contains non-standard port: {url}", file=sys.stderr)
+        sys.exit(1)
+    if not parsed.path.startswith('/whl/cpu/'):
+        print(f"ERROR: URL path outside /whl/cpu/: {parsed.path}", file=sys.stderr)
+        sys.exit(1)
+except Exception as e:
+    print(f"ERROR: Failed to parse URL: {e}", file=sys.stderr)
     sys.exit(1)
 
 # Extract Python and platform tags from wheel filename

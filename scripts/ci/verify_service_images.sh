@@ -377,40 +377,66 @@ run_image_tests() {
 
 torch_provenance_check() {
   local service="$1" image_digest="$2"
-  echo "=== DEBUG: Extracting torch provenance from $service image $image_digest ===" >&2
   local provenance
   provenance="$(docker run --rm -i --platform "$PLATFORM" --entrypoint cat "$image_digest" /app/torch_provenance.json 2>&1)"
-  local docker_exit=$?
-  echo "=== DEBUG: docker exit code: $docker_exit ===" >&2
-  echo "=== DEBUG: provenance output length: ${#provenance} ===" >&2
-  [ -n "$provenance" ] || fail "$service: torch provenance record not found in image (docker exit: $docker_exit)"
+  [ -n "$provenance" ] || fail "$service: torch provenance record not found in image"
 
-  # Validate provenance record structure
+  # Validate provenance record structure using environment variable to pass JSON
   local validation
-  validation="$(echo "$provenance" | python3 - << 'PYVALIDATE'
-import json, sys
+  validation="$(PROVENANCE_JSON="$provenance" python3 - << 'PYVALIDATE'
+import json, sys, os, re
+from urllib.parse import urlparse
+
 try:
-    p = json.load(sys.stdin)
+    provenance_json = os.environ.get('PROVENANCE_JSON', '')
+    if not provenance_json:
+        print('missing PROVENANCE_JSON environment variable')
+        sys.exit(1)
+
+    p = json.loads(provenance_json)
     required = ['package', 'version', 'python_tag', 'platform_tag', 'wheel_name', 'wheel_url', 'sha256', 'verification_status']
     missing = [k for k in required if k not in p]
     if missing:
         print(f'missing fields: {missing}')
         sys.exit(1)
+
     if p['package'] != 'torch':
         print(f'unexpected package: {p["package"]}')
         sys.exit(1)
+
     if p['version'] != '2.16.0+cpu':
         print(f'unexpected version: {p["version"]}')
         sys.exit(1)
+
     if p['verification_status'] != 'verified':
         print(f'unverified status: {p["verification_status"]}')
         sys.exit(1)
-    if not p['wheel_url'].startswith('https://download.pytorch.org/whl/cpu/'):
-        print(f'unexpected origin: {p["wheel_url"]}')
+
+    # Validate URL origin (accept only download.pytorch.org or download-r2.pytorch.org with /whl/cpu/ path)
+    wheel_url = p['wheel_url']
+    parsed = urlparse(wheel_url)
+    if parsed.scheme != 'https':
+        print(f'non-HTTPS URL: {wheel_url}')
         sys.exit(1)
-    if len(p['sha256']) != 64:
-        print(f'invalid sha256 length: {len(p["sha256"])}')
+    if parsed.hostname not in ('download.pytorch.org', 'download-r2.pytorch.org'):
+        print(f'unexpected origin host: {parsed.hostname}')
         sys.exit(1)
+    if parsed.username or parsed.password:
+        print(f'URL contains credentials')
+        sys.exit(1)
+    if parsed.port:
+        print(f'URL contains non-standard port')
+        sys.exit(1)
+    if not parsed.path.startswith('/whl/cpu/'):
+        print(f'URL path outside /whl/cpu/: {parsed.path}')
+        sys.exit(1)
+
+    # Validate SHA-256 is exactly 64 hexadecimal characters
+    sha256 = p['sha256']
+    if not re.match(r'^[a-f0-9]{64}$', sha256):
+        print(f'invalid SHA-256: not 64 hex characters')
+        sys.exit(1)
+
     print('valid')
 except Exception as e:
     print(f'validation error: {e}')

@@ -1,12 +1,15 @@
 # Phase 0.28.2 Phase 0b Runtime Evidence
 
-**Status: PHASE 0B RUNTIME EVIDENCE COMPLETE.**
+**Status: PHASE 0B PROVENANCE GATE IN PROGRESS - AWAITING GREEN CI**
 
 CI run history:
-- Original evidence-generating CI run: `51794934336` on implementation commit `6eac99fe0626759f353cd8e6e77bd142ff739ae5`
-- Successful verification CI run: `51795688589` on commit `e79777aed0913b68903c2b3b8692f66b692a76d8`
-- Failed verification CI run: `51802175347` on commit `8acca0e3fc7a5e1f33b6097592b9a5bbb78b95d1` (false-positive test failures, corrected in follow-up)
-- Successful correction CI run: `51804600165` on commit `da5162dd320c9bf1b74f3a01cf3ca62cdc3f9cca` (test fixes and JSONL serialization corrections)
+- Original evidence-generating CI run: `51794934336` on implementation commit `6eac99fe0626759f353cd8e6e77bd142ff739ae5` (PASS)
+- Successful verification CI run: `51795688589` on commit `e79777aed0913b68903c2b3b8692f66b692a76d8` (PASS)
+- Failed verification CI run: `51802175347` on commit `8acca0e3fc7a5e1f33b6097592b9a5bbb78b95d1` (FAIL - false-positive test failures)
+- Successful correction CI run: `51804600165` on commit `da5162dd320c9bf1b74f3a01cf3ca62cdc3f9cca` (PASS - test fixes and JSONL serialization corrections)
+- Failed provenance gate run #147: `51806591609` on commit `c39e23c0a65ba8684d678b0b4832280ad3401dab` (FAIL - build-containers job failed, provenance origin validation rejected download-r2.pytorch.org)
+- Failed provenance gate run #148: `51807353156` on commit `170f0ac7dc3f9727cab2fe2a257ba8b2355d7c06` (FAIL - build-containers job failed, heredoc/pipe input conflict in torch_provenance_check)
+- Failed provenance gate run #149: `51808127089` on commit `b490644aa7d8e041e4b0f5f0b034726a453d55a5` (FAIL - build-containers job failed, same defects as #147 and #148)
 
 All
 four built service-image records below are populated from the actual CI run
