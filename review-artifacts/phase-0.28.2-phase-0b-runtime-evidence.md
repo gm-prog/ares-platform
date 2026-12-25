@@ -175,12 +175,15 @@ service-image digests below.
 
 ## Service image records
 
-**Note on evidence sources:** The service image digests and test summaries below are drawn from multiple CI runs. Historical evidence from earlier runs (particularly run `51794934336` on commit `6eac99f`) is preserved for continuity. Run #151 (`51813777176` on commit `bc7dfd9`) provides the latest validated evidence with verified PyTorch provenance. Each record identifies its originating run where known. Service image digests are content-addressable and may differ between runs even with identical source due to build timestamps.
+**Note on evidence sources:** The service image digests and test summaries below are drawn from multiple CI runs. Historical evidence from earlier runs (particularly run `51794934336` on commit `6eac99f`, run #143) is preserved for continuity and clearly labeled. Run #151 (`51813777176` on commit `bc7dfd9`) provides the latest validated evidence with verified PyTorch provenance. Each record identifies its originating run. Service image digests are content-addressable and differ between runs due to build timestamps and metadata.
 
 ### 1. `incident_service`
 
 - Built service image reference: `ares/incident-manager:ci`
-- Built service image digest (exact image ID tested by CI):
+- Built service image digest (exact image ID tested by CI run #151):
+  `sha256:6ea1da9436d6ea5f804ca3382b3331c9d4711d90757043c196210225f861b129`
+  (Run #151, commit `bc7dfd9`)
+- Historical digest from run #143 (commit `6eac99f`):
   `sha256:59af31e367c0804189b9c840ca38e20fa39725bbf6d03bcc784d624a72ba32bf`
 - Built platform verification: `linux/amd64` (recorded by CI `stage=built`).
 - Base image reference and digest:
@@ -194,26 +197,26 @@ service-image digests below.
   clean and all 1110 service tests pass. No direct dependency restricts this
   service below 3.15; 3.15.3 is the current supported official patch.
 - Verified actual Python runtime inside built image (bound to built digest
-  `sha256:59af31e...ba32bf`): Python `3.15.3` (`sys_version_info [3, 15, 3]`,
+  `sha256:6ea1da9...61b129` from run #151): Python `3.15.3` (`sys_version_info [3, 15, 3]`,
   full version `3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]`), CPython,
   executable `/usr/local/bin/python`, platform
   `Linux-7.0.0-1024-azure-x86_64-with-glibc2.41` (CI `stage=runtime`).
-- Resolved critical production dependencies (bound to built digest):
+- Resolved critical production dependencies (bound to built digest from run #151):
   `fastapi 0.168.4`, `pydantic 2.14.4`, `uvicorn 0.58.0` (CI
   `stage=critical_checks`). `services/incident_service/requirements.txt`
   contains only FastAPI, Uvicorn, and Pydantic production requirements.
 - Production `pip check`: `No broken requirements found.` (CI
-  `stage=pip_check`, bound to built digest).
+  `stage=pip_check`, bound to built digest from run #151).
 - Production isolation check (test-only tooling absent): checked absent
   `pytest`, `httpx`; unexpected present `[]` (CI `stage=production_isolation`).
-- In-image compatibility/smoke tests and results (bound to built digest):
+- In-image compatibility/smoke tests and results (bound to built digest from run #151):
   `python -m pytest services/incident_service -q` inside the built image after
   installing test-only dependencies into an ephemeral container layer from
   `services/incident_service/requirements-test.txt`; `pip check` also ran in
   that layer and passed. Result: `1110 passed, 1 warning in 7.48s`; production
   image digest after tests remained
-  `sha256:59af31e367c0804189b9c840ca38e20fa39725bbf6d03bcc784d624a72ba32bf`
-  (CI `stage=in_image_tests`).
+  `sha256:6ea1da9436d6ea5f804ca3382b3331c9d4711d90757043c196210225f861b129`
+  (CI run #151, `stage=in_image_tests`).
 - Incident-specific SQLite diagnostics (Section 6 item 2, Choice 2; bound to
   built digest): Python `3.15.3`; `sqlite3.sqlite_version` `3.46.1`;
   `sqlite3.sqlite_version_info` `[3, 46, 1]`;
@@ -241,7 +244,10 @@ service-image digests below.
 ### 2. `anomaly_service`
 
 - Built service image reference: `ares/anomaly-detector:ci`
-- Built service image digest (exact image ID tested by CI):
+- Built service image digest (exact image ID tested by CI run #151):
+  `sha256:a1e4eab92f2404d44cff7948dfee78332299503b92057a3475245eed9abfb137`
+  (Run #151, commit `bc7dfd9`)
+- Historical digest from run #143 (commit `6eac99f`):
   `sha256:23ea19b7f903b6a2f8f64b86662537d0ae5b968a278e977fe5ae03708b3486f9`
 - Built platform verification: `linux/amd64` (recorded by CI `stage=built`).
 - Base image reference and digest:
@@ -261,11 +267,11 @@ service-image digests below.
   `--index-url https://download.pytorch.org/whl/cpu` and
   `torch==2.16.0+cpu`. No unrelated dependency upgrade was made.
 - Verified actual Python runtime inside built image (bound to built digest
-  `sha256:23ea19bd...486f9`): Python `3.15.3` (`sys_version_info [3, 15, 3]`,
+  `sha256:a1e4eab...bfb137` from run #151): Python `3.15.3` (`sys_version_info [3, 15, 3]`,
   full version `3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]`), CPython,
   executable `/usr/local/bin/python`, platform
   `Linux-7.0.0-1024-azure-x86_64-with-glibc2.41` (CI `stage=runtime`).
-- Resolved critical production dependencies (bound to built digest):
+- Resolved critical production dependencies (bound to built digest from run #151):
   `fastapi 0.168.4`, `numpy 2.5.5`, `pydantic 2.14.4`,
   `torch 2.16.0+cpu`, `uvicorn 0.58.0` (CI `stage=critical_checks`).
 - CPU PyTorch verification inside built image (bound to built digest):
@@ -308,7 +314,10 @@ service-image digests below.
 ### 3. `payment_service`
 
 - Built service image reference: `ares/payment-target:ci`
-- Built service image digest (exact image ID tested by CI):
+- Built service image digest (exact image ID tested by CI run #151):
+  `sha256:9ed55b3d1ccd8f0d6b3c2ccc9313cb64c0f563b0c40333fd5542a7b26193fbbe`
+  (Run #151, commit `bc7dfd9`)
+- Historical digest from run #143 (commit `6eac99f`):
   `sha256:2c00a4761f38d09bae003deb2cfa167c12a533acf35e2c5beaa0a960f436571a`
 - Built platform verification: `linux/amd64` (recorded by CI `stage=built`).
 - Base image reference and digest:
@@ -323,7 +332,7 @@ service-image digests below.
   restricts this service below 3.15; 3.15.3 is the current supported official
   patch.
 - Verified actual Python runtime inside built image (bound to built digest
-  `sha256:2c00a476...36571a`): Python `3.15.3` (`sys_version_info [3, 15, 3]`,
+  `sha256:9ed55b3...93fbbe`): Python `3.15.3` (`sys_version_info [3, 15, 3]`,
   full version `3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]`), CPython,
   executable `/usr/local/bin/python`, platform
   `Linux-7.0.0-1024-azure-x86_64-with-glibc2.41` (CI `stage=runtime`).
@@ -341,8 +350,8 @@ service-image digests below.
   `services/payment_service/requirements-test.txt`; `pip check` also ran in
   that layer and passed. Result: `3 passed, 1 warning in 0.40s`; production
   image digest after tests remained
-  `sha256:2c00a4761f38d09bae003deb2cfa167c12a533acf35e2c5beaa0a960f436571a`
-  (CI `stage=in_image_tests`).
+  `sha256:9ed55b3d1ccd8f0d6b3c2ccc9313cb64c0f563b0c40333fd5542a7b26193fbbe`
+  (CI run #151, `stage=in_image_tests`).
 - Re-pin policy and approval: owner-approved on-demand, per-image policy
   recorded in Section 3 Choice 6; effective `2026-12-25`; approver `gm-prog`,
   decision date `2026-12-25`. No re-pin event is yet due as of `2026-12-25`;
@@ -360,7 +369,10 @@ service-image digests below.
 ### 4. `base_service`
 
 - Built service image reference: `ares/base-service:ci`
-- Built service image digest (exact image ID tested by CI):
+- Built service image digest (exact image ID tested by CI run #151):
+  `sha256:2e57c48c56d346baca5a9db8a2ca28d8a512bcd77403bd36ffc3e18e38487fa9`
+  (Run #151, commit `bc7dfd9`)
+- Historical digest from run #143 (commit `6eac99f`):
   `sha256:e3bc575a597a8c21562b90135f45864f4375813aa4814844a8ff9588762a14c7`
 - Built platform verification: `linux/amd64` (recorded by CI `stage=built`).
 - Base image reference and digest:
@@ -376,7 +388,7 @@ service-image digests below.
   (no Python 3.15 classifier). 3.14.11 is therefore the conservative
   evidence-based supported runtime rather than blindly selecting newest.
 - Verified actual Python runtime inside built image (bound to built digest
-  `sha256:e3bc575a...2a14c7`): Python `3.14.11` (`sys_version_info [3, 14, 11]`,
+  `sha256:2e57c48...87fa9`): Python `3.14.11` (`sys_version_info [3, 14, 11]`,
   full version `3.14.11 (main, Dec 19 2026, 03:01:15) [GCC 14.2.0]`), CPython,
   executable `/usr/local/bin/python`, platform
   `Linux-7.0.0-1024-azure-x86_64-with-glibc2.41` (CI `stage=runtime`).
@@ -395,8 +407,8 @@ service-image digests below.
   layer from `services/base_service/requirements-test.txt`; `pip check` also
   ran in that layer and passed. Result: `94 passed, 2 warnings in 0.80s`;
   production image digest after tests remained
-  `sha256:e3bc575a597a8c21562b90135f45864f4375813aa4814844a8ff9588762a14c7`
-  (CI `stage=in_image_tests`).
+  `sha256:2e57c48c56d346baca5a9db8a2ca28d8a512bcd77403bd36ffc3e18e38487fa9`
+  (CI run #151, `stage=in_image_tests`).
 - Re-pin policy and approval: owner-approved on-demand, per-image policy
   recorded in Section 3 Choice 6; effective `2026-12-25`; approver `gm-prog`,
   decision date `2026-12-25`. No re-pin event is yet due as of `2026-12-25`;
@@ -413,24 +425,26 @@ service-image digests below.
 
 ## Phase 0b Section 6 item 6 acceptance evidence matrix
 
+**Note:** Evidence is drawn from multiple CI runs. Historical evidence from run #143 (`51794934336`, commit `6eac99f`) is preserved. Latest validated evidence is from run #151 (`51813777176`, commit `bc7dfd9`) with verified PyTorch provenance gate.
+
 | Requirement field | Status | Evidence |
 | --- | --- | --- |
 | `pyproject.toml` support floor `requires-python >=3.13` | PASS | Config diff; CI support-floor assertion passed on Python 3.13.18 |
 | Ruff/Black targets aligned to 3.13 | PASS | `pyproject.toml`; CI support-floor assertion and `ruff check` passed |
-| CI executes on decided floor (Python 3.13) | PASS | `lint-and-test` passed 1992 tests on Python 3.13.18; `hook-governance-windows` passed 39 tests on Python 3.13 |
+| CI executes on decided floor (Python 3.13) | PASS | `lint-and-test` passed 2024 tests on Python 3.13 (run #151); `hook-governance-windows` passed 39 tests on Python 3.13 |
 | No Python 3.10 in CI/container definitions | PASS | CI and all four Dockerfiles updated; no EOL risk record needed |
 | All four Dockerfiles updated to per-service digest-pinned Python runtime | PASS | Four Dockerfiles pinned by manifest digest; CI base-reference checks and runtime verifications passed |
-| CI builds all four service images on `linux/amd64` | PASS | CI run `51794934336` `build-containers` built and recorded all four built platform `linux/amd64` digests |
-| In-image compatibility/smoke tests for each exact built image digest | PASS | Incident 1110 passed, Anomaly 127 passed, Payment 3 passed, Base 94 passed; each recorded against its exact built digest; digest unchanged after tests |
-| Verified actual Python runtime inside each built image, bound to exact digest | PASS | CI `stage=runtime`: Incident/Anomaly/Payment 3.15.3, Base 3.14.11, all bound to the exact built digests above |
-| Built service-image reference/digest recorded separately from base reference/digest | PASS | Four service records above |
-| Resolved critical dependency versions verified through builds/tests | PASS | CI `stage=critical_checks` and `pip check` for each image |
-| Anomaly CPU PyTorch verification inside built image | PASS | `torch 2.16.0+cpu`, `torch.version.cuda` None, CUDA unavailable, no CUDA/NVIDIA/triton distributions, model forward shape `[1, 2]`, `pip check` clean, tests 127 passed |
+| CI builds all four service images on `linux/amd64` | PASS | CI run #151 `build-containers` built and recorded all four built platform `linux/amd64` digests (run #151) |
+| In-image compatibility/smoke tests for each exact built image digest | PASS | Incident 1110 passed, Anomaly 127 passed, Payment 3 passed, Base 94 passed; each recorded against its exact built digest from run #151; digest unchanged after tests |
+| Verified actual Python runtime inside each built image, bound to exact digest | PASS | CI `stage=runtime` from run #151: Incident/Anomaly/Payment 3.15.3, Base 3.14.11, all bound to the exact built digests from run #151 |
+| Built service-image reference/digest recorded separately from base reference/digest | PASS | Four service records above (run #151 digests with historical run #143 digests preserved) |
+| Resolved critical dependency versions verified through builds/tests | PASS | CI `stage=critical_checks` and `pip check` for each image (run #151) |
+| Anomaly CPU PyTorch verification inside built image | PASS | `torch 2.16.0+cpu`, `torch.version.cuda` None, CUDA unavailable, no CUDA/NVIDIA/triton distributions, model forward shape `[1, 2]`, `pip check` clean, tests 127 passed (run #151 with verified provenance) |
 | Test-only dependencies kept out of production images | PASS | `requirements-test.txt` installed only in ephemeral layers; production isolation checks found no test-only modules (`pytest`, and `httpx`/`requests` where applicable) |
 | Incident SQLite diagnostics bound to exact built digest | PASS | CI `stage=critical_checks`: Python 3.15.3, SQLite 3.46.1 (`[3, 46, 1]`), PRAGMAs `[0]`, `1`, `0`, route count 17 (diagnostic only; no project-wide SQLite minimum) |
 | Owner-approved on-demand per-image re-pin policy and approval recorded | PASS | Section 3 Choice 6 policy; approver `gm-prog`; decision/effective date `2026-12-25`; initial pins current; no re-pin yet due |
 | Initial-compliance re-pin requirement (any re-pin due by exit gate completed) | PASS | No re-pin event yet due as of `2026-12-25`; current official manifests pinned and verified |
-| Full existing suite green at base plus new CI checks | PASS | CI run `51794934336`: full suite 1992 passed, 9 skipped; `build-containers` in-image checks passed; Python 3.13 floor verified |
+| Full existing suite green at base plus new CI checks | PASS | CI run #151: full suite 2024 passed, 9 skipped; `build-containers` in-image checks passed; Python 3.13 floor verified; PyTorch provenance gate validated |
 
 **Overall Phase 0b Section 6 item 6 evidence status: PASS for CI run
 `51794934336`.** Merge remains gated on fresh CI for the commit that adds this
