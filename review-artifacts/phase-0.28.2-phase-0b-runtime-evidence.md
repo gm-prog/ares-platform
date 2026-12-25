@@ -1,6 +1,6 @@
 # Phase 0.28.2 Phase 0b Runtime Evidence
 
-**Status: HISTORICAL RUN #151 EVIDENCE CONFIRMED; CURRENT CORRECTION CI AND INDEPENDENT REVIEW PENDING**
+**Status: RUN #155 IMPLEMENTATION EVIDENCE VERIFIED; DOCUMENTATION-COMMIT CI AND INDEPENDENT REVIEW PENDING**
 
 CI run history:
 - Original evidence-generating CI run: `51794934336` on implementation commit `6eac99fe0626759f353cd8e6e77bd142ff739ae5` (PASS)
@@ -10,15 +10,33 @@ CI run history:
 - Failed provenance gate run #147: `51806591609` on commit `c39e23c0a65ba8684d678b0b4832280ad3401dab` (FAIL - build-containers job failed, provenance origin validation rejected download-r2.pytorch.org)
 - Failed provenance gate run #148: `51807353156` on commit `170f0ac7dc3f9727cab2fe2a257ba8b2355d7c06` (FAIL - build-containers job failed, heredoc/pipe input conflict in torch_provenance_check)
 - Failed provenance gate run #149: `51808127089` on commit `b490644aa7d8e041e4b0f5f0b034726a453d55a5` (FAIL - build-containers job failed, same defects as #147 and #148)
-- Successful provenance gate run #150: `51812927320` on commit `ca2c2505e4730d7f5c7aed7a7cfb0341a70e96fe` (PASS - all defects corrected, provenance verification passing)
-- **Confirmed evidence run #151**: `51813777176` on commit `bc7dfd953f4893f105e208c1fe1b2ff3f31259d6` (PASS - provenance gate validated; service records below are bound to this run)
+- Successful provenance gate run #150: `51812927320` on commit `ca2c2505e4730d7f5c7aed7a7cfb0341a70e96fe` (PASS - all defects corrected and provenance checks passing; see documented assurance limitation)
+- **Confirmed evidence run #151**: `51813777176` on commit `bc7dfd953f4893f105e208c1fe1b2ff3f31259d6` (PASS - provenance checks passed; service records below are bound to this run; see documented assurance limitation)
 - Successful documentation verification run #152: `51815255374` on commit `bca3000943f7cd46a1cf12154d9b287c0c532a0f` (PASS)
 - Successful documentation verification run #153: `51817592826` on commit `4c129b691cf805c6cd1333dcdcde59eb30166703` (PASS)
 - Failed assurance integration run #154: `51823073319` on commit `262fe1ff9f920d70c3579e52bba5d3f71e15de58` (FAIL - `build-containers` JSONL validator required a top-level `python_version`; the emitter correctly provides `expected_python` and nested `runtime_verification.python_version`)
+- **Latest verified implementation-evidence run #155**: `51844939600` on exact implementation commit `f8e0ded8eac1ffd86e2f15342d5bb9c5b73b84e2` (PASS - all three jobs passed; verified against live PR #22 and run evidence)
 
-All
-four built service-image records below are populated from the actual CI run
-output and its downloaded runtime-evidence artifact. This artifact records
+## Latest verified implementation evidence (run #155)
+
+Run #155 (`51844939600`, https://github.com/gm-prog/ares-platform/actions/runs/51844939600) tested the exact implementation commit `f8e0ded8eac1ffd86e2f15342d5bb9c5b73b84e2`, the verified PR #22 head at the time of evidence review. All three jobs passed:
+
+- `lint-and-test`: PASS on Python `3.13.18`; support-floor assertion and configured Ruff scope passed; full suite `2151 passed, 9 skipped, 2 warnings`.
+- `hook-governance-windows`: PASS on Python `3.13.17`; `39 passed`.
+- `build-containers`: PASS; all four service images built and checked. In-image tests passed: incident `1110`, anomaly `127`, payment `3`, base `94` (`1334` total). Runtime and dependency checks and JSONL validation passed; the artifact contains `33` records across the four services with required stages and fields.
+
+The run #155 evidence artifact is ID `17871102974`; verified ZIP SHA-256: `e94ee5516bb29e1adbb085fc8469a4ce1094264e45024959bfc6e4f53b363d3f`. Exact built service-image digests tested by run #155:
+
+- Incident: `sha256:1c1b777470acd676fc4b9876b73ead074d04bc2c6c54f4430da7d2292c94ebbc`
+- Anomaly: `sha256:899c1a87b543bd46b3aa9b2f450d7f71f5e4ef67de69ed8ceabb04da9c909eee`
+- Payment: `sha256:fd8d0797635dc3827a5e936257a4aef32584437d1b6df06806c8d928c4cb1c59`
+- Base: `sha256:ce3180aa96d5c5d3014ab450d529da98e384191cbc761321c83f19fa82c7f7d4`
+
+These results are implementation evidence for `f8e0ded8eac1ffd86e2f15342d5bb9c5b73b84e2`. They do not describe or test the later documentation-only correction commit. CI for that exact documentation commit and the independent review remain pending gates; run #155 does not establish formal Phase 0b acceptance.
+
+PyTorch provenance assurance limitation: the pip install-report SHA-256 field is format-checked, but the installed runtime binary is not independently hashed against a separately pinned trusted digest. This remains a documented assurance limitation.
+
+The four detailed service-image records below are historical run #151 evidence, populated from that CI run output and its downloaded runtime-evidence artifact. This artifact records
 Phase 0b runtime-support alignment under the implementation authorization in
 `review-artifacts/phase-0.28.2-implementation-authorization-proposal.md`
 (Section 2.1 item 1, Section 5 Phase 0b, Section 6 item 6). It covers Phase 0b
@@ -64,7 +82,7 @@ independent review has occurred and does not merge the implementation PR.
   - Artifact ID: `17859890712`
   - Artifact SHA-256: `260a0f1a243438422a81dbded528b0c2d5439080f19b4cabfd084634b610c999`
   - Valid JSONL records: `33` (all required service/stage combinations present)
-  - Contains verified PyTorch provenance record for anomaly_service
+  - Contains PyTorch provenance-check record for anomaly_service (see documented assurance limitation)
 - The CI script builds all four service images with `--pull --platform
   linux/amd64`, records each built image's exact image ID (`{{.Id}}`), checks
   the built platform, verifies the actual Python interpreter, `pip check`,
@@ -178,7 +196,7 @@ service-image digests below.
 
 ## Service image records
 
-**Note on evidence sources:** The service image digests and test summaries below are drawn from multiple CI runs. Historical evidence from earlier runs (particularly run `51794934336` on commit `6eac99f`, run #143) is preserved for continuity and clearly labeled. Run #151 (`51813777176` on commit `bc7dfd9`) provides the latest validated evidence with verified PyTorch provenance. Each record identifies its originating run. Service image digests are content-addressable and differ between runs due to build timestamps and metadata.
+**Note on evidence sources:** The service image digests and test summaries below are drawn from multiple CI runs. Historical evidence from earlier runs (particularly run `51794934336` on commit `6eac99f`, run #143) is preserved for continuity and clearly labeled. The service records in this subsection are historical run #151 evidence; the latest verified implementation evidence is summarized above for run #155. Each record identifies its originating run. Service image digests are content-addressable and differ between runs due to build timestamps and metadata.
 
 ### 1. `incident_service`
 
@@ -306,7 +324,7 @@ service-image digests below.
   wheel SHA-256 `c04dcb9e8ec0660a8f71424c22969d3ac023a5f0e216d085aef4d4f80f139b9c`;
   Python tag `cp315`; platform tag `manylinux_2_28_x86_64`; CUDA unavailable;
   no CUDA/NVIDIA/triton distributions present; model forward pass succeeded.
-  Provenance verified against official PyTorch CPU index during Docker build.
+  The Docker build checked the wheel against the official PyTorch CPU index; the installed runtime binary is not independently hashed against a separately pinned trusted digest.
 - Re-pin policy and approval: owner-approved on-demand, per-image policy
   recorded in Section 3 Choice 6; effective `2026-12-25`; approver `gm-prog`,
   decision date `2026-12-25`. No re-pin event is yet due as of `2026-12-25`;
@@ -440,7 +458,7 @@ service-image digests below.
 
 ## Phase 0b Section 6 item 6 acceptance evidence matrix
 
-**Note:** Evidence is drawn from multiple CI runs. Historical evidence from run #143 (`51794934336`, commit `6eac99f`) is preserved. Latest validated evidence is from run #151 (`51813777176`, commit `bc7dfd9`) with verified PyTorch provenance gate.
+**Note:** Evidence is drawn from multiple CI runs. Runs #151–#154 and run #143 remain historical records. The latest verified implementation evidence is run #155 (`51844939600`, commit `f8e0ded8eac1ffd86e2f15342d5bb9c5b73b84e2`), summarized above; the detailed matrix below retains its run #151 historical references.
 
 | Requirement field | Status | Evidence |
 | --- | --- | --- |
@@ -459,8 +477,6 @@ service-image digests below.
 | Incident SQLite diagnostics bound to exact built digest | PASS | CI `stage=critical_checks`: Python 3.15.3, SQLite 3.46.1 (`[3, 46, 1]`), PRAGMAs `[0]`, `1`, `0`, route count 17 (diagnostic only; no project-wide SQLite minimum) |
 | Owner-approved on-demand per-image re-pin policy and approval recorded | PASS | Section 3 Choice 6 policy; approver `gm-prog`; decision/effective date `2026-12-25`; initial pins current; no re-pin yet due |
 | Initial-compliance re-pin requirement (any re-pin due by exit gate completed) | PASS | No re-pin event yet due as of `2026-12-25`; current official manifests pinned and verified |
-| Full existing suite green at base plus new CI checks | PASS | CI run #151: full suite 2024 passed, 9 skipped; `build-containers` in-image checks passed; Python 3.13 floor verified; PyTorch provenance gate validated |
+| Full existing suite green at base plus new CI checks | PASS | CI run #151: full suite 2024 passed, 9 skipped; `build-containers` in-image checks passed; Python 3.13 floor verified; PyTorch provenance checks passed, subject to the documented assurance limitation |
 
-**Overall Phase 0b Section 6 item 6 evidence status: PASS for CI run
-`51813777176` (run #151).** Merge remains gated on fresh CI for the commit that adds this
-runtime-evidence update and on independent review under Section 8.
+**Historical Phase 0b Section 6 item 6 evidence status: PASS for CI run #151 (`51813777176`).** Run #155 is the latest verified implementation-evidence run and passed all three jobs on `f8e0ded8eac1ffd86e2f15342d5bb9c5b73b84e2`. This evidence report does not declare Phase 0b formally accepted. CI for the later documentation-only correction commit and independent review under Section 8 remain pending gates.
