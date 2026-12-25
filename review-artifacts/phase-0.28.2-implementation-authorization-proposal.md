@@ -103,9 +103,9 @@ No evidence, test result, or trust mechanism is invented.
   database migrated for Phase 0.28.2. Addendum §10 ticks record design
   review, not executed tests (see §7 below).
 
-## 2. Scope proposed for authorization
+## 2. Authorized implementation scope and explicit non-goals
 
-### 2.1 In scope (if authorized, subject to §3 choices)
+### 2.1 Authorized scope (subject to recorded choices and phase gates)
 
 1. **Phase 0 runtime-support alignment** (first implementation work package,
    before migration foundations; §5 Phase 0b, §6 item 6): implementing the
@@ -158,9 +158,7 @@ No evidence, test result, or trust mechanism is invented.
    built service-image digest; and build, compatibility, and
    re-pin evidence references (incident-image SQLite diagnostics per
    Choice 2 remain incident-specific). This item is part
-   of the §2.1 scope below, so the final grant (scope: §2.1 only) would
-   cover it **if granted**, including the explicitly listed dependency
-   changes above; the Choice 6 policy decision alone does not implement
+   of the §2.1 scope below, so the recorded final grant (scope: §2.1 only) covers it, including the explicitly listed dependency changes above; the Choice 6 policy decision alone does not implement
    or authorize it (see §2.2). No image digest, resolved dependency
    version, re-pin interval/trigger, owner approval, or test result is
    claimed here.
@@ -211,11 +209,7 @@ No evidence, test result, or trust mechanism is invented.
   precisely:** recording Choice 6 decided the Python support policy and
   satisfied the policy-decision prerequisite; it did not implement or
   authorize any `requires-python`, CI, Dockerfile, dependency-manifest,
-  requirements, constraint, or lockfile change. Those changes are
-  implementation work scoped in §2.1 item 1 (Phase 0
-  runtime-support alignment) and become authorized only through the
-  separate explicit implementation grant in the final authorization block
-  (scope: §2.1 only), if granted; its Phase 0b evidence record is the
+  requirements, constraint, or lockfile change. Those changes are implementation work scoped in §2.1 item 1 (Phase 0 runtime-support alignment) and are authorized only to the extent covered by the separate explicit implementation grant recorded in the final authorization block (scope: §2.1 only); its Phase 0b evidence record is the
   future artifact specified in §6 item 6. Runtime/CI/container changes
   **beyond** §2.1 item 1 remain non-goals requiring separate design +
   authorization.
@@ -630,7 +624,7 @@ authorization; not applied by this proposal or this task):
 > idempotency scoping and audit attribution. `ActorContext` is data, not
 > authentication proof.”
 
-## 5. Phased plan, rollback, and migration (effective only if authorized)
+## 5. Phased plan, rollback, and migration (implementation authorized; phase gates apply)
 
 - **Phase 0a — Request settlement (owner decisions recorded 2026-12-12;
   decision part of Phase 0):**
@@ -638,8 +632,7 @@ authorization; not applied by this proposal or this task):
   inferred from silence. Choice 6's accepted Python support floor satisfies
   the owner-decision prerequisite for implementation consideration. The
   owner-decision recording work is complete; **this does not authorize
-  implementation**. A separate explicit owner implementation grant in the
-  final authorization block is still required. The §7 editorial
+  implementation**. The separate explicit owner implementation grant is now recorded in the final authorization block below. The §7 editorial
   annotations have been published in this docs-only review branch. The §8
   acceptance list remains a future verification scope, not evidence of
   executed tests. Production deployment and migration remain separately
@@ -647,9 +640,7 @@ authorization; not applied by this proposal or this task):
   be settled and the recovery sequence rehearsed before production migration;
   Choice 5's recorded posture does not itself authorize production deployment.
 - **Phase 0b — Runtime-support alignment (implementation part of Phase 0;
-  §2.1 item 1):** the first implementation work package, effective only if
-  the separate implementation grant (final authorization block, scope:
-  §2.1 only) is made. Raise `pyproject.toml` to `requires-python >=3.13`;
+  §2.1 item 1):** the first implementation work package, authorized under the recorded §2.1-only implementation grant in the final authorization block. Raise `pyproject.toml` to `requires-python >=3.13`;
   align CI to the decided floor and to each service image's actual runtime;
   update all four service Dockerfiles to per-service container Pythons
   chosen after per-service dependency/platform verification (including
@@ -663,8 +654,7 @@ authorization; not applied by this proposal or this task):
   of that documented owner approval for **initial compliance** (the
   on-demand re-pin policy and its approval dated 2026-12-25 are recorded
   in §3 Choice 6; no digest, resolved version, or test result is
-  asserted here, and this gate stays blocked until the implementation
-  grant and initial-compliance evidence exist); **ongoing compliance** is
+  asserted here, and this gate stays blocked until initial-compliance evidence exists and all required criteria pass); **ongoing compliance** is
   evidenced separately, only when a re-pin event becomes due or is
   triggered, or by an explicit record that no event is yet due; in CI,
   build all four service images, run appropriate compatibility/smoke
@@ -780,7 +770,7 @@ authorization; not applied by this proposal or this task):
 
 ## 6. Acceptance criteria (future tests — NOT RUN)
 
-Authorization, if granted, is conditional on the implementation demonstrating
+The implementation grant recorded in §9 item 7 is conditional on the implementation demonstrating
 the following. Item 6 (Choice 6 / §2.1 item 1) is the Phase 0b exit gate:
 Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
 
@@ -918,7 +908,7 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
   ARES project-wide SQLite minimum version (CPython’s SQLite build
   requirement is not an ARES minimum-version policy).
 
-## 8. Independent review and CI gates (if authorized)
+## 8. Independent review and CI gates (mandatory for authorized implementation)
 
 1. Each phase (§5) merged only after independent review against the addendum
    section it implements; reviewer checks pinned-line citations anew rather
