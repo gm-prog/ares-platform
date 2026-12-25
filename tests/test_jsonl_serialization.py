@@ -81,7 +81,7 @@ record "service=test_service" "stage=test_stage" "message=value with \\"quotes\\
     assert result.returncode == 0, f"record() failed: {result.stderr}"
 
     record = json.loads(Path(evidence_file).read_text())
-    assert 'quotes' in record['message']
+    assert record['message'] == 'value with "quotes"'
 
     Path(evidence_file).unlink()
 
@@ -105,7 +105,7 @@ record "service=test_service" "stage=test_stage" "message=path\\\\to\\\\file"
     assert result.returncode == 0, f"record() failed: {result.stderr}"
 
     record = json.loads(Path(evidence_file).read_text())
-    assert 'path' in record['message']
+    assert record['message'] == r'path\to\file'
 
     Path(evidence_file).unlink()
 

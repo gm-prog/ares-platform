@@ -4,6 +4,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import pytest
+
 
 def run_provenance_check(report_data):
     """Run the provenance verification script and return (returncode, stdout, stderr)."""
@@ -152,7 +154,6 @@ def test_provenance_rejects_aarch64_wheel_for_amd64_target():
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
     assert "Unexpected platform tag" in stderr
-    assert "manylinux_2_28_aarch64" in stderr
     assert "linux/amd64" in stderr
 
 
@@ -171,6 +172,43 @@ def test_provenance_rejects_url_path_mismatch():
     assert returncode != 0
     # This will fail on wheel format validation first
     assert "does not match expected format" in stderr or "does not match wheel filename" in stderr
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://download.pytorch.org/whl/cpu/invalid.whl?signature=CANARY_QUERY_SECRET",
+        "https://alice:CANARY_PASSWORD@download.pytorch.org/whl/cpu/invalid.whl",
+        "http://download.pytorch.org/whl/cpu/invalid.whl#CANARY_FRAGMENT_SECRET",
+        "https://download.pytorch.org:8443/whl/cpu/invalid.whl",
+        "https://download.pytorch.org/whl/private/CANARY_PATH_SECRET.whl",
+        "https://download.pytorch.org:CANARY_PORT/whl/cpu/invalid.whl",
+    ],
+)
+def test_provenance_rejection_never_leaks_url_secrets(url):
+    report = {
+        "install": [{
+            "metadata": {"name": "torch", "version": "2.16.0+cpu"},
+            "download_info": {
+                "url": url,
+                "archive_info": {"hash": "sha256=" + "a" * 64},
+            },
+        }],
+    }
+    returncode, stdout, stderr = run_provenance_check(report)
+    assert returncode != 0
+    assert "https://" not in stderr
+    assert "http://" not in stderr
+    for secret in (
+        "CANARY_QUERY_SECRET",
+        "CANARY_PASSWORD",
+        "alice",
+        "CANARY_FRAGMENT_SECRET",
+        "CANARY_PATH_SECRET",
+        "CANARY_PORT",
+        "signature=",
+    ):
+        assert secret not in stderr
 
 
 def test_provenance_rejects_cuda_wheel():

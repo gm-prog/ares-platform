@@ -51,6 +51,11 @@ def test_setup_env_verifies_venv_python():
 
     # Must check Python version >= 3.13
     assert "3.13" in content or "3, 13" in content, "Must check Python 3.13 requirement"
+    assert "--force-reinstall" in content
+    assert "--report \"$TORCH_REPORT\"" in content
+    assert "bash scripts/verify_torch_provenance.sh" in content
+    assert "platform.machine()" in content and "sys.version_info[:2] != (3, 15)" in content
+    assert "trap 'rm -f \"$TORCH_REPORT\" \"$TORCH_PROVENANCE\"' EXIT" in content
 
     # Must not silently delete .venv in executed commands (not in error messages)
     # Check only non-comment, non-echo lines for destructive commands
@@ -84,16 +89,41 @@ def test_independent_image_pins():
     assert 'verify_service base_service' in content and 'PY314_BASE_BASE' in content
 
 
+def test_service_python_versions_are_centralized():
+    versions_file = Path(__file__).parent.parent / "scripts" / "ci" / "service_python_versions.json"
+    versions = json.loads(versions_file.read_text(encoding="utf-8"))
+    assert versions == {
+        "incident_service": "3.15.3",
+        "anomaly_service": "3.15.3",
+        "payment_service": "3.15.3",
+        "base_service": "3.14.11",
+    }
+
+    script = (versions_file.parent / "verify_service_images.sh").read_text(encoding="utf-8")
+    assert 'open("scripts/ci/service_python_versions.json"' in script
+    assert "$(expected_python anomaly_service)" in script
+
+
+def test_payment_image_isolation_checks_httpx_and_pytest():
+    script = (
+        Path(__file__).parent.parent / "scripts" / "ci" / "verify_service_images.sh"
+    ).read_text(encoding="utf-8")
+    assert '"httpx"} if service == "payment_service"' in script
+    assert '"payment_service": {"pytest", "httpx"}' in script
+    assert '"payment_service": {"fastapi", "uvicorn", "pydantic", "requests"}' in script
+
+
 def test_evidence_file_references_both_ci_runs():
     """Correction E: Evidence file must reference both CI runs."""
     evidence_file = Path(__file__).parent.parent / "review-artifacts" / "phase-0.28.2-phase-0b-runtime-evidence.md"
     content = evidence_file.read_text()
 
-    # Must reference original evidence-generating run
-    assert "51794934336" in content, "Must reference original evidence-generating run 51794934336"
+    # The follow-up verification reference must link to its own run.
+    assert "51802175347" in content, "Must reference follow-up verification run 51802175347"
 
     # Must reference final-head verification run
     assert "51795688589" in content, "Must reference final-head verification run 51795688589"
+    assert "https://github.com/gm-prog/ares-platform/actions/runs/51802175347" in content
 
 
 def test_sqlite_diagnostic_clarifies_raw_connection_default():

@@ -12,6 +12,11 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "ci" / "verify_service_images.sh"
+PYTHON_VERSIONS = json.loads(
+    (ROOT / "scripts" / "ci" / "service_python_versions.json").read_text(
+        encoding="utf-8"
+    )
+)
 BASE_315 = "python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a"
 BASE_314 = "python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0"
 SERVICES = {
@@ -19,7 +24,7 @@ SERVICES = {
         "ref": "ares/incident-manager:ci",
         "base": BASE_315,
         "digest": "sha256:6ea1da9436d6ea5f804ca3382b3331c9d4711d90757043c196210225f861b129",
-        "python": "3.15.3",
+        "python": PYTHON_VERSIONS["incident_service"],
         "full": "3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
         "routes": 17,
         "deps": {"fastapi": "0.168.5", "uvicorn": "0.58.0", "pydantic": "2.14.4"},
@@ -31,7 +36,7 @@ SERVICES = {
         "ref": "ares/anomaly-detector:ci",
         "base": BASE_315,
         "digest": "sha256:a1e4eab92f2404d44cff7948dfee78332299503b92057a3475245eed9abfb137",
-        "python": "3.15.3",
+        "python": PYTHON_VERSIONS["anomaly_service"],
         "full": "3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
         "routes": 7,
         "deps": {"fastapi": "0.168.5", "uvicorn": "0.58.0", "pydantic": "2.14.4", "numpy": "2.5.5", "torch": "2.16.0+cpu"},
@@ -43,11 +48,11 @@ SERVICES = {
         "ref": "ares/payment-target:ci",
         "base": BASE_315,
         "digest": "sha256:9ed55b3d1ccd8f0d6b3c2ccc9313cb64c0f563b0c40333fd5542a7b26193fbbe",
-        "python": "3.15.3",
+        "python": PYTHON_VERSIONS["payment_service"],
         "full": "3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
         "routes": 8,
         "deps": {"fastapi": "0.168.5", "uvicorn": "0.58.0", "pydantic": "2.14.4", "requests": "2.34.2"},
-        "absent": ["pytest"],
+        "absent": ["httpx", "pytest"],
         "command": "python -m pytest services/payment_service/test_payment.py -q",
         "summary": "3 passed, 1 warning in 0.40s",
     },
@@ -55,7 +60,7 @@ SERVICES = {
         "ref": "ares/base-service:ci",
         "base": BASE_314,
         "digest": "sha256:2e57c48c56d346baca5a9db8a2ca28d8a512bcd77403bd36ffc3e18e38487fa9",
-        "python": "3.14.11",
+        "python": PYTHON_VERSIONS["base_service"],
         "full": "3.14.11 (main, Dec 19 2026, 03:01:15) [GCC 14.2.0]",
         "routes": 8,
         "deps": {"fastapi": "0.168.5", "uvicorn": "0.58.0", "pydantic": "2.14.4", "prometheus-client": "0.27.0", "prometheus-fastapi-instrumentator": "8.1.1", "python-json-logger": "4.2.0", "httpx": "0.29.0"},

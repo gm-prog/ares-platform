@@ -25,6 +25,13 @@ docker compose up --build
 
 The anomaly detector listens on port `8001`; the payment target listens on port `8002`; the Phase 0.24 incident manager listens on port `8003`. All three provide `/healthz`. Use `/api/v1/detect` on the anomaly service, `/api/v1/pay` on the payment target, and `/api/v1/telemetry/observations`, `/api/v1/alerts`, and `/api/v1/incidents` on the incident manager.
 
+The anomaly image targets `linux/amd64` because its pinned CPU PyTorch wheel
+contains the CPython 3.15 x86_64 build. Compose selects that platform for the
+anomaly service with `platform: linux/amd64`. On ARM64 hosts, Docker must have
+working x86_64 emulation (such as Docker Desktop's built-in emulation or QEMU)
+enabled to build and run the anomaly image; without emulation, use an amd64
+host.
+
 ## Runtime support and container Python versions
 
 The project-wide Python support floor is `>=3.13` (declared in `pyproject.toml`;

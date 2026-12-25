@@ -22,6 +22,16 @@ PY315_BASE_INCIDENT="python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c
 PY315_BASE_ANOMALY="python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a"
 PY315_BASE_PAYMENT="python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a"
 PY314_BASE_BASE="python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0"
+EXPECTED_PYTHON_VERSIONS="scripts/ci/service_python_versions.json"
+expected_python() {
+  python3 - "$EXPECTED_PYTHON_VERSIONS" "$1" <<'PYPYTHON'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as versions_file:
+    print(json.load(versions_file)[sys.argv[2]])
+PYPYTHON
+}
 
 record() {
   # Serialize one valid JSON object per evidence line using Python for reliable JSON handling.
@@ -143,11 +153,12 @@ import json
 import os
 
 service = os.environ["SERVICE"]
-banned = ["pytest"]
+banned = {"pytest", "httpx"} if service == "payment_service" else {"pytest"}
 if service in ("incident_service", "anomaly_service"):
-    banned.append("httpx")
+    banned.add("httpx")
 if service == "anomaly_service":
-    banned.append("requests")
+    banned.add("requests")
+banned = sorted(banned)
 present = [name for name in banned if importlib.util.find_spec(name) is not None]
 print(json.dumps({
     "checked_absent": banned,
@@ -524,10 +535,14 @@ verify_service() {
   record "service=$service" "stage=complete" "built_ref=$image_ref" "built_digest=$built_digest" "status=verified"
 }
 
-verify_service incident_service ares/incident-manager:ci services/incident_service/Dockerfile . 3.15.3 "$PY315_BASE_INCIDENT"
-verify_service anomaly_service ares/anomaly-detector:ci services/anomaly_service/Dockerfile . 3.15.3 "$PY315_BASE_ANOMALY"
-verify_service payment_service ares/payment-target:ci services/payment_service/Dockerfile . 3.15.3 "$PY315_BASE_PAYMENT"
-verify_service base_service ares/base-service:ci services/base_service/Dockerfile services/base_service 3.14.11 "$PY314_BASE_BASE"
+verify_service incident_service ares/incident-manager:ci services/incident_service/Dockerfile . \
+  "$(expected_python incident_service)" "$PY315_BASE_INCIDENT"
+verify_service anomaly_service ares/anomaly-detector:ci services/anomaly_service/Dockerfile . \
+  "$(expected_python anomaly_service)" "$PY315_BASE_ANOMALY"
+verify_service payment_service ares/payment-target:ci services/payment_service/Dockerfile . \
+  "$(expected_python payment_service)" "$PY315_BASE_PAYMENT"
+verify_service base_service ares/base-service:ci services/base_service/Dockerfile services/base_service \
+  "$(expected_python base_service)" "$PY314_BASE_BASE"
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
@@ -550,12 +565,8 @@ from urllib.parse import unquote, urlparse
 
 evidence_file = os.environ["EVIDENCE_JSONL"]
 required_services = {"incident_service", "anomaly_service", "payment_service", "base_service"}
-expected_python_by_service = {
-    "incident_service": "3.15.3",
-    "anomaly_service": "3.15.3",
-    "payment_service": "3.15.3",
-    "base_service": "3.14.11",
-}
+with open("scripts/ci/service_python_versions.json", encoding="utf-8") as versions_file:
+    expected_python_by_service = json.load(versions_file)
 python_support_floor = (3, 13, 0)
 base_stages = {"base", "built", "runtime", "pip_check", "production_isolation", "critical_checks", "in_image_tests", "complete"}
 required_stages_by_service = {
@@ -591,7 +602,7 @@ critical_dependencies = {
 absent_dependencies = {
     "incident_service": {"pytest", "httpx"},
     "anomaly_service": {"pytest", "httpx", "requests"},
-    "payment_service": {"pytest"},
+    "payment_service": {"pytest", "httpx"},
     "base_service": {"pytest"},
 }
 found_services = {}

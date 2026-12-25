@@ -79,7 +79,7 @@ CI run #156 on evidence-report commit `23de147ea56cf4221109381be8a34a12d2228c2a`
   `e79777aed0913b68903c2b3b8692f66b692a76d8` (PASS)
 - Follow-up verification CI run: `51802175347` on commit
   `8acca0e3fc7a5e1f33b6097592b9a5bbb78b95d1` (FAIL - false positives, corrected)
-  (`https://github.com/gm-prog/ares-platform/actions/runs/51794934336`).
+  (`https://github.com/gm-prog/ares-platform/actions/runs/51802175347`).
 - CI workflow: `.github/workflows/ci.yml`.
 - CI script: `scripts/ci/verify_service_images.sh`.
 - CI job `build-containers` (job ID `160125335773`):

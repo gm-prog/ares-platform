@@ -74,9 +74,28 @@ fi
 
 echo "Active interpreter verified: Python $ACTIVE_PYTHON_VERSION"
 
+python - <<'PY'
+import platform
+import sys
+
+if sys.platform != "linux" or platform.machine() not in ("x86_64", "amd64"):
+    raise SystemExit("ERROR: The pinned CPU PyTorch wheel supports Linux x86_64 only.")
+if sys.version_info[:2] != (3, 15):
+    raise SystemExit("ERROR: The pinned CPU PyTorch wheel requires CPython 3.15.")
+if platform.python_implementation() != "CPython":
+    raise SystemExit("ERROR: The pinned CPU PyTorch wheel requires CPython.")
+PY
+
 python -m pip install --upgrade pip setuptools wheel
 python -m pip install -r services/anomaly_service/requirements.txt
-python -m pip install -r services/anomaly_service/requirements-torch-cpu.txt
+TORCH_REPORT="$(mktemp)"
+TORCH_PROVENANCE="$(mktemp)"
+trap 'rm -f "$TORCH_REPORT" "$TORCH_PROVENANCE"' EXIT
+python -m pip install --force-reinstall --no-deps \
+  --report "$TORCH_REPORT" \
+  -r services/anomaly_service/requirements-torch-cpu.txt
+bash scripts/verify_torch_provenance.sh "$TORCH_REPORT" "$TORCH_PROVENANCE"
+test -s "$TORCH_PROVENANCE"
 python -m pip install -r services/base_service/requirements.txt
 python -m pip install -r services/payment_service/requirements.txt
 python -m pip install -r services/incident_service/requirements.txt
@@ -87,6 +106,3 @@ python -m pip install -r services/incident_service/requirements-test.txt
 python -m pip install ruff
 
 echo "ARES environment ready. Activate it with: source .venv/bin/activate"
-
-# Verify PyTorch provenance after installation
-PYTHON_VERSION=$(python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")

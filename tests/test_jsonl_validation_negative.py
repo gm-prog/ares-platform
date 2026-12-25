@@ -246,6 +246,20 @@ def test_validator_rejects_meaningless_nested_evidence(production_evidence, evid
     assert_rejected(run_evidence_validator(production_evidence), f'{field}.{nested}')
 
 
+@pytest.mark.parametrize('dependency', ['pytest', 'httpx'])
+def test_payment_production_requires_both_test_modules_absent(
+    production_evidence, evidence_record, run_evidence_validator, dependency
+):
+    isolation = evidence_record(production_evidence, 'payment_service', 'production_isolation')[
+        'isolation_report'
+    ]
+    isolation['checked_absent'].remove(dependency)
+    assert_rejected(
+        run_evidence_validator(production_evidence),
+        f"missing required checks: ['{dependency}']",
+    )
+
+
 @pytest.mark.parametrize('field', ['package', 'version', 'python_tag', 'platform_tag', 'wheel_name', 'wheel_url', 'sha256', 'verification_status'])
 def test_validator_rejects_missing_provenance_fields(production_evidence, evidence_record, run_evidence_validator, field):
     del evidence_record(production_evidence, 'anomaly_service', 'torch_provenance')['provenance'][field]
