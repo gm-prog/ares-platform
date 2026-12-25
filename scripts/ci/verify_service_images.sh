@@ -1,0 +1,396 @@
+#!/usr/bin/env bash
+# Phase 0b runtime evidence gate.
+#
+# Builds all four service images from their digest-pinned base images, verifies
+# the actual Python runtime and critical dependencies inside each built image,
+# runs each service's tests inside an ephemeral test layer derived from the
+# exact built image (test-only dependencies are not part of the production
+# image), and binds every recorded result to the built image digest.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT_DIR"
+
+PLATFORM="linux/amd64"
+EVIDENCE_JSONL="${RUNNER_TEMP:-/tmp}/phase-0b-evidence.jsonl"
+: > "$EVIDENCE_JSONL"
+
+# Official multi-arch Python base images pinned by index digest. These exact
+# references are repeated in the service Dockerfiles and asserted below.
+PY315_BASE="python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a"
+PY314_BASE="python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0"
+
+record() {
+  echo "ARES_EVIDENCE $1"
+  printf '%s\n' "$1" >> "$EVIDENCE_JSONL"
+}
+
+fail() {
+  echo "ARES_EVIDENCE_FAIL $*" >&2
+  exit 1
+}
+
+inspect_image() {
+  docker image inspect --format "$2" "$1"
+}
+
+verify_dockerfile_base() {
+  local service="$1" dockerfile="$2" expected_base="$3"
+  local from_line image_ref
+  from_line="$(grep -m1 '^FROM ' "$dockerfile")" || fail "$service: no FROM line in $dockerfile"
+  image_ref="${from_line#FROM }"
+  image_ref="${image_ref%% *}"
+  [ "$image_ref" = "$expected_base" ] || fail "$service: Dockerfile base '$image_ref' does not match expected '$expected_base'"
+  case "$image_ref" in
+    *@sha256:*) ;;
+    *) fail "$service: base image is not digest-pinned: $image_ref" ;;
+  esac
+  local base_digest="${image_ref##*@}"
+  record "service=$service stage=base base_ref=$image_ref base_digest=$base_digest"
+}
+
+build_service() {
+  local service="$1" image_ref="$2" dockerfile="$3" context="$4" expected_base="$5"
+  verify_dockerfile_base "$service" "$dockerfile" "$expected_base"
+  echo "== Building $service ($image_ref) =="
+  docker build --pull --platform "$PLATFORM" -f "$dockerfile" -t "$image_ref" "$context"
+  local built_digest platform
+  built_digest="$(inspect_image "$image_ref" '{{.Id}}')"
+  platform="$(inspect_image "$image_ref" '{{.Os}}/{{.Architecture}}')"
+  [ "$platform" = "$PLATFORM" ] || fail "$service: built platform '$platform' != '$PLATFORM'"
+  [ -n "$built_digest" ] || fail "$service: empty built image digest"
+  record "service=$service stage=built built_ref=$image_ref built_digest=$built_digest built_platform=$platform"
+}
+
+verify_runtime_and_deps() {
+  local service="$1" image_digest="$2" expected_python="$3"
+  local runtime_report
+  runtime_report="$(docker run --rm -i --platform "$PLATFORM" \
+    -e SERVICE="$service" -e EXPECTED_PYTHON="$expected_python" \
+    --entrypoint python "$image_digest" - <<'PY'
+import json
+import os
+import platform
+import sys
+
+expected = os.environ["EXPECTED_PYTHON"]
+actual = platform.python_version()
+if actual != expected:
+    raise SystemExit(f"python version {actual} != expected {expected}")
+if sys.version_info < (3, 13):
+    raise SystemExit(f"python {actual} is below the project support floor 3.13")
+if platform.python_implementation() != "CPython":
+    raise SystemExit(f"unexpected Python implementation: {platform.python_implementation()}")
+print(json.dumps({
+    "service": os.environ["SERVICE"],
+    "python_version": actual,
+    "python_full_version": sys.version.replace("\n", " "),
+    "sys_version_info": list(sys.version_info[:3]),
+    "implementation": platform.python_implementation(),
+    "executable": sys.executable,
+    "platform": platform.platform(),
+}, sort_keys=True, separators=(",", ":")))
+PY
+)"
+  [ -n "$runtime_report" ] || fail "$service: empty Python runtime report"
+  record "service=$service stage=runtime image_digest=$image_digest expected_python=$expected_python runtime_verification=$runtime_report"
+
+  local pip_check
+  pip_check="$(docker run --rm --platform "$PLATFORM" --entrypoint python "$image_digest" -m pip check)"
+  case "$pip_check" in
+    *"No broken requirements found."*) ;;
+    *) fail "$service: unexpected pip check output: $pip_check" ;;
+  esac
+  record "service=$service stage=pip_check image_digest=$image_digest pip_check=\"$pip_check\""
+
+  local isolation_report
+  isolation_report="$(docker run --rm -i --platform "$PLATFORM" \
+    -e SERVICE="$service" --entrypoint python "$image_digest" - <<'PY'
+import importlib.util
+import json
+import os
+
+service = os.environ["SERVICE"]
+banned = ["pytest"]
+if service in ("incident_service", "anomaly_service"):
+    banned.append("httpx")
+if service == "anomaly_service":
+    banned.append("requests")
+present = [name for name in banned if importlib.util.find_spec(name) is not None]
+print(json.dumps({
+    "checked_absent": banned,
+    "unexpected_present": present,
+}, sort_keys=True, separators=(",", ":")))
+if present:
+    raise SystemExit(f"test-only modules present in production image: {present}")
+PY
+)"
+  [ -n "$isolation_report" ] || fail "$service: empty production isolation report"
+  record "service=$service stage=production_isolation image_digest=$image_digest $isolation_report"
+}
+
+critical_check() {
+  local service="$1" image_digest="$2"
+  local report
+  case "$service" in
+    incident_service)
+      report="$(docker run --rm -i --platform "$PLATFORM" --entrypoint python "$image_digest" - <<'PY'
+import importlib.metadata as md
+import json
+import platform
+import sqlite3
+
+import fastapi
+import pydantic
+import uvicorn
+
+from services.incident_service.main import app
+
+con = sqlite3.connect(":memory:")
+try:
+    foreign_keys = con.execute("PRAGMA foreign_keys").fetchone()
+    json_valid = con.execute("SELECT json_valid('{}')").fetchone()
+    user_version = con.execute("PRAGMA user_version").fetchone()
+finally:
+    con.close()
+
+assert foreign_keys == (0,), foreign_keys
+assert json_valid == (1,), json_valid
+assert user_version == (0,), user_version
+
+print(json.dumps({
+    "service": "incident_service",
+    "python_version": platform.python_version(),
+    "sqlite3_sqlite_version": sqlite3.sqlite_version,
+    "sqlite3_sqlite_version_info": list(sqlite3.sqlite_version_info),
+    "pragma_foreign_keys": list(foreign_keys),
+    "json_valid_empty_object": json_valid[0],
+    "pragma_user_version": user_version[0],
+    "route_count": len(app.routes),
+    "critical_deps": {
+        "fastapi": md.version("fastapi"),
+        "uvicorn": md.version("uvicorn"),
+        "pydantic": md.version("pydantic"),
+    },
+}, sort_keys=True, separators=(",", ":")))
+PY
+)"
+      ;;
+    anomaly_service)
+      report="$(docker run --rm -i --platform "$PLATFORM" --entrypoint python "$image_digest" - <<'PY'
+import importlib.metadata as md
+import json
+import platform
+
+import fastapi
+import numpy
+import pydantic
+import torch
+import uvicorn
+
+from services.anomaly_service.main import app
+from services.anomaly_service.model import MetricAutoencoder
+
+cuda_related = sorted({
+    (dist.metadata["Name"] or "").lower()
+    for dist in md.distributions()
+    if any(token in (dist.metadata["Name"] or "").lower() for token in ("nvidia", "cuda", "triton"))
+})
+assert torch.__version__.endswith("+cpu"), torch.__version__
+assert md.version("torch").endswith("+cpu"), md.version("torch")
+assert torch.version.cuda is None, torch.version.cuda
+assert torch.cuda.is_available() is False
+assert not cuda_related, cuda_related
+
+model = MetricAutoencoder()
+model.eval()
+with torch.no_grad():
+    output = model(torch.ones((1, 2), dtype=torch.float32))
+assert tuple(output.shape) == (1, 2), tuple(output.shape)
+
+print(json.dumps({
+    "service": "anomaly_service",
+    "python_version": platform.python_version(),
+    "torch_version": torch.__version__,
+    "torch_distribution_version": md.version("torch"),
+    "torch_version_cuda": torch.version.cuda,
+    "torch_cuda_is_available": torch.cuda.is_available(),
+    "cuda_related_distributions": cuda_related,
+    "model_output_shape": list(output.shape),
+    "route_count": len(app.routes),
+    "critical_deps": {
+        "fastapi": md.version("fastapi"),
+        "uvicorn": md.version("uvicorn"),
+        "pydantic": md.version("pydantic"),
+        "numpy": md.version("numpy"),
+        "torch": md.version("torch"),
+    },
+}, sort_keys=True, separators=(",", ":")))
+PY
+)"
+      ;;
+    payment_service)
+      report="$(docker run --rm -i --platform "$PLATFORM" --entrypoint python "$image_digest" - <<'PY'
+import importlib.metadata as md
+import json
+import platform
+
+import fastapi
+import pydantic
+import requests
+import uvicorn
+
+from services.payment_service.main import app
+
+print(json.dumps({
+    "service": "payment_service",
+    "python_version": platform.python_version(),
+    "route_count": len(app.routes),
+    "critical_deps": {
+        "fastapi": md.version("fastapi"),
+        "uvicorn": md.version("uvicorn"),
+        "pydantic": md.version("pydantic"),
+        "requests": md.version("requests"),
+    },
+}, sort_keys=True, separators=(",", ":")))
+PY
+)"
+      ;;
+    base_service)
+      report="$(docker run --rm -i --platform "$PLATFORM" --entrypoint python "$image_digest" - <<'PY'
+import importlib.metadata as md
+import json
+import platform
+
+import fastapi
+import httpx
+import prometheus_client
+import prometheus_fastapi_instrumentator
+import pydantic
+import pythonjsonlogger
+import uvicorn
+
+import chaos
+import main
+import models
+import telemetry
+
+print(json.dumps({
+    "service": "base_service",
+    "python_version": platform.python_version(),
+    "route_count": len(main.app.routes),
+    "critical_deps": {
+        "fastapi": md.version("fastapi"),
+        "uvicorn": md.version("uvicorn"),
+        "pydantic": md.version("pydantic"),
+        "prometheus-client": md.version("prometheus-client"),
+        "prometheus-fastapi-instrumentator": md.version("prometheus-fastapi-instrumentator"),
+        "python-json-logger": md.version("python-json-logger"),
+        "httpx": md.version("httpx"),
+    },
+}, sort_keys=True, separators=(",", ":")))
+PY
+)"
+      ;;
+    *)
+      fail "unknown service: $service"
+      ;;
+  esac
+  [ -n "$report" ] || fail "$service: empty critical check report"
+  record "service=$service stage=critical_checks image_digest=$image_digest critical_check=$report"
+}
+
+run_image_tests() {
+  local service="$1" prod_digest="$2" test_requirements="$3" test_command="$4"
+  local host_test_file="$5" container_test_path="$6"
+
+  local -a run_args=(
+    --rm --platform "$PLATFORM"
+    -w /app
+    -v "$ROOT_DIR/$test_requirements:/tmp/ares-requirements-test.txt:ro"
+  )
+  local setup_command=""
+  if [ -n "$host_test_file" ]; then
+    run_args+=(-v "$ROOT_DIR/$host_test_file:/tmp/ares-test-file.py:ro")
+    setup_command="cp /tmp/ares-test-file.py $container_test_path && "
+  fi
+
+  local output status
+  set +e
+  output="$(docker run "${run_args[@]}" "$prod_digest" sh -c \
+    "${setup_command}python -m pip install --no-cache-dir --quiet --disable-pip-version-check --root-user-action=ignore -r /tmp/ares-requirements-test.txt && python -m pip check && $test_command" 2>&1)"
+  status=$?
+  set -e
+
+  printf '%s\n' "$output"
+  [ "$status" -eq 0 ] || fail "$service: in-image tests failed with exit code $status"
+
+  local after_digest
+  after_digest="$(inspect_image "$prod_digest" '{{.Id}}')"
+  [ "$after_digest" = "$prod_digest" ] || fail "$service: built image digest changed during test run"
+
+  local summary
+  summary="$(printf '%s\n' "$output" | grep -E '[0-9]+ (passed|failed|error)' | tail -n 1 || true)"
+  [ -n "$summary" ] || fail "$service: no pytest summary found in in-image test output"
+  record "service=$service stage=in_image_tests image_digest=$prod_digest test_requirements=$test_requirements test_command=\"$test_command\" test_summary=\"$summary\" production_image_digest_after_tests=$after_digest"
+}
+
+verify_service() {
+  local service="$1" image_ref="$2" dockerfile="$3" context="$4" expected_python="$5" expected_base="$6"
+  build_service "$service" "$image_ref" "$dockerfile" "$context" "$expected_base"
+  local built_digest
+  built_digest="$(inspect_image "$image_ref" '{{.Id}}')"
+
+  verify_runtime_and_deps "$service" "$built_digest" "$expected_python"
+  critical_check "$service" "$built_digest"
+
+  case "$service" in
+    incident_service)
+      run_image_tests incident_service "$built_digest" \
+        services/incident_service/requirements-test.txt \
+        "python -m pytest services/incident_service -q" \
+        "" ""
+      ;;
+    anomaly_service)
+      run_image_tests anomaly_service "$built_digest" \
+        services/anomaly_service/requirements-test.txt \
+        "python -m pytest services/anomaly_service -q" \
+        "" ""
+      ;;
+    payment_service)
+      run_image_tests payment_service "$built_digest" \
+        services/payment_service/requirements-test.txt \
+        "python -m pytest services/payment_service/test_payment.py -q" \
+        services/payment_service/test_payment.py \
+        /app/services/payment_service/test_payment.py
+      ;;
+    base_service)
+      run_image_tests base_service "$built_digest" \
+        services/base_service/requirements-test.txt \
+        "python -m pytest test_chaos.py -q" \
+        services/base_service/test_chaos.py \
+        /app/test_chaos.py
+      ;;
+    *)
+      fail "unknown service: $service"
+      ;;
+  esac
+
+  record "service=$service stage=complete built_ref=$image_ref built_digest=$built_digest status=verified"
+}
+
+verify_service incident_service ares/incident-manager:ci services/incident_service/Dockerfile . 3.15.3 "$PY315_BASE"
+verify_service anomaly_service ares/anomaly-detector:ci services/anomaly_service/Dockerfile . 3.15.3 "$PY315_BASE"
+verify_service payment_service ares/payment-target:ci services/payment_service/Dockerfile . 3.15.3 "$PY315_BASE"
+verify_service base_service ares/base-service:ci services/base_service/Dockerfile services/base_service 3.14.11 "$PY314_BASE"
+
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  {
+    echo "## Phase 0b runtime evidence"
+    echo '```text'
+    cat "$EVIDENCE_JSONL"
+    echo '```'
+  } >> "$GITHUB_STEP_SUMMARY"
+fi
+
+echo "Phase 0b runtime evidence checks passed for all four service images."

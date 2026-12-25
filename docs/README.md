@@ -15,9 +15,10 @@ Activate the virtual environment:
 source .venv/bin/activate
 ```
 
-The setup script checks for Python 3.10 or newer, creates `.venv`, upgrades
-`pip`, `setuptools`, and `wheel`, then installs the baseline development and
-service dependencies.
+The setup script checks for Python 3.13 or newer (the project support floor),
+creates `.venv`, upgrades `pip`, `setuptools`, and `wheel`, then installs the
+baseline development and service dependencies, including the CPU-only PyTorch
+wheel for the anomaly service.
 
 ## Standard Endpoints
 
