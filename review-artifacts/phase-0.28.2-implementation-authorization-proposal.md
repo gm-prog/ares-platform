@@ -1,10 +1,11 @@
-# Phase 0.28.2 — Implementation-Authorization Proposal
+# Phase 0.28.2 — Implementation Authorization Record
 
-**Status: PROPOSAL ONLY. Phase 0.28.2 implementation is NOT AUTHORIZED —
-PENDING SEPARATE OWNER AUTHORIZATION.** This document asks the owner to
-decide whether to authorize implementation, and on what scope. Creating,
-reviewing, or publishing this proposal does not authorize implementation,
-does not start any phase below, and does not change any recorded decision.
+**Status: IMPLEMENTATION AUTHORIZED — §2.1 ONLY (owner grant recorded
+2026-12-25; Owner: `gm-prog`).** Implementation may begin within the
+authorized §2.1 scope, starting with Phase 0b. Phase 0b must pass its
+acceptance and independent-review gates before Phase 1 starts or merges.
+This grant does **not** authorize production deployment, production
+migration, production identity enablement, or any production-state change.
 
 **Preserved owner decisions (unchanged by this proposal):** OD-1(A)
 `PRAGMA user_version` sole schema-version authority + exact shape
@@ -594,13 +595,11 @@ This is an on-demand engineering policy, not a recurring maintenance contract.
 - **No production change.** No automatic deployment or production change
   is made under this policy.
 
-**Policy approval: explicit owner approval recorded, dated 2026-12-25.
-Approver identity: ____________ (owner to complete; not filled by this
-record).** This approval covers the image re-pin policy only. It does
-not mark the Implementation authorization block `Granted`, does not
-authorize Phase 0b implementation, and does not authorize production
-deployment or migration; those remain separate decisions in the final
-authorization blocks.
+**Policy approval: explicit owner approval recorded, dated
+2026-12-25. Approver identity: `gm-prog`.** This approval covers the
+image re-pin policy. The separate implementation grant is now recorded
+in §9 item 7 and the final Implementation authorization block. Production
+deployment and migration remain separately gated and unauthorized.
 
 **Owner decision session record (2026-12-12):** Choices 1–6 explicitly
 selected and recorded above — 1: A (production creation disabled); 2:
@@ -1045,21 +1044,20 @@ Phase 0 must pass (item 6 evidence complete) before Phase 1 starts (§5).
    missing required initial evidence. The CPython 3.13 SQLite build
    requirement is not an ARES project-wide SQLite minimum version.
 
-7. **Implementation authorization remains outstanding:** all six owner
-   choices are recorded, and the image re-pin policy approval is recorded
-   under Choice 6 dated 2026-12-25 (a policy record only, not
-   implementation authorization), but the separate implementation
-   authorization block remains ungranted. Phase 0.28.2 implementation is **NOT AUTHORIZED**
-   until the owner provides a separate explicit grant. Publication,
-   review, and recorded owner choices do not constitute that grant. A
-   grant, if made (scope: §2.1 only, including the Phase 0 runtime-support
-   alignment package at §2.1 item 1), remains subject to the Choice 6
-   gate in the final authorization block and to the Phase 0b-before-
-   Phase 1 order in §5/§6/§8. It grants none of the separate production
-   gates: production identity (Choice 1 / §9 item 1), backup and recovery
-   prerequisites (Choice 4 / §9 item 4), deployment posture (Choice 5 /
-   §9 item 5), or production deployment and migration authorization
-   (§9 item 8) — each remains separate from implementation authorization.
+7. **Implementation authorization granted 2026-12-25:** the owner
+   explicitly grants Phase 0.28.2 implementation authorization under
+   §2.1, including Phase 0b. Owner: `gm-prog`. Date: 2026-12-25.
+   The grant covers §2.1 only and is subject to all recorded choices and
+   safeguards. Work starts with Phase 0b runtime-support alignment.
+   Phase 0b must pass the complete §6 item 6 acceptance gate and
+   independent review before Phase 1 starts or merges (§5/§6/§8).
+   This grant does not waive any required evidence, digest pinning,
+   owner-approved re-pin policy, compatibility test, or independent
+   review. It grants none of the separate production gates: production
+   identity (Choice 1 / §9 item 1), backup and recovery prerequisites
+   (Choice 4 / §9 item 4), deployment posture (Choice 5 / §9 item 5),
+   or production deployment and migration authorization (§9 item 8).
+   Those remain separately gated and unauthorized.
 
 8. **Production deployment and migration remain separately gated:** the
    confirmed Choice 5 posture does not grant deployment permission. Choice
@@ -1104,8 +1102,8 @@ checkbox below is marked. The pre-implementation Python decision gate is
 satisfied **only** by one of: (a) an accepted supported floor, (b) an
 evidence-backed supported alternative recorded in §3 Choice 6, or (c) an
 explicitly recorded time-bounded EOL risk acceptance in §3 Choice 6):
-**☐ Granted (Choices 1–6 as marked in §3) ☐ Deferred ☐ Declined.
-Owner: ____________ Date: ____________**
+**☑ Granted (Choices 1–6 as marked in §3) ☐ Deferred ☐ Declined.
+Owner: `gm-prog` Date: 2026-12-25**
 
 *Prerequisites preserved by a grant above: Choice 1-B (if marked) still
 requires its separately specified and reviewed non-IdP trust mechanism
@@ -1158,10 +1156,10 @@ Owner: ____________ Date: ____________**
 explicitly recorded above.** Deferred Choice 4 values or an unreviewed /
 unaccepted Choice 5 alternative keep this production gate **closed**.
 
-*Until the separate Implementation authorization block above is explicitly
-marked Granted and completed with owner and date: Phase 0.28.2
-implementation remains NOT AUTHORIZED — PENDING SEPARATE OWNER
-AUTHORIZATION. Production authorization remains a separate decision in
-its separate block above; neither authorization substitutes for the
-other. OD-1(A)–OD-4(A) stand as recorded;
-existing-route and deployment security remain unverified.*
+*Implementation authorization is explicitly Granted under §2.1,
+with Owner `gm-prog` and Date 2026-12-25, as recorded above.
+Phase 0b is the first implementation package and must pass its full
+acceptance and independent-review gates before Phase 1. Production
+deployment and migration remain unauthorized pending their separate
+authorization block and prerequisites. OD-1(A)–OD-4(A) stand as
+recorded; existing-route and deployment security remain unverified.*
