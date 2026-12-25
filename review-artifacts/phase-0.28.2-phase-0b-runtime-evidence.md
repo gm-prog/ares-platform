@@ -231,11 +231,12 @@ service-image digests below.
   recorded in Section 3 Choice 6; effective `2026-12-25`; approver `gm-prog`,
   decision date `2026-12-25`. No re-pin event is yet due as of `2026-12-25`;
   initial base pin date `2026-12-25`.
-- Evidence references: CI run `51794934336`
-  (`https://github.com/gm-prog/ares-platform/actions/runs/51794934336`) job
-  `build-containers` (`160125335773`) evidence lines `service=incident_service
+- Evidence references (run #151): CI run `51813777176`
+  (`https://github.com/gm-prog/ares-platform/actions/runs/51813777176`) job
+  `build-containers` (`160185251487`) evidence lines `service=incident_service
   stage=base|built|runtime|pip_check|production_isolation|critical_checks|in_image_tests|complete`;
-  workflow artifact `phase-0b-runtime-evidence`; Dockerfile
+  workflow artifact `phase-0b-runtime-evidence` (artifact ID `17859890712`);
+  Dockerfile
   `services/incident_service/Dockerfile`; requirements
   `services/incident_service/requirements.txt` and
   `services/incident_service/requirements-test.txt`; CI script
@@ -288,24 +289,31 @@ service-image digests below.
   `stage=production_isolation`). `requests` is test-only for
   `scripts.payment_telemetry` imports and is not a production anomaly
   requirement.
-- In-image compatibility/smoke tests and results (bound to built digest):
+- In-image compatibility/smoke tests and results (bound to built digest
+  from run #151):
   `python -m pytest services/anomaly_service -q` inside the built image after
   installing test-only dependencies into an ephemeral container layer from
   `services/anomaly_service/requirements-test.txt`; `pip check` also ran in
   that layer and passed. Result: `127 passed, 1 warning in 2.61s`; production
   image digest after tests remained
-  `sha256:23ea19b7f903b6a2f8f64b86662537d0ae5b968a278e977fe5ae03708b3486f9`
-  (CI `stage=in_image_tests`).
+  `sha256:a1e4eab92f2404d44cff7948dfee78332299503b92057a3475245eed9abfb137`
+  (CI run #151 `stage=in_image_tests`).
+- CPU PyTorch provenance (from run #151 artifact): `torch==2.16.0+cpu`;
+  wheel filename `torch-2.16.0+cpu-cp315-cp315-manylinux_2_28_x86_64.whl`;
+  wheel SHA-256 `c04dcb9e8ec0660a8f71424c22969d3ac023a5f0e216d085aef4d4f80f139b9c`;
+  Python tag `cp315`; platform tag `manylinux_2_28_x86_64`; CUDA unavailable;
+  no CUDA/NVIDIA/triton distributions present; model forward pass succeeded.
+  Provenance verified against official PyTorch CPU index during Docker build.
 - Re-pin policy and approval: owner-approved on-demand, per-image policy
   recorded in Section 3 Choice 6; effective `2026-12-25`; approver `gm-prog`,
   decision date `2026-12-25`. No re-pin event is yet due as of `2026-12-25`;
   initial base pin date `2026-12-25`.
-- Evidence references: CI run `51794934336`
-  (`https://github.com/gm-prog/ares-platform/actions/runs/51794934336`) job
-  `build-containers` (`160125335773`) evidence lines `service=anomaly_service
-  stage=base|built|runtime|pip_check|production_isolation|critical_checks|in_image_tests|complete`;
-  workflow artifact `phase-0b-runtime-evidence`; Dockerfile
-  `services/anomaly_service/Dockerfile`; requirements
+- Evidence references (run #151): CI run `51813777176`
+  (`https://github.com/gm-prog/ares-platform/actions/runs/51813777176`) job
+  `build-containers` (`160185251487`) evidence lines `service=anomaly_service
+  stage=base|built|runtime|pip_check|production_isolation|critical_checks|in_image_tests|torch_provenance|complete`;
+  workflow artifact `phase-0b-runtime-evidence` (artifact ID `17859890712`);
+  Dockerfile `services/anomaly_service/Dockerfile`; requirements
   `services/anomaly_service/requirements.txt`,
   `services/anomaly_service/requirements-torch-cpu.txt`, and
   `services/anomaly_service/requirements-test.txt`; CI script
@@ -343,7 +351,8 @@ service-image digests below.
   `stage=pip_check`, bound to built digest).
 - Production isolation check (test-only tooling absent): checked absent
   `pytest`; unexpected present `[]` (CI `stage=production_isolation`).
-- In-image compatibility/smoke tests and results (bound to built digest):
+- In-image compatibility/smoke tests and results (bound to built digest
+  from run #151):
   `python -m pytest services/payment_service/test_payment.py -q` inside the
   built image after copying the test file and installing test-only dependencies
   into an ephemeral container layer from
@@ -356,11 +365,12 @@ service-image digests below.
   recorded in Section 3 Choice 6; effective `2026-12-25`; approver `gm-prog`,
   decision date `2026-12-25`. No re-pin event is yet due as of `2026-12-25`;
   initial base pin date `2026-12-25`.
-- Evidence references: CI run `51794934336`
-  (`https://github.com/gm-prog/ares-platform/actions/runs/51794934336`) job
-  `build-containers` (`160125335773`) evidence lines `service=payment_service
+- Evidence references (run #151): CI run `51813777176`
+  (`https://github.com/gm-prog/ares-platform/actions/runs/51813777176`) job
+  `build-containers` (`160185251487`) evidence lines `service=payment_service
   stage=base|built|runtime|pip_check|production_isolation|critical_checks|in_image_tests|complete`;
-  workflow artifact `phase-0b-runtime-evidence`; Dockerfile
+  workflow artifact `phase-0b-runtime-evidence` (artifact ID `17859890712`);
+  Dockerfile
   `services/payment_service/Dockerfile`; requirements
   `services/payment_service/requirements.txt` and
   `services/payment_service/requirements-test.txt`; CI script
@@ -370,7 +380,7 @@ service-image digests below.
 
 - Built service image reference: `ares/base-service:ci`
 - Built service image digest (exact image ID tested by CI run #151):
-  `sha256:2e57c48c56d346baca5a9db8a2ca28d8a512bcd77403bd36ffc3e18e38487fa9`
+  `sha256:2e57c48c56d346baca5a9db8a512bcd77403bd36ffc3e18e38487fa9`
   (Run #151, commit `bc7dfd9`)
 - Historical digest from run #143 (commit `6eac99f`):
   `sha256:e3bc575a597a8c21562b90135f45864f4375813aa4814844a8ff9588762a14c7`
@@ -401,23 +411,25 @@ service-image digests below.
   `stage=pip_check`, bound to built digest).
 - Production isolation check (test-only tooling absent): checked absent
   `pytest`; unexpected present `[]` (CI `stage=production_isolation`).
-- In-image compatibility/smoke tests and results (bound to built digest):
+- In-image compatibility/smoke tests and results (bound to built digest
+  from run #151):
   `python -m pytest test_chaos.py -q` inside the built image after copying the
   test file and installing test-only dependencies into an ephemeral container
   layer from `services/base_service/requirements-test.txt`; `pip check` also
   ran in that layer and passed. Result: `94 passed, 2 warnings in 0.80s`;
   production image digest after tests remained
-  `sha256:2e57c48c56d346baca5a9db8a2ca28d8a512bcd77403bd36ffc3e18e38487fa9`
+  `sha256:2e57c48c56d346baca5a9db8a512bcd77403bd36ffc3e18e38487fa9`
   (CI run #151, `stage=in_image_tests`).
 - Re-pin policy and approval: owner-approved on-demand, per-image policy
   recorded in Section 3 Choice 6; effective `2026-12-25`; approver `gm-prog`,
   decision date `2026-12-25`. No re-pin event is yet due as of `2026-12-25`;
   initial base pin date `2026-12-25`.
-- Evidence references: CI run `51794934336`
-  (`https://github.com/gm-prog/ares-platform/actions/runs/51794934336`) job
-  `build-containers` (`160125335773`) evidence lines `service=base_service
+- Evidence references (run #151): CI run `51813777176`
+  (`https://github.com/gm-prog/ares-platform/actions/runs/51813777176`) job
+  `build-containers` (`160185251487`) evidence lines `service=base_service
   stage=base|built|runtime|pip_check|production_isolation|critical_checks|in_image_tests|complete`;
-  workflow artifact `phase-0b-runtime-evidence`; Dockerfile
+  workflow artifact `phase-0b-runtime-evidence` (artifact ID `17859890712`);
+  Dockerfile
   `services/base_service/Dockerfile`; requirements
   `services/base_service/requirements.txt` and
   `services/base_service/requirements-test.txt`; CI script
@@ -447,5 +459,5 @@ service-image digests below.
 | Full existing suite green at base plus new CI checks | PASS | CI run #151: full suite 2024 passed, 9 skipped; `build-containers` in-image checks passed; Python 3.13 floor verified; PyTorch provenance gate validated |
 
 **Overall Phase 0b Section 6 item 6 evidence status: PASS for CI run
-`51794934336`.** Merge remains gated on fresh CI for the commit that adds this
+`51813777176` (run #151).** Merge remains gated on fresh CI for the commit that adds this
 runtime-evidence update and on independent review under Section 8.

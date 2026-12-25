@@ -70,8 +70,14 @@ if not re.match(r'^[a-f0-9]{64}$', actual_sha):
     print(f"ERROR: Invalid SHA-256 hash: {actual_sha}", file=sys.stderr)
     sys.exit(1)
 
-# Extract wheel filename from URL
-wheel_name = url.split('/')[-1].split('?')[0]
+# Reject URLs with query strings or fragments
+if '?' in url or '#' in url:
+    print(f"ERROR: URL contains query string or fragment: {url}", file=sys.stderr)
+    sys.exit(1)
+
+# Extract wheel filename from URL and URL-decode it
+from urllib.parse import unquote
+wheel_name = unquote(url.split('/')[-1])
 
 # Verify origin: must be from official PyTorch CPU index
 # Accept only these exact HTTPS hosts with /whl/cpu/ path:
@@ -95,23 +101,50 @@ try:
     if not parsed.path.startswith('/whl/cpu/'):
         print(f"ERROR: URL path outside /whl/cpu/: {parsed.path}", file=sys.stderr)
         sys.exit(1)
+    # Compare URL-decoded path with wheel filename
+    if unquote(parsed.path) != f'/whl/cpu/{wheel_name}':
+        print(f"ERROR: URL path does not match wheel filename: {unquote(parsed.path)} != /whl/cpu/{wheel_name}", file=sys.stderr)
+        sys.exit(1)
 except Exception as e:
     print(f"ERROR: Failed to parse URL: {e}", file=sys.stderr)
     sys.exit(1)
 
-# Extract Python and platform tags from wheel filename
-# Format: torch-2.16.0+cpu-cp315-cp315-linux_x86_64.whl
-match = re.match(r'torch-.+-(cp\d+)-(cp\d+)-(.+)\.whl', wheel_name)
+# Strictly validate wheel filename format
+# Expected format: torch-{version}+cpu-{python_tag}-{abi_tag}-{platform_tag}.whl
+# Example: torch-2.16.0+cpu-cp315-cp315-manylinux_2_28_x86_64.whl
+wheel_pattern = r'^torch-([0-9]+\.[0-9]+\.[0-9]+\+cpu)-(cp\d+)-(cp\d+)-([a-zA-Z0-9_\.]+)\.whl$'
+match = re.match(wheel_pattern, wheel_name)
 if not match:
-    print(f"ERROR: Unexpected wheel filename format: {wheel_name}", file=sys.stderr)
+    print(f"ERROR: Wheel filename does not match expected format: {wheel_name}", file=sys.stderr)
     sys.exit(1)
 
-python_tag = match.group(1)
-platform_tag = match.group(3)
+wheel_version = match.group(1)
+python_tag = match.group(2)
+abi_tag = match.group(3)
+platform_tag = match.group(4)
 
 # Verify version matches expected
 if version != '2.16.0+cpu':
     print(f"ERROR: Unexpected torch version: {version}", file=sys.stderr)
+    sys.exit(1)
+
+if wheel_version != version:
+    print(f"ERROR: Wheel filename version {wheel_version} does not match metadata version {version}", file=sys.stderr)
+    sys.exit(1)
+
+# Verify Python tag matches expected runtime (cp315 for Python 3.15)
+if python_tag != 'cp315':
+    print(f"ERROR: Unexpected Python tag: {python_tag} (expected cp315)", file=sys.stderr)
+    sys.exit(1)
+
+# Verify ABI tag matches Python tag
+if abi_tag != python_tag:
+    print(f"ERROR: ABI tag {abi_tag} does not match Python tag {python_tag}", file=sys.stderr)
+    sys.exit(1)
+
+# Verify platform tag is a manylinux variant (CPU-only)
+if not re.match(r'^manylinux_\d+_\d+_(x86_64|aarch64)$', platform_tag):
+    print(f"ERROR: Unexpected platform tag: {platform_tag} (expected manylinux variant)", file=sys.stderr)
     sys.exit(1)
 
 # Output provenance record

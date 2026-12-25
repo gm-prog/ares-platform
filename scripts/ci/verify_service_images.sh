@@ -520,6 +520,7 @@ python3 - <<'PYVALIDATE'
 import json
 import os
 import sys
+import re
 
 evidence_file = os.environ["EVIDENCE_JSONL"]
 required_services = {"incident_service", "anomaly_service", "payment_service", "base_service"}
@@ -533,7 +534,25 @@ required_stages_by_service = {
     "base_service": base_stages,
 }
 
+# Stage-specific required fields
+stage_required_fields = {
+    "base": ["service", "stage", "base_ref", "base_digest"],
+    "built": ["service", "stage", "built_ref", "built_digest", "built_platform"],
+    "runtime": ["service", "stage", "image_digest", "python_version", "runtime_verification"],
+    "pip_check": ["service", "stage", "image_digest", "pip_check"],
+    "production_isolation": ["service", "stage", "image_digest", "isolation_report"],
+    "critical_checks": ["service", "stage", "image_digest", "critical_check"],
+    "in_image_tests": ["service", "stage", "image_digest", "test_requirements", "test_command", "test_summary", "production_image_digest_after_tests"],
+    "torch_provenance": ["service", "stage", "image_digest", "provenance"],
+    "complete": ["service", "stage", "built_ref", "built_digest", "status"],
+}
+
+# SHA256 digest pattern
+sha256_pattern = re.compile(r'^sha256:[a-f0-9]{64}$')
+
 found_services = {}
+found_records = {}  # (service, stage) -> record
+built_digests = {}  # service -> built_digest
 line_count = 0
 errors = []
 
@@ -557,20 +576,69 @@ with open(evidence_file, 'r') as f:
             errors.append(f"Line {line_num}: not a JSON object")
             continue
         
+        # Check service field
         if "service" not in record:
             errors.append(f"Line {line_num}: missing 'service' field")
-            service = None
-        else:
-            service = record["service"]
-            if service not in found_services:
-                found_services[service] = set()
+            continue
+        service = record["service"]
+        if service not in required_services:
+            errors.append(f"Line {line_num}: unknown service '{service}'")
+            continue
         
+        # Check stage field
         if "stage" not in record:
             errors.append(f"Line {line_num}: missing 'stage' field")
-        else:
-            stage = record["stage"]
-            if service is not None and service in found_services:
-                found_services[service].add(stage)
+            continue
+        stage = record["stage"]
+        if stage not in stage_required_fields:
+            errors.append(f"Line {line_num}: unknown stage '{stage}'")
+            continue
+        
+        # Check for duplicates
+        key = (service, stage)
+        if key in found_records:
+            errors.append(f"Line {line_num}: duplicate record for service={service}, stage={stage}")
+            continue
+        found_records[key] = record
+        
+        if service not in found_services:
+            found_services[service] = set()
+        found_services[service].add(stage)
+        
+        # Check required fields for this stage
+        required_fields = stage_required_fields[stage]
+        for field in required_fields:
+            if field not in record:
+                errors.append(f"Line {line_num}: missing required field '{field}' for stage '{stage}'")
+            elif not record[field] and record[field] != 0:  # Allow 0 but not empty/None
+                errors.append(f"Line {line_num}: empty value for required field '{field}' in stage '{stage}'")
+        
+        # Validate SHA256 digests
+        for field in ["base_digest", "built_digest", "image_digest", "production_image_digest_after_tests"]:
+            if field in record and record[field]:
+                if not sha256_pattern.match(str(record[field])):
+                    errors.append(f"Line {line_num}: invalid SHA256 format for '{field}': {record[field]}")
+        
+        # Track built digest for consistency checking
+        if stage == "built" and "built_digest" in record:
+            built_digests[service] = record["built_digest"]
+        
+        # Check image digest consistency
+        if stage in ["runtime", "pip_check", "production_isolation", "critical_checks", "in_image_tests"]:
+            if "image_digest" in record and service in built_digests:
+                if record["image_digest"] != built_digests[service]:
+                    errors.append(f"Line {line_num}: image_digest mismatch in stage '{stage}': expected {built_digests[service]}, got {record['image_digest']}")
+        
+        # Check post-test digest equals built digest
+        if stage == "in_image_tests" and "production_image_digest_after_tests" in record:
+            if service in built_digests:
+                if record["production_image_digest_after_tests"] != built_digests[service]:
+                    errors.append(f"Line {line_num}: post-test digest differs from built digest for service '{service}'")
+        
+        # Check completion status
+        if stage == "complete":
+            if "status" in record and record["status"] != "verified":
+                errors.append(f"Line {line_num}: completion status is not 'verified': {record['status']}")
 
 if errors:
     print("JSONL validation errors:", file=sys.stderr)
@@ -592,7 +660,7 @@ for service in required_services:
         print(f"ERROR: Service {service} missing stages: {missing_stages}", file=sys.stderr)
         sys.exit(1)
 
-print(f"JSONL validation passed: {line_count} records for {len(found_services)} services, all required stages present")
+print(f"JSONL validation passed: {line_count} records for {len(found_services)} services, all required stages present, all fields validated")
 PYVALIDATE
 
 echo "Phase 0b runtime evidence checks passed for all four service images."

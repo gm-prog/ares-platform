@@ -14,7 +14,7 @@ def test_provenance_accepts_valid_artifact():
         "install": [
             {
                 "download_info": {
-                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-linux_x86_64.whl",
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-manylinux_2_28_x86_64.whl",
                     "archive_info": {
                         "hash": "sha256=" + "a" * 64
                     }
@@ -52,7 +52,7 @@ def test_provenance_accepts_valid_artifact():
         assert provenance['verification_status'] == 'verified'
         assert provenance['sha256'] == 'a' * 64
         assert provenance['python_tag'] == 'cp315'
-        assert provenance['platform_tag'] == 'linux_x86_64'
+        assert provenance['platform_tag'] == 'manylinux_2_28_x86_64'
         assert provenance['wheel_url'].startswith('https://download.pytorch.org/whl/cpu/')
     finally:
         Path(report_file).unlink(missing_ok=True)
@@ -66,7 +66,7 @@ def test_provenance_rejects_incorrect_hash():
         "install": [
             {
                 "download_info": {
-                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-linux_x86_64.whl",
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-manylinux_2_28_x86_64.whl",
                     "archive_info": {
                         "hash": "md5=invalid_format"  # Wrong hash format
                     }
@@ -107,7 +107,7 @@ def test_provenance_rejects_unexpected_origin():
         "install": [
             {
                 "download_info": {
-                    "url": "https://example.com/torch-2.16.0%2Bcpu-cp315-cp315-linux_x86_64.whl",
+                    "url": "https://example.com/torch-2.16.0%2Bcpu-cp315-cp315-manylinux_2_28_x86_64.whl",
                     "archive_info": {
                         "hash": "sha256=" + "a" * 64
                     }
@@ -148,7 +148,7 @@ def test_provenance_rejects_missing_metadata():
         "install": [
             {
                 "download_info": {
-                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-linux_x86_64.whl",
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-manylinux_2_28_x86_64.whl",
                     "archive_info": {
                         "hash": "sha256=" + "a" * 64
                     }
@@ -186,14 +186,14 @@ def test_provenance_rejects_unsupported_version():
         "install": [
             {
                 "download_info": {
-                    "url": "https://download.pytorch.org/whl/cpu/torch-2.15.0-cp315-cp315-linux_x86_64.whl",
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp315-cp315-manylinux_2_28_x86_64.whl",
                     "archive_info": {
                         "hash": "sha256=" + "a" * 64
                     }
                 },
                 "metadata": {
                     "name": "torch",
-                    "version": "2.15.0"  # Wrong version
+                    "version": "2.15.0+cpu"  # Wrong version
                 }
             }
         ]
@@ -267,7 +267,7 @@ def test_provenance_rejects_missing_hash():
         "install": [
             {
                 "download_info": {
-                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-linux_x86_64.whl",
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-manylinux_2_28_x86_64.whl",
                     "archive_info": {}
                 },
                 "metadata": {
@@ -353,7 +353,7 @@ def test_provenance_rejects_unrelated_host():
         "install": [
             {
                 "download_info": {
-                    "url": "https://example.com/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-linux_x86_64.whl",
+                    "url": "https://example.com/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-manylinux_2_28_x86_64.whl",
                     "archive_info": {
                         "hash": "sha256=" + "a" * 64
                     }
@@ -394,7 +394,7 @@ def test_provenance_rejects_lookalike_domain():
         "install": [
             {
                 "download_info": {
-                    "url": "https://download.pytorch.org.evil.com/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-linux_x86_64.whl",
+                    "url": "https://download.pytorch.org.evil.com/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-manylinux_2_28_x86_64.whl",
                     "archive_info": {
                         "hash": "sha256=" + "a" * 64
                     }
@@ -435,7 +435,7 @@ def test_provenance_rejects_non_https():
         "install": [
             {
                 "download_info": {
-                    "url": "http://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-linux_x86_64.whl",
+                    "url": "http://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-manylinux_2_28_x86_64.whl",
                     "archive_info": {
                         "hash": "sha256=" + "a" * 64
                     }
@@ -476,7 +476,7 @@ def test_provenance_rejects_path_outside_whl_cpu():
         "install": [
             {
                 "download_info": {
-                    "url": "https://download.pytorch.org/whl/gpu/torch-2.16.0%2Bcpu-cp315-cp315-linux_x86_64.whl",
+                    "url": "https://download.pytorch.org/whl/gpu/torch-2.16.0%2Bcpu-cp315-cp315-manylinux_2_28_x86_64.whl",
                     "archive_info": {
                         "hash": "sha256=" + "a" * 64
                     }
@@ -518,7 +518,7 @@ def test_provenance_rejects_malformed_sha256():
         "install": [
             {
                 "download_info": {
-                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-linux_x86_64.whl",
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-manylinux_2_28_x86_64.whl",
                     "archive_info": {
                         "hash": "sha256=abc123"  # Too short
                     }
@@ -559,7 +559,7 @@ def test_provenance_rejects_non_hex_sha256():
         "install": [
             {
                 "download_info": {
-                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-linux_x86_64.whl",
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp315-cp315-manylinux_2_28_x86_64.whl",
                     "archive_info": {
                         "hash": "sha256=" + "g" * 64  # 'g' is not hex
                     }

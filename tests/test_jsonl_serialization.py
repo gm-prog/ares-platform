@@ -146,17 +146,24 @@ def test_jsonl_validation_accepts_complete_record():
 
     with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.jsonl') as f:
         evidence_file = f.name
-        # Write minimal complete evidence for all services
+        # Write minimal complete evidence for all services with all required fields
+        built_digest = 'sha256:' + 'a'*64
         base_stages = ["base", "built", "runtime", "pip_check", "production_isolation",
                       "critical_checks", "in_image_tests", "complete"]
         services = ["incident_service", "anomaly_service", "payment_service", "base_service"]
 
         for service in services:
-            for stage in base_stages:
-                f.write(f'{{"service": "{service}", "stage": "{stage}"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "base", "base_ref": "test", "base_digest": "{built_digest}"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "built", "built_ref": "test", "built_digest": "{built_digest}", "built_platform": "linux/amd64"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "runtime", "image_digest": "{built_digest}", "python_version": "3.15.3", "runtime_verification": "{{}}"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "pip_check", "image_digest": "{built_digest}", "pip_check": "ok"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "production_isolation", "image_digest": "{built_digest}", "isolation_report": "{{}}"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "critical_checks", "image_digest": "{built_digest}", "critical_check": "{{}}"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "in_image_tests", "image_digest": "{built_digest}", "test_requirements": "test.txt", "test_command": "pytest", "test_summary": "1 passed", "production_image_digest_after_tests": "{built_digest}"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "complete", "built_ref": "test", "built_digest": "{built_digest}", "status": "verified"}}\n')
             # Add torch_provenance for anomaly_service
             if service == "anomaly_service":
-                f.write(f'{{"service": "{service}", "stage": "torch_provenance"}}\n')
+                f.write(f'{{"service": "{service}", "stage": "torch_provenance", "image_digest": "{built_digest}", "provenance": "{{}}"}}\n')
 
     test_script = f"""
 #!/usr/bin/env bash
@@ -252,13 +259,18 @@ def test_jsonl_validation_requires_torch_provenance_for_anomaly():
     with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.jsonl') as f:
         evidence_file = f.name
         # Write complete evidence for all services EXCEPT torch_provenance for anomaly
-        base_stages = ["base", "built", "runtime", "pip_check", "production_isolation",
-                      "critical_checks", "in_image_tests", "complete"]
+        built_digest = 'sha256:' + 'a'*64
         services = ["incident_service", "anomaly_service", "payment_service", "base_service"]
 
         for service in services:
-            for stage in base_stages:
-                f.write(f'{{"service": "{service}", "stage": "{stage}"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "base", "base_ref": "test", "base_digest": "{built_digest}"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "built", "built_ref": "test", "built_digest": "{built_digest}", "built_platform": "linux/amd64"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "runtime", "image_digest": "{built_digest}", "python_version": "3.15.3", "runtime_verification": "{{}}"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "pip_check", "image_digest": "{built_digest}", "pip_check": "ok"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "production_isolation", "image_digest": "{built_digest}", "isolation_report": "{{}}"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "critical_checks", "image_digest": "{built_digest}", "critical_check": "{{}}"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "in_image_tests", "image_digest": "{built_digest}", "test_requirements": "test.txt", "test_command": "pytest", "test_summary": "1 passed", "production_image_digest_after_tests": "{built_digest}"}}\n')
+            f.write(f'{{"service": "{service}", "stage": "complete", "built_ref": "test", "built_digest": "{built_digest}", "status": "verified"}}\n')
         # Deliberately omit torch_provenance for anomaly_service
 
     test_script = f"""
