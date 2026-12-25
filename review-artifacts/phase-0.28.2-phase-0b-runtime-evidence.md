@@ -1,16 +1,17 @@
 # Phase 0.28.2 Phase 0b Runtime Evidence
 
-**Status: PENDING CI EVIDENCE.** This artifact records Phase 0b runtime-support
-alignment under the implementation authorization in
+**Status: PHASE 0B RUNTIME EVIDENCE COMPLETE FOR CI RUN `51794934336`.** All
+four built service-image records below are populated from the actual CI run
+output and its downloaded runtime-evidence artifact. This artifact records
+Phase 0b runtime-support alignment under the implementation authorization in
 `review-artifacts/phase-0.28.2-implementation-authorization-proposal.md`
 (Section 2.1 item 1, Section 5 Phase 0b, Section 6 item 6). It covers Phase 0b
 only. It does not start Phase 1 and does not record any production deployment,
 migration, DDL, identity, or production-state change.
 
-Implementation-evidence fields that have not yet been observed in CI are marked
-`PENDING`. They must be replaced from the cited CI run output before this
-artifact is treated as Phase 0b exit-gate evidence. A `PENDING` field is not a
-`PASS`.
+Fresh CI on the commit that adds this artifact update, and independent review
+under Section 8, remain merge gates; this document does not assert that an
+independent review has occurred and does not merge the implementation PR.
 
 ## Authorization and evidence source
 
@@ -20,26 +21,39 @@ artifact is treated as Phase 0b exit-gate evidence. A `PENDING` field is not a
 - Implementation branch base: `9641be7d138328620dce8a3a65e3afd22b709d13`
   (`origin/main` at implementation start; branch
   `feat/phase-0b-runtime-alignment`).
-- CI run URL and head SHA: **PENDING**
-- CI job `build-containers` result: **PENDING**
-- CI runtime evidence artifact: `phase-0b-runtime-evidence` (**PENDING** run)
-- CI script: `scripts/ci/verify_service_images.sh`
-- CI workflow: `.github/workflows/ci.yml`
-
-The CI script builds all four service images with `--pull --platform
-linux/amd64`, records each built image's exact image ID (`{{.Id}}`), checks the
-built platform, verifies the actual Python interpreter, `pip check`, production
-image isolation, and service-specific critical dependencies/behavior inside
-that exact image, and runs the service tests inside a temporary container layer
-derived from the exact production image digest. Test-only Python packages are
-installed into that ephemeral container layer from the service's
-`requirements-test.txt`; they are not part of the production image. Every CI
-evidence line is keyed by the service name and the exact built image digest.
+- Evidence-generating CI run: `51794934336` on implementation commit
+  `6eac99fe0626759f353cd8e6e77bd142ff739ae5`
+  (`https://github.com/gm-prog/ares-platform/actions/runs/51794934336`).
+- CI workflow: `.github/workflows/ci.yml`.
+- CI script: `scripts/ci/verify_service_images.sh`.
+- CI job `build-containers` (job ID `160125335773`):
+  `https://github.com/gm-prog/ares-platform/actions/runs/51794934336/job/160125335773`
+  - Result: `success` (completed `2026-12-25T13:53:44Z`).
+  - Downloaded job artifact: `phase-0b-runtime-evidence`
+    (file `phase-0b-evidence.jsonl`).
+- CI job `lint-and-test` (job ID `160124645140`): `success`.
+  - Support-floor assertion passed on Python `3.13.18`.
+  - `ruff check services/ scripts/`: `All checks passed!`.
+  - Full test suite: `1992 passed, 9 skipped, 2 warnings in 54.87s`.
+- CI job `hook-governance-windows` (job ID `160124644978`): `success`;
+  `scripts/test_git_hooks.py` on Python 3.13: `39 passed in 48.07s`.
+- The CI script builds all four service images with `--pull --platform
+  linux/amd64`, records each built image's exact image ID (`{{.Id}}`), checks
+  the built platform, verifies the actual Python interpreter, `pip check`,
+  production image isolation, and service-specific critical
+  dependencies/behavior inside that exact image, and runs the service tests
+  inside a temporary container layer derived from the exact production image
+  digest. Test-only Python packages are installed into that ephemeral container
+  layer from the service's `requirements-test.txt`; they are not part of the
+  production image. Every CI evidence line is keyed by the service name and the
+  exact built image digest.
 
 Docker image IDs are content-addressable configuration digests that include
 build metadata such as the image creation timestamp. A later rebuild of the
 same source can therefore have a different image ID; every CI run binds its own
-runtime/test results to the exact image ID it built and tested.
+runtime/test results to the exact image ID it built and tested. The digests in
+the four records below are the exact built service-image IDs tested by CI run
+`51794934336`.
 
 ## Owner-approved on-demand image re-pin policy
 
@@ -72,15 +86,16 @@ Initial-compliance status: all four service images use base references pinned
 by multi-arch manifest digest, and the policy and approval are recorded. As of
 `2026-12-25`, no re-pin event is yet due under the on-demand policy; initial
 images use the current official manifests verified for this evidence record.
-Ongoing compliance requires each subsequent triggered/due re-pin (or an
-explicit "no event yet due" entry) to be recorded in this artifact.
+Any re-pin due by the Phase 0b exit gate is completed (none due). Ongoing
+compliance requires each subsequent triggered/due re-pin (or an explicit "no
+event yet due" entry) to be recorded in this artifact.
 
 ## Runtime selection evaluation (pre-CI discovery probes)
 
-These are real pre-implementation compatibility probes run in read-only
-candidate containers against this worktree; they inform the runtime choice but
-do not substitute for the CI in-image results bound to built service-image
-digests below.
+These are actual pre-implementation compatibility probes run in read-only
+candidate containers against this worktree; they inform the runtime choice and
+are superseded for acceptance by the CI in-image results bound to built
+service-image digests below.
 
 - Verified official multi-arch manifests on 2026-12-25 with
   `docker buildx imagetools inspect`:
@@ -138,47 +153,57 @@ digests below.
 ### 1. `incident_service`
 
 - Built service image reference: `ares/incident-manager:ci`
-- Built service image digest (exact image ID tested by CI): **PENDING**
-- Built platform verification: **PENDING**
+- Built service image digest (exact image ID tested by CI):
+  `sha256:59af31e367c0804189b9c840ca38e20fa39725bbf6d03bcc784d624a72ba32bf`
+- Built platform verification: `linux/amd64` (recorded by CI `stage=built`).
 - Base image reference and digest:
   `python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a`
   (multi-arch manifest-list index digest; the tag includes patch version
-  3.15.3).
+  3.15.3). Stated separately from the built service-image digest above.
 - Dockerfile: `services/incident_service/Dockerfile`
 - Selected Python runtime: Python 3.15.3 (CPython).
 - Selection rationale: Incident production dependencies (FastAPI, Uvicorn,
   Pydantic) resolve cleanly on Python 3.15.3; pre-CI probe shows `pip check`
   clean and all 1110 service tests pass. No direct dependency restricts this
   service below 3.15; 3.15.3 is the current supported official patch.
-- Verified actual Python runtime inside built image (bound to built digest):
-  **PENDING** (CI must record interpreter version, implementation, full version,
-  executable, and platform under `stage=runtime` for the built image digest).
+- Verified actual Python runtime inside built image (bound to built digest
+  `sha256:59af31e...ba32bf`): Python `3.15.3` (`sys_version_info [3, 15, 3]`,
+  full version `3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]`), CPython,
+  executable `/usr/local/bin/python`, platform
+  `Linux-7.0.0-1024-azure-x86_64-with-glibc2.41` (CI `stage=runtime`).
 - Resolved critical production dependencies (bound to built digest):
-  **PENDING** (CI `stage=critical_checks`: FastAPI, Uvicorn, Pydantic versions).
-- Production `pip check`: **PENDING** (CI `stage=pip_check`).
-- Production isolation check (test-only tooling absent): **PENDING** (CI
-  `stage=production_isolation`; expected absent: `pytest`, `httpx`).
+  `fastapi 0.168.4`, `pydantic 2.14.4`, `uvicorn 0.58.0` (CI
+  `stage=critical_checks`). `services/incident_service/requirements.txt`
+  contains only FastAPI, Uvicorn, and Pydantic production requirements.
+- Production `pip check`: `No broken requirements found.` (CI
+  `stage=pip_check`, bound to built digest).
+- Production isolation check (test-only tooling absent): checked absent
+  `pytest`, `httpx`; unexpected present `[]` (CI `stage=production_isolation`).
 - In-image compatibility/smoke tests and results (bound to built digest):
-  **PENDING**. Command:
   `python -m pytest services/incident_service -q` inside the built image after
   installing test-only dependencies into an ephemeral container layer from
-  `services/incident_service/requirements-test.txt`; `pip check` also runs in
-  that layer.
+  `services/incident_service/requirements-test.txt`; `pip check` also ran in
+  that layer and passed. Result: `1110 passed, 1 warning in 7.48s`; production
+  image digest after tests remained
+  `sha256:59af31e367c0804189b9c840ca38e20fa39725bbf6d03bcc784d624a72ba32bf`
+  (CI `stage=in_image_tests`).
 - Incident-specific SQLite diagnostics (Section 6 item 2, Choice 2; bound to
-  built digest): **PENDING** CI values for Python version,
-  `sqlite3.sqlite_version`, `sqlite3.sqlite_version_info`, PRAGMA probes
-  (`foreign_keys`, `json_valid`, `user_version`), and route count. Pre-CI
-  discovery on Python 3.15.3 observed Python 3.15.3, SQLite 3.46.1
-  (`[3, 46, 1]`), `PRAGMA foreign_keys == 0`, `json_valid('{}') == 1`,
-  `PRAGMA user_version == 0`. This diagnostic does not establish an ARES
+  built digest): Python `3.15.3`; `sqlite3.sqlite_version` `3.46.1`;
+  `sqlite3.sqlite_version_info` `[3, 46, 1]`;
+  `PRAGMA foreign_keys` returned `[0]`; `json_valid('{}')` returned `1`;
+  `PRAGMA user_version` returned `0`; route count `17` (CI
+  `stage=critical_checks`). This diagnostic does not establish an ARES
   project-wide SQLite minimum; Choice 2 remains deferred/UNAPPROVED and no
   claim of execution on an older SQLite runtime is made.
 - Re-pin policy and approval: owner-approved on-demand, per-image policy
   recorded in Section 3 Choice 6; effective `2026-12-25`; approver `gm-prog`,
   decision date `2026-12-25`. No re-pin event is yet due as of `2026-12-25`;
   initial base pin date `2026-12-25`.
-- Evidence references: **PENDING** CI run URL/job and runtime-evidence artifact
-  for this built digest; Dockerfile
+- Evidence references: CI run `51794934336`
+  (`https://github.com/gm-prog/ares-platform/actions/runs/51794934336`) job
+  `build-containers` (`160125335773`) evidence lines `service=incident_service
+  stage=base|built|runtime|pip_check|production_isolation|critical_checks|in_image_tests|complete`;
+  workflow artifact `phase-0b-runtime-evidence`; Dockerfile
   `services/incident_service/Dockerfile`; requirements
   `services/incident_service/requirements.txt` and
   `services/incident_service/requirements-test.txt`; CI script
@@ -187,11 +212,13 @@ digests below.
 ### 2. `anomaly_service`
 
 - Built service image reference: `ares/anomaly-detector:ci`
-- Built service image digest (exact image ID tested by CI): **PENDING**
-- Built platform verification: **PENDING**
+- Built service image digest (exact image ID tested by CI):
+  `sha256:23ea19b7f903b6a2f8f64b86662537d0ae5b968a278e977fe5ae03708b3486f9`
+- Built platform verification: `linux/amd64` (recorded by CI `stage=built`).
 - Base image reference and digest:
   `python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a`
   (multi-arch manifest-list index digest; tag includes patch version 3.15.3).
+  Stated separately from the built service-image digest above.
 - Dockerfile: `services/anomaly_service/Dockerfile`
 - Selected Python runtime: Python 3.15.3 (CPython).
 - Selection rationale: CPU PyTorch wheel `torch==2.16.0+cpu` is available for
@@ -204,36 +231,47 @@ digests below.
   `services/anomaly_service/requirements-torch-cpu.txt` containing
   `--extra-index-url https://download.pytorch.org/whl/cpu` and
   `torch==2.16.0+cpu`. No unrelated dependency upgrade was made.
-- Verified actual Python runtime inside built image (bound to built digest):
-  **PENDING** (CI `stage=runtime` for the built image digest).
+- Verified actual Python runtime inside built image (bound to built digest
+  `sha256:23ea19bd...486f9`): Python `3.15.3` (`sys_version_info [3, 15, 3]`,
+  full version `3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]`), CPython,
+  executable `/usr/local/bin/python`, platform
+  `Linux-7.0.0-1024-azure-x86_64-with-glibc2.41` (CI `stage=runtime`).
 - Resolved critical production dependencies (bound to built digest):
-  **PENDING** (CI `stage=critical_checks`: FastAPI, Uvicorn, Pydantic, NumPy,
-  Torch versions).
+  `fastapi 0.168.4`, `numpy 2.5.5`, `pydantic 2.14.4`,
+  `torch 2.16.0+cpu`, `uvicorn 0.58.0` (CI `stage=critical_checks`).
 - CPU PyTorch verification inside built image (bound to built digest):
-  **PENDING** CI values for `torch.__version__`, installed `torch`
-  distribution version, `torch.version.cuda is None`, torch CUDA availability,
-  CUDA/NVIDIA/triton distribution absence, and model forward output shape.
-  Pre-CI discovery on Python 3.15.3 observed `2.16.0+cpu`,
-  `torch.version.cuda is None`, `torch.cuda.is_available() is False`, no
-  CUDA/NVIDIA/triton distributions, and successful model forward matmul.
-- Production `pip check`: **PENDING** (CI `stage=pip_check`).
-- Production isolation check (test-only tooling absent): **PENDING** (CI
-  `stage=production_isolation`; expected absent: `pytest`, `httpx`, `requests`;
-  `requests` is test-only for `scripts.payment_telemetry` imports and is not a
-  production anomaly requirement).
+  `torch.__version__ == "2.16.0+cpu"`; installed `torch` distribution version
+  `2.16.0+cpu`; `torch.version.cuda` `null` (Python `None`);
+  `torch.cuda.is_available()` `false`; CUDA/NVIDIA/triton distributions `[]`;
+  `MetricAutoencoder` forward output shape `[1, 2]`; route count `7` (CI
+  `stage=critical_checks`). These checks assert CPU-only behavior inside the
+  exact built image.
+- Production `pip check`: `No broken requirements found.` (CI
+  `stage=pip_check`, bound to built digest).
+- Production isolation check (test-only tooling absent): checked absent
+  `pytest`, `httpx`, `requests`; unexpected present `[]` (CI
+  `stage=production_isolation`). `requests` is test-only for
+  `scripts.payment_telemetry` imports and is not a production anomaly
+  requirement.
 - In-image compatibility/smoke tests and results (bound to built digest):
-  **PENDING**. Command:
   `python -m pytest services/anomaly_service -q` inside the built image after
   installing test-only dependencies into an ephemeral container layer from
-  `services/anomaly_service/requirements-test.txt`; `pip check` also runs in
-  that layer.
+  `services/anomaly_service/requirements-test.txt`; `pip check` also ran in
+  that layer and passed. Result: `127 passed, 1 warning in 2.61s`; production
+  image digest after tests remained
+  `sha256:23ea19b7f903b6a2f8f64b86662537d0ae5b968a278e977fe5ae03708b3486f9`
+  (CI `stage=in_image_tests`).
 - Re-pin policy and approval: owner-approved on-demand, per-image policy
   recorded in Section 3 Choice 6; effective `2026-12-25`; approver `gm-prog`,
   decision date `2026-12-25`. No re-pin event is yet due as of `2026-12-25`;
   initial base pin date `2026-12-25`.
-- Evidence references: **PENDING** CI run URL/job and runtime-evidence artifact
-  for this built digest; Dockerfile `services/anomaly_service/Dockerfile`;
-  requirements `services/anomaly_service/requirements.txt`,
+- Evidence references: CI run `51794934336`
+  (`https://github.com/gm-prog/ares-platform/actions/runs/51794934336`) job
+  `build-containers` (`160125335773`) evidence lines `service=anomaly_service
+  stage=base|built|runtime|pip_check|production_isolation|critical_checks|in_image_tests|complete`;
+  workflow artifact `phase-0b-runtime-evidence`; Dockerfile
+  `services/anomaly_service/Dockerfile`; requirements
+  `services/anomaly_service/requirements.txt`,
   `services/anomaly_service/requirements-torch-cpu.txt`, and
   `services/anomaly_service/requirements-test.txt`; CI script
   `scripts/ci/verify_service_images.sh`.
@@ -241,11 +279,13 @@ digests below.
 ### 3. `payment_service`
 
 - Built service image reference: `ares/payment-target:ci`
-- Built service image digest (exact image ID tested by CI): **PENDING**
-- Built platform verification: **PENDING**
+- Built service image digest (exact image ID tested by CI):
+  `sha256:2c00a4761f38d09bae003deb2cfa167c12a533acf35e2c5beaa0a960f436571a`
+- Built platform verification: `linux/amd64` (recorded by CI `stage=built`).
 - Base image reference and digest:
   `python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a`
   (multi-arch manifest-list index digest; tag includes patch version 3.15.3).
+  Stated separately from the built service-image digest above.
 - Dockerfile: `services/payment_service/Dockerfile`
 - Selected Python runtime: Python 3.15.3 (CPython).
 - Selection rationale: Payment production dependencies (FastAPI, Uvicorn,
@@ -253,39 +293,51 @@ digests below.
   `pip check` clean and all 3 service tests pass. No direct dependency
   restricts this service below 3.15; 3.15.3 is the current supported official
   patch.
-- Verified actual Python runtime inside built image (bound to built digest):
-  **PENDING** (CI `stage=runtime` for the built image digest).
+- Verified actual Python runtime inside built image (bound to built digest
+  `sha256:2c00a476...36571a`): Python `3.15.3` (`sys_version_info [3, 15, 3]`,
+  full version `3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]`), CPython,
+  executable `/usr/local/bin/python`, platform
+  `Linux-7.0.0-1024-azure-x86_64-with-glibc2.41` (CI `stage=runtime`).
 - Resolved critical production dependencies (bound to built digest):
-  **PENDING** (CI `stage=critical_checks`: FastAPI, Uvicorn, Pydantic, Requests
-  versions).
-- Production `pip check`: **PENDING** (CI `stage=pip_check`).
-- Production isolation check (test-only tooling absent): **PENDING** (CI
-  `stage=production_isolation`; expected absent: `pytest`).
+  `fastapi 0.168.4`, `pydantic 2.14.4`, `requests 2.34.2`,
+  `uvicorn 0.58.0` (CI `stage=critical_checks`); route count `8`.
+- Production `pip check`: `No broken requirements found.` (CI
+  `stage=pip_check`, bound to built digest).
+- Production isolation check (test-only tooling absent): checked absent
+  `pytest`; unexpected present `[]` (CI `stage=production_isolation`).
 - In-image compatibility/smoke tests and results (bound to built digest):
-  **PENDING**. Command:
   `python -m pytest services/payment_service/test_payment.py -q` inside the
   built image after copying the test file and installing test-only dependencies
   into an ephemeral container layer from
-  `services/payment_service/requirements-test.txt`; `pip check` also runs in
-  that layer.
+  `services/payment_service/requirements-test.txt`; `pip check` also ran in
+  that layer and passed. Result: `3 passed, 1 warning in 0.40s`; production
+  image digest after tests remained
+  `sha256:2c00a4761f38d09bae003deb2cfa167c12a533acf35e2c5beaa0a960f436571a`
+  (CI `stage=in_image_tests`).
 - Re-pin policy and approval: owner-approved on-demand, per-image policy
   recorded in Section 3 Choice 6; effective `2026-12-25`; approver `gm-prog`,
   decision date `2026-12-25`. No re-pin event is yet due as of `2026-12-25`;
   initial base pin date `2026-12-25`.
-- Evidence references: **PENDING** CI run URL/job and runtime-evidence artifact
-  for this built digest; Dockerfile `services/payment_service/Dockerfile`;
-  requirements `services/payment_service/requirements.txt` and
+- Evidence references: CI run `51794934336`
+  (`https://github.com/gm-prog/ares-platform/actions/runs/51794934336`) job
+  `build-containers` (`160125335773`) evidence lines `service=payment_service
+  stage=base|built|runtime|pip_check|production_isolation|critical_checks|in_image_tests|complete`;
+  workflow artifact `phase-0b-runtime-evidence`; Dockerfile
+  `services/payment_service/Dockerfile`; requirements
+  `services/payment_service/requirements.txt` and
   `services/payment_service/requirements-test.txt`; CI script
   `scripts/ci/verify_service_images.sh`.
 
 ### 4. `base_service`
 
 - Built service image reference: `ares/base-service:ci`
-- Built service image digest (exact image ID tested by CI): **PENDING**
-- Built platform verification: **PENDING**
+- Built service image digest (exact image ID tested by CI):
+  `sha256:e3bc575a597a8c21562b90135f45864f4375813aa4814844a8ff9588762a14c7`
+- Built platform verification: `linux/amd64` (recorded by CI `stage=built`).
 - Base image reference and digest:
   `python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0`
   (multi-arch manifest-list index digest; tag includes patch version 3.14.11).
+  Stated separately from the built service-image digest above.
 - Dockerfile: `services/base_service/Dockerfile`
 - Selected Python runtime: Python 3.14.11 (CPython).
 - Selection rationale: Base production suites pass identically on 3.13.18,
@@ -294,51 +346,63 @@ digests below.
   `httpx 0.29.0` publish Python classifiers only through Python 3.14
   (no Python 3.15 classifier). 3.14.11 is therefore the conservative
   evidence-based supported runtime rather than blindly selecting newest.
-- Verified actual Python runtime inside built image (bound to built digest):
-  **PENDING** (CI `stage=runtime` for the built image digest).
+- Verified actual Python runtime inside built image (bound to built digest
+  `sha256:e3bc575a...2a14c7`): Python `3.14.11` (`sys_version_info [3, 14, 11]`,
+  full version `3.14.11 (main, Dec 19 2026, 03:01:15) [GCC 14.2.0]`), CPython,
+  executable `/usr/local/bin/python`, platform
+  `Linux-7.0.0-1024-azure-x86_64-with-glibc2.41` (CI `stage=runtime`).
 - Resolved critical production dependencies (bound to built digest):
-  **PENDING** (CI `stage=critical_checks`: FastAPI, Uvicorn, Pydantic,
-  Prometheus client, Prometheus FastAPI instrumentator, python-json-logger,
-  httpx versions).
-- Production `pip check`: **PENDING** (CI `stage=pip_check`).
-- Production isolation check (test-only tooling absent): **PENDING** (CI
-  `stage=production_isolation`; expected absent: `pytest`).
+  `fastapi 0.168.4`, `httpx 0.29.0`, `prometheus-client 0.27.0`,
+  `prometheus-fastapi-instrumentator 8.1.1`, `pydantic 2.14.4`,
+  `python-json-logger 4.2.0`, `uvicorn 0.58.0` (CI `stage=critical_checks`);
+  route count `8`.
+- Production `pip check`: `No broken requirements found.` (CI
+  `stage=pip_check`, bound to built digest).
+- Production isolation check (test-only tooling absent): checked absent
+  `pytest`; unexpected present `[]` (CI `stage=production_isolation`).
 - In-image compatibility/smoke tests and results (bound to built digest):
-  **PENDING**. Command: `python -m pytest test_chaos.py -q` inside the built
-  image after copying the test file and installing test-only dependencies into
-  an ephemeral container layer from
-  `services/base_service/requirements-test.txt`; `pip check` also runs in that
-  layer.
+  `python -m pytest test_chaos.py -q` inside the built image after copying the
+  test file and installing test-only dependencies into an ephemeral container
+  layer from `services/base_service/requirements-test.txt`; `pip check` also
+  ran in that layer and passed. Result: `94 passed, 2 warnings in 0.80s`;
+  production image digest after tests remained
+  `sha256:e3bc575a597a8c21562b90135f45864f4375813aa4814844a8ff9588762a14c7`
+  (CI `stage=in_image_tests`).
 - Re-pin policy and approval: owner-approved on-demand, per-image policy
   recorded in Section 3 Choice 6; effective `2026-12-25`; approver `gm-prog`,
   decision date `2026-12-25`. No re-pin event is yet due as of `2026-12-25`;
   initial base pin date `2026-12-25`.
-- Evidence references: **PENDING** CI run URL/job and runtime-evidence artifact
-  for this built digest; Dockerfile `services/base_service/Dockerfile`;
-  requirements `services/base_service/requirements.txt` and
+- Evidence references: CI run `51794934336`
+  (`https://github.com/gm-prog/ares-platform/actions/runs/51794934336`) job
+  `build-containers` (`160125335773`) evidence lines `service=base_service
+  stage=base|built|runtime|pip_check|production_isolation|critical_checks|in_image_tests|complete`;
+  workflow artifact `phase-0b-runtime-evidence`; Dockerfile
+  `services/base_service/Dockerfile`; requirements
+  `services/base_service/requirements.txt` and
   `services/base_service/requirements-test.txt`; CI script
   `scripts/ci/verify_service_images.sh`.
 
-## Phase 0b Section 6 item 6 acceptance field status
+## Phase 0b Section 6 item 6 acceptance evidence matrix
 
-| Requirement field | Status |
-| --- | --- |
-| `pyproject.toml` support floor `requires-python >=3.13` | Configured; CI support-floor assertion **PENDING** |
-| Ruff/Black targets aligned to 3.13 | Configured; Ruff run **PENDING** |
-| CI executes on decided floor (Python 3.13) | Configured; CI job **PENDING** |
-| No Python 3.10 in CI/container definitions (no EOL risk record) | Verified in repository diff |
-| All four Dockerfiles updated to per-service digest-pinned Python runtime | Configured; CI base-reference and runtime verification **PENDING** |
-| CI builds all four service images on `linux/amd64` | Configured; **PENDING** CI run |
-| In-image compatibility/smoke tests for each exact built image digest | Script configured; **PENDING** CI results |
-| Verified actual Python runtime inside each built image, bound to exact digest | Script configured; **PENDING** CI results |
-| Built service-image reference/digest recorded separately from base reference/digest | Base refs recorded; built digests **PENDING** |
-| Resolved critical dependency versions verified through builds/tests | Script configured; **PENDING** CI results |
-| Anomaly CPU PyTorch verification inside built image | Script configured; **PENDING** CI results |
-| Test-only dependencies kept out of production images | Manifest split configured; CI isolation check **PENDING** |
-| Incident SQLite diagnostics bound to exact built digest | Script configured; **PENDING** CI results |
-| Owner-approved on-demand per-image re-pin policy and approval recorded | Recorded; approver `gm-prog`, date `2026-12-25` |
-| Initial-compliance image re-pin requirement (any re-pin due by exit gate completed) | No re-pin event yet due as of `2026-12-25`; initial pins verified |
-| Full existing suite green at base plus new CI checks | Existing suite locally/probed green on candidate runtimes; fresh CI **PENDING** |
+| Requirement field | Status | Evidence |
+| --- | --- | --- |
+| `pyproject.toml` support floor `requires-python >=3.13` | PASS | Config diff; CI support-floor assertion passed on Python 3.13.18 |
+| Ruff/Black targets aligned to 3.13 | PASS | `pyproject.toml`; CI support-floor assertion and `ruff check` passed |
+| CI executes on decided floor (Python 3.13) | PASS | `lint-and-test` passed 1992 tests on Python 3.13.18; `hook-governance-windows` passed 39 tests on Python 3.13 |
+| No Python 3.10 in CI/container definitions | PASS | CI and all four Dockerfiles updated; no EOL risk record needed |
+| All four Dockerfiles updated to per-service digest-pinned Python runtime | PASS | Four Dockerfiles pinned by manifest digest; CI base-reference checks and runtime verifications passed |
+| CI builds all four service images on `linux/amd64` | PASS | CI run `51794934336` `build-containers` built and recorded all four built platform `linux/amd64` digests |
+| In-image compatibility/smoke tests for each exact built image digest | PASS | Incident 1110 passed, Anomaly 127 passed, Payment 3 passed, Base 94 passed; each recorded against its exact built digest; digest unchanged after tests |
+| Verified actual Python runtime inside each built image, bound to exact digest | PASS | CI `stage=runtime`: Incident/Anomaly/Payment 3.15.3, Base 3.14.11, all bound to the exact built digests above |
+| Built service-image reference/digest recorded separately from base reference/digest | PASS | Four service records above |
+| Resolved critical dependency versions verified through builds/tests | PASS | CI `stage=critical_checks` and `pip check` for each image |
+| Anomaly CPU PyTorch verification inside built image | PASS | `torch 2.16.0+cpu`, `torch.version.cuda` None, CUDA unavailable, no CUDA/NVIDIA/triton distributions, model forward shape `[1, 2]`, `pip check` clean, tests 127 passed |
+| Test-only dependencies kept out of production images | PASS | `requirements-test.txt` installed only in ephemeral layers; production isolation checks found no test-only modules (`pytest`, and `httpx`/`requests` where applicable) |
+| Incident SQLite diagnostics bound to exact built digest | PASS | CI `stage=critical_checks`: Python 3.15.3, SQLite 3.46.1 (`[3, 46, 1]`), PRAGMAs `[0]`, `1`, `0`, route count 17 (diagnostic only; no project-wide SQLite minimum) |
+| Owner-approved on-demand per-image re-pin policy and approval recorded | PASS | Section 3 Choice 6 policy; approver `gm-prog`; decision/effective date `2026-12-25`; initial pins current; no re-pin yet due |
+| Initial-compliance re-pin requirement (any re-pin due by exit gate completed) | PASS | No re-pin event yet due as of `2026-12-25`; current official manifests pinned and verified |
+| Full existing suite green at base plus new CI checks | PASS | CI run `51794934336`: full suite 1992 passed, 9 skipped; `build-containers` in-image checks passed; Python 3.13 floor verified |
 
-**Overall Phase 0b exit-gate status: PENDING** (not PASS until all CI-bound
-fields are populated from actual CI evidence and the fresh CI run passes).
+**Overall Phase 0b Section 6 item 6 evidence status: PASS for CI run
+`51794934336`.** Merge remains gated on fresh CI for the commit that adds this
+runtime-evidence update and on independent review under Section 8.
