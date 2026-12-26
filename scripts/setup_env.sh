@@ -88,9 +88,19 @@ PY
 
 python -m pip install --upgrade pip setuptools wheel
 python -m pip install -r services/anomaly_service/requirements.txt
+TORCH_REPORT=""
+TORCH_PROVENANCE=""
+cleanup() {
+  if [[ -n "$TORCH_REPORT" ]]; then
+    rm -f -- "$TORCH_REPORT"
+  fi
+  if [[ -n "$TORCH_PROVENANCE" ]]; then
+    rm -f -- "$TORCH_PROVENANCE"
+  fi
+}
+trap cleanup EXIT
 TORCH_REPORT="$(mktemp)"
 TORCH_PROVENANCE="$(mktemp)"
-trap 'rm -f "$TORCH_REPORT" "$TORCH_PROVENANCE"' EXIT
 python -m pip install --force-reinstall --no-deps \
   --report "$TORCH_REPORT" \
   -r services/anomaly_service/requirements-torch-cpu.txt

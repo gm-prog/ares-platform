@@ -26,17 +26,28 @@ docker compose up --build
 The anomaly detector listens on port `8001`; the payment target listens on port `8002`; the Phase 0.24 incident manager listens on port `8003`. All three provide `/healthz`. Use `/api/v1/detect` on the anomaly service, `/api/v1/pay` on the payment target, and `/api/v1/telemetry/observations`, `/api/v1/alerts`, and `/api/v1/incidents` on the incident manager.
 
 The anomaly image targets `linux/amd64` because its pinned CPU PyTorch wheel
-contains the CPython 3.15 x86_64 build. Compose selects that platform for the
-anomaly service with `platform: linux/amd64`. On ARM64 hosts, Docker must have
-working x86_64 emulation (such as Docker Desktop's built-in emulation or QEMU)
-enabled to build and run the anomaly image; without emulation, use an amd64
-host.
+is the CPython 3.15 x86_64 (AMD64) build. Compose selects that platform for the
+anomaly service with `platform: linux/amd64`. The `scripts/setup_env.sh` setup
+path also requires Linux x86_64 with CPython 3.15 because it installs the same
+AMD64 CPU PyTorch wheel. ARM64 developer hosts require working x86_64 emulation
+(such as Docker Desktop's built-in emulation or QEMU) to use this setup path
+and the anomaly image; without emulation, use an x86_64 host.
 
 ## Runtime support and container Python versions
 
 The project-wide Python support floor is `>=3.13` (declared in `pyproject.toml`;
 Ruff and Black target `py313`). CI runs the test suite on Python 3.13 and
-builds, inspects, and tests each service image inside the built image.
+builds, inspects, and tests each service image inside the built image. This
+floor is separate from the stricter `scripts/setup_env.sh` requirement of Linux
+x86_64 with CPython 3.15 for the pinned AMD64 CPU PyTorch wheel.
+
+`scripts/ci/service_python_versions.json` is the CI expected-runtime
+configuration. It records the expected Python version for each service image.
+Service Dockerfiles retain their actual pinned base-image declarations. CI
+builds each image from its Dockerfile, inspects the resulting Python runtime in
+the built image, and checks that runtime against the expected versions in
+`service_python_versions.json`; CI does not generate Dockerfiles from that
+configuration file.
 
 Each service image uses an official Python base image pinned by its
 multi-arch manifest digest after per-service compatibility evaluation:

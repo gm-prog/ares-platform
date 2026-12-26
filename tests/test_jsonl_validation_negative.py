@@ -1,5 +1,6 @@
 """Negative tests for JSONL evidence validation."""
 
+import json
 import os
 import subprocess
 import sys
@@ -7,6 +8,22 @@ import tempfile
 from pathlib import Path
 
 import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PYTHON_VERSIONS = json.loads(
+    (ROOT / "scripts" / "ci" / "service_python_versions.json").read_text(
+        encoding="utf-8"
+    )
+)
+INCIDENT_PYTHON = PYTHON_VERSIONS["incident_service"]
+ANOMALY_PYTHON = PYTHON_VERSIONS["anomaly_service"]
+BASE_PYTHON = PYTHON_VERSIONS["base_service"]
+
+
+def previous_patch(version):
+    major, minor, patch = (int(part) for part in version.split("."))
+    return f"{major}.{minor}.{patch - 1}"
 
 
 def run_validator(jsonl_content):
@@ -270,7 +287,7 @@ def test_validator_rejects_wrong_runtime_object_types(
         ("service", []),
         ("python_version", 3153),
         ("python_full_version", []),
-        ("sys_version_info", "3.15.3"),
+        ("sys_version_info", INCIDENT_PYTHON),
         ("sys_version_info", [3, 15, True]),
         ("implementation", {}),
         ("executable", 1),
@@ -287,7 +304,9 @@ def test_validator_rejects_wrong_runtime_nested_field_types(
     )
 
 
-@pytest.mark.parametrize("expected", [None, 3153, "3.15.2", "3.14.11"])
+@pytest.mark.parametrize(
+    "expected", [None, 3153, previous_patch(INCIDENT_PYTHON), BASE_PYTHON]
+)
 def test_validator_rejects_missing_or_mismatched_expected_python(
     production_evidence, evidence_record, run_evidence_validator, expected
 ):
@@ -306,12 +325,14 @@ def test_validator_compares_nested_python_version_not_top_level(
     production_evidence, evidence_record, run_evidence_validator
 ):
     runtime = evidence_record(production_evidence, "incident_service", "runtime")
-    runtime["runtime_verification"]["python_version"] = "3.15.2"
-    runtime["python_version"] = "3.15.3"
+    mismatch = previous_patch(INCIDENT_PYTHON)
+    runtime["runtime_verification"]["python_version"] = mismatch
+    runtime["python_version"] = INCIDENT_PYTHON
     result = run_evidence_validator(production_evidence)
     assert_rejected(
         result,
-        "runtime_verification.python_version 3.15.2 does not match expected_python 3.15.3",
+        "runtime_verification.python_version "
+        f"{mismatch} does not match expected_python {INCIDENT_PYTHON}",
     )
 
 
@@ -319,7 +340,10 @@ def test_validator_rejects_inconsistent_runtime_version_info(
     production_evidence, evidence_record, run_evidence_validator
 ):
     runtime = evidence_record(production_evidence, "incident_service", "runtime")
-    runtime["runtime_verification"]["sys_version_info"] = [3, 15, 2]
+    mismatch = previous_patch(INCIDENT_PYTHON)
+    runtime["runtime_verification"]["sys_version_info"] = [
+        int(part) for part in mismatch.split(".")
+    ]
     assert_rejected(run_evidence_validator(production_evidence), "sys_version_info")
 
 
@@ -488,7 +512,7 @@ def test_validator_rejects_critical_runtime_version_mismatch(
 ):
     evidence_record(production_evidence, "base_service", "critical_checks")[
         "critical_check"
-    ]["python_version"] = "3.14.10"
+    ]["python_version"] = previous_patch(BASE_PYTHON)
     if reverse:
         production_evidence.reverse()
     assert_rejected(
@@ -517,16 +541,20 @@ def test_validator_rejects_consistently_rewritten_wrong_service_runtime(
     production_evidence, evidence_record, run_evidence_validator
 ):
     runtime = evidence_record(production_evidence, "anomaly_service", "runtime")
-    runtime["expected_python"] = "3.14.11"
-    runtime["runtime_verification"]["python_version"] = "3.14.11"
-    runtime["runtime_verification"]["python_full_version"] = "3.14.11 (test fixture)"
-    runtime["runtime_verification"]["sys_version_info"] = [3, 14, 11]
+    runtime["expected_python"] = BASE_PYTHON
+    runtime["runtime_verification"]["python_version"] = BASE_PYTHON
+    runtime["runtime_verification"]["python_full_version"] = (
+        f"{BASE_PYTHON} (test fixture)"
+    )
+    runtime["runtime_verification"]["sys_version_info"] = [
+        int(part) for part in BASE_PYTHON.split(".")
+    ]
     evidence_record(production_evidence, "anomaly_service", "critical_checks")[
         "critical_check"
-    ]["python_version"] = "3.14.11"
+    ]["python_version"] = BASE_PYTHON
     assert_rejected(
         run_evidence_validator(production_evidence),
-        "'expected_python' for service 'anomaly_service' must be 3.15.3",
+        f"'expected_python' for service 'anomaly_service' must be {ANOMALY_PYTHON}",
     )
 
 

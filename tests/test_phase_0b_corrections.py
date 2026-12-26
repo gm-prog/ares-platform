@@ -4,6 +4,14 @@ import json
 from pathlib import Path
 
 
+ROOT = Path(__file__).resolve().parents[1]
+PYTHON_VERSIONS = json.loads(
+    (ROOT / "scripts" / "ci" / "service_python_versions.json").read_text(
+        encoding="utf-8"
+    )
+)
+
+
 def test_pytorch_requirements_uses_index_url():
     """Correction A: PyTorch requirements must use --index-url for source isolation."""
     req_file = (
@@ -64,10 +72,20 @@ def test_setup_env_verifies_venv_python():
     assert "--force-reinstall" in content
     assert '--report "$TORCH_REPORT"' in content
     assert "bash scripts/verify_torch_provenance.sh" in content
+    anomaly_parts = [
+        int(part) for part in PYTHON_VERSIONS["anomaly_service"].split(".")
+    ]
+    anomaly_major, anomaly_minor = anomaly_parts[:2]
     assert (
-        "platform.machine()" in content and "sys.version_info[:2] != (3, 15)" in content
+        "platform.machine()" in content
+        and f"sys.version_info[:2] != ({anomaly_major}, {anomaly_minor})" in content
     )
-    assert 'trap \'rm -f "$TORCH_REPORT" "$TORCH_PROVENANCE"\' EXIT' in content
+    assert "trap cleanup EXIT" in content
+    cleanup_trap = content.index("trap cleanup EXIT")
+    assert content.index('TORCH_REPORT=""') < cleanup_trap
+    assert content.index('TORCH_PROVENANCE=""') < cleanup_trap
+    assert cleanup_trap < content.index('TORCH_REPORT="$(mktemp)"')
+    assert cleanup_trap < content.index('TORCH_PROVENANCE="$(mktemp)"')
 
     # Must not silently delete .venv in executed commands (not in error messages)
     # Check only non-comment, non-echo lines for destructive commands
@@ -113,16 +131,18 @@ def test_independent_image_pins():
 
 
 def test_service_python_versions_are_centralized():
-    versions_file = (
-        Path(__file__).parent.parent / "scripts" / "ci" / "service_python_versions.json"
-    )
-    versions = json.loads(versions_file.read_text(encoding="utf-8"))
-    assert versions == {
-        "incident_service": "3.15.3",
-        "anomaly_service": "3.15.3",
-        "payment_service": "3.15.3",
-        "base_service": "3.14.11",
+    versions_file = ROOT / "scripts" / "ci" / "service_python_versions.json"
+    assert json.loads(versions_file.read_text(encoding="utf-8")) == PYTHON_VERSIONS
+    assert set(PYTHON_VERSIONS) == {
+        "incident_service",
+        "anomaly_service",
+        "payment_service",
+        "base_service",
     }
+    for version in PYTHON_VERSIONS.values():
+        parts = version.split(".")
+        assert len(parts) == 3 and all(part.isdigit() for part in parts), version
+        assert tuple(int(part) for part in parts) >= (3, 13), version
 
     script = (versions_file.parent / "verify_service_images.sh").read_text(
         encoding="utf-8"

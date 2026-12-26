@@ -1,6 +1,7 @@
 """Negative tests for PyTorch provenance validation."""
 
 import json
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -15,10 +16,16 @@ def run_provenance_check(report_data):
         report_file = f.name
 
     output_file = tempfile.mktemp(suffix=".json")
+    bash = shutil.which("bash") or "bash"
 
     try:
         result = subprocess.run(
-            ["bash", "scripts/verify_torch_provenance.sh", report_file, output_file],
+            [
+                bash,
+                "scripts/verify_torch_provenance.sh",
+                Path(report_file).as_posix(),
+                Path(output_file).as_posix(),
+            ],
             capture_output=True,
             text=True,
             timeout=10,
@@ -240,9 +247,7 @@ def test_provenance_rejection_never_leaks_url_secrets(url, expected_error):
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
     assert expected_error in stderr
-    assert "https://" not in stderr
-    assert "http://" not in stderr
-    for secret in (
+    secret_tokens = (
         "CANARY_QUERY_SECRET",
         "CANARY_PASSWORD",
         "alice",
@@ -250,8 +255,13 @@ def test_provenance_rejection_never_leaks_url_secrets(url, expected_error):
         "CANARY_PATH_SECRET",
         "CANARY_PORT",
         "signature=",
-    ):
-        assert secret not in stderr
+    )
+    for stream in (stdout, stderr):
+        assert url not in stream
+        assert "https://" not in stream
+        assert "http://" not in stream
+        for secret in secret_tokens:
+            assert secret not in stream
 
 
 def test_provenance_rejects_cuda_wheel():

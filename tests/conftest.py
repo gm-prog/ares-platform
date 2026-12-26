@@ -17,15 +17,37 @@ PYTHON_VERSIONS = json.loads(
         encoding="utf-8"
     )
 )
-BASE_315 = "python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a"
-BASE_314 = "python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0"
+BASE_IMAGE_DIGESTS = {
+    "incident_service": "sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a",
+    "anomaly_service": "sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a",
+    "payment_service": "sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a",
+    "base_service": "sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0",
+}
+FULL_VERSION_SUFFIXES = {
+    "incident_service": "(main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
+    "anomaly_service": "(main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
+    "payment_service": "(main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
+    "base_service": "(main, Dec 19 2026, 03:01:15) [GCC 14.2.0]",
+}
+
+
+def base_image(service):
+    version = PYTHON_VERSIONS[service]
+    return f"python:{version}-slim-trixie@{BASE_IMAGE_DIGESTS[service]}"
+
+
+def full_version(service):
+    version = PYTHON_VERSIONS[service]
+    return f"{version} {FULL_VERSION_SUFFIXES[service]}"
+
+
 SERVICES = {
     "incident_service": {
         "ref": "ares/incident-manager:ci",
-        "base": BASE_315,
+        "base": base_image("incident_service"),
         "digest": "sha256:6ea1da9436d6ea5f804ca3382b3331c9d4711d90757043c196210225f861b129",
         "python": PYTHON_VERSIONS["incident_service"],
-        "full": "3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
+        "full": full_version("incident_service"),
         "routes": 17,
         "deps": {"fastapi": "0.168.5", "uvicorn": "0.58.0", "pydantic": "2.14.4"},
         "absent": ["pytest", "httpx"],
@@ -34,10 +56,10 @@ SERVICES = {
     },
     "anomaly_service": {
         "ref": "ares/anomaly-detector:ci",
-        "base": BASE_315,
+        "base": base_image("anomaly_service"),
         "digest": "sha256:a1e4eab92f2404d44cff7948dfee78332299503b92057a3475245eed9abfb137",
         "python": PYTHON_VERSIONS["anomaly_service"],
-        "full": "3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
+        "full": full_version("anomaly_service"),
         "routes": 7,
         "deps": {
             "fastapi": "0.168.5",
@@ -52,10 +74,10 @@ SERVICES = {
     },
     "payment_service": {
         "ref": "ares/payment-target:ci",
-        "base": BASE_315,
+        "base": base_image("payment_service"),
         "digest": "sha256:9ed55b3d1ccd8f0d6b3c2ccc9313cb64c0f563b0c40333fd5542a7b26193fbbe",
         "python": PYTHON_VERSIONS["payment_service"],
-        "full": "3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
+        "full": full_version("payment_service"),
         "routes": 8,
         "deps": {
             "fastapi": "0.168.5",
@@ -69,10 +91,10 @@ SERVICES = {
     },
     "base_service": {
         "ref": "ares/base-service:ci",
-        "base": BASE_314,
+        "base": base_image("base_service"),
         "digest": "sha256:2e57c48c56d346baca5a9db8a2ca28d8a512bcd77403bd36ffc3e18e38487fa9",
         "python": PYTHON_VERSIONS["base_service"],
-        "full": "3.14.11 (main, Dec 19 2026, 03:01:15) [GCC 14.2.0]",
+        "full": full_version("base_service"),
         "routes": 8,
         "deps": {
             "fastapi": "0.168.5",
