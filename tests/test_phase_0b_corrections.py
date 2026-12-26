@@ -1,11 +1,7 @@
 """Tests for Phase 0b review corrections (A-F)."""
 
 import json
-import subprocess
-import sys
 from pathlib import Path
-
-import pytest
 
 
 def test_pytorch_requirements_uses_index_url():
