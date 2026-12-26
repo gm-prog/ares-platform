@@ -197,17 +197,35 @@ def test_provenance_rejects_url_path_mismatch():
 
 
 @pytest.mark.parametrize(
-    "url",
+    ("url", "expected_error"),
     [
-        "https://download.pytorch.org/whl/cpu/invalid.whl?signature=CANARY_QUERY_SECRET",
-        "https://alice:CANARY_PASSWORD@download.pytorch.org/whl/cpu/invalid.whl",
-        "http://download.pytorch.org/whl/cpu/invalid.whl#CANARY_FRAGMENT_SECRET",
-        "https://download.pytorch.org:8443/whl/cpu/invalid.whl",
-        "https://download.pytorch.org/whl/private/CANARY_PATH_SECRET.whl",
-        "https://download.pytorch.org:CANARY_PORT/whl/cpu/invalid.whl",
+        (
+            "https://download.pytorch.org/whl/cpu/invalid.whl?signature=CANARY_QUERY_SECRET",
+            "URL contains query string or fragment",
+        ),
+        (
+            "https://alice:CANARY_PASSWORD@download.pytorch.org/whl/cpu/invalid.whl",
+            "URL contains credentials",
+        ),
+        (
+            "http://download.pytorch.org/whl/cpu/invalid.whl#CANARY_FRAGMENT_SECRET",
+            "URL contains query string or fragment",
+        ),
+        (
+            "https://download.pytorch.org:8443/whl/cpu/invalid.whl",
+            "URL contains non-standard port",
+        ),
+        (
+            "https://download.pytorch.org/whl/private/CANARY_PATH_SECRET.whl",
+            "URL path outside /whl/cpu/",
+        ),
+        (
+            "https://download.pytorch.org:CANARY_PORT/whl/cpu/invalid.whl",
+            "Failed to parse URL",
+        ),
     ],
 )
-def test_provenance_rejection_never_leaks_url_secrets(url):
+def test_provenance_rejection_never_leaks_url_secrets(url, expected_error):
     report = {
         "install": [
             {
@@ -221,6 +239,7 @@ def test_provenance_rejection_never_leaks_url_secrets(url):
     }
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
+    assert expected_error in stderr
     assert "https://" not in stderr
     assert "http://" not in stderr
     for secret in (
