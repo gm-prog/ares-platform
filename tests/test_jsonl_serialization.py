@@ -6,6 +6,15 @@ import tempfile
 from pathlib import Path
 
 
+ROOT = Path(__file__).resolve().parents[1]
+PYTHON_VERSIONS = json.loads(
+    (ROOT / "scripts" / "ci" / "service_python_versions.json").read_text(
+        encoding="utf-8"
+    )
+)
+INCIDENT_PYTHON = PYTHON_VERSIONS["incident_service"]
+
+
 def extract_record_function():
     """Extract the record() function from verify_service_images.sh."""
     script = Path("scripts/ci/verify_service_images.sh").read_text()
@@ -165,12 +174,12 @@ def test_jsonl_validation_accepts_representative_production_runtime(
         "service": "incident_service",
         "stage": "runtime",
         "image_digest": "sha256:6ea1da9436d6ea5f804ca3382b3331c9d4711d90757043c196210225f861b129",
-        "expected_python": "3.15.3",
+        "expected_python": INCIDENT_PYTHON,
         "runtime_verification": {
             "service": "incident_service",
-            "python_version": "3.15.3",
-            "python_full_version": "3.15.3 (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
-            "sys_version_info": [3, 15, 3],
+            "python_version": INCIDENT_PYTHON,
+            "python_full_version": f"{INCIDENT_PYTHON} (main, Dec 19 2026, 03:00:16) [GCC 14.2.0]",
+            "sys_version_info": [int(part) for part in INCIDENT_PYTHON.split(".")],
             "implementation": "CPython",
             "executable": "/usr/local/bin/python",
             "platform": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.41",
