@@ -1,4 +1,5 @@
 """Negative tests for PyTorch provenance validation."""
+
 import json
 import subprocess
 import tempfile
@@ -9,18 +10,18 @@ import pytest
 
 def run_provenance_check(report_data):
     """Run the provenance verification script and return (returncode, stdout, stderr)."""
-    with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.json') as f:
+    with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".json") as f:
         json.dump(report_data, f)
         report_file = f.name
-    
-    output_file = tempfile.mktemp(suffix='.json')
-    
+
+    output_file = tempfile.mktemp(suffix=".json")
+
     try:
         result = subprocess.run(
-            ['bash', 'scripts/verify_torch_provenance.sh', report_file, output_file],
+            ["bash", "scripts/verify_torch_provenance.sh", report_file, output_file],
             capture_output=True,
             text=True,
-            timeout=10
+            timeout=10,
         )
         return result.returncode, result.stdout, result.stderr
     finally:
@@ -31,13 +32,15 @@ def run_provenance_check(report_data):
 def test_provenance_rejects_url_with_query_string():
     """Test that provenance verification rejects URLs with query strings."""
     report = {
-        "install": [{
-            "metadata": {"name": "torch", "version": "2.16.0+cpu"},
-            "download_info": {
-                "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu-cp315-cp315-manylinux_2_28_x86_64.whl?signature=abc",
-                "archive_info": {"hash": "sha256=" + "a"*64}
+        "install": [
+            {
+                "metadata": {"name": "torch", "version": "2.16.0+cpu"},
+                "download_info": {
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu-cp315-cp315-manylinux_2_28_x86_64.whl?signature=abc",
+                    "archive_info": {"hash": "sha256=" + "a" * 64},
+                },
             }
-        }]
+        ]
     }
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
@@ -47,13 +50,15 @@ def test_provenance_rejects_url_with_query_string():
 def test_provenance_rejects_url_with_fragment():
     """Test that provenance verification rejects URLs with fragments."""
     report = {
-        "install": [{
-            "metadata": {"name": "torch", "version": "2.16.0+cpu"},
-            "download_info": {
-                "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu-cp315-cp315-manylinux_2_28_x86_64.whl#sha256=abc",
-                "archive_info": {"hash": "sha256=" + "a"*64}
+        "install": [
+            {
+                "metadata": {"name": "torch", "version": "2.16.0+cpu"},
+                "download_info": {
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu-cp315-cp315-manylinux_2_28_x86_64.whl#sha256=abc",
+                    "archive_info": {"hash": "sha256=" + "a" * 64},
+                },
             }
-        }]
+        ]
     }
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
@@ -63,13 +68,15 @@ def test_provenance_rejects_url_with_fragment():
 def test_provenance_rejects_malformed_wheel_filename():
     """Test that provenance verification rejects malformed wheel filenames."""
     report = {
-        "install": [{
-            "metadata": {"name": "torch", "version": "2.16.0+cpu"},
-            "download_info": {
-                "url": "https://download.pytorch.org/whl/cpu/not-a-wheel.txt",
-                "archive_info": {"hash": "sha256=" + "a"*64}
+        "install": [
+            {
+                "metadata": {"name": "torch", "version": "2.16.0+cpu"},
+                "download_info": {
+                    "url": "https://download.pytorch.org/whl/cpu/not-a-wheel.txt",
+                    "archive_info": {"hash": "sha256=" + "a" * 64},
+                },
             }
-        }]
+        ]
     }
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
@@ -79,13 +86,15 @@ def test_provenance_rejects_malformed_wheel_filename():
 def test_provenance_rejects_wrong_version_in_filename():
     """Test that provenance verification rejects version mismatch in filename."""
     report = {
-        "install": [{
-            "metadata": {"name": "torch", "version": "2.16.0+cpu"},
-            "download_info": {
-                "url": "https://download.pytorch.org/whl/cpu/torch-2.15.0+cpu-cp315-cp315-manylinux_2_28_x86_64.whl",
-                "archive_info": {"hash": "sha256=" + "a"*64}
+        "install": [
+            {
+                "metadata": {"name": "torch", "version": "2.16.0+cpu"},
+                "download_info": {
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.15.0+cpu-cp315-cp315-manylinux_2_28_x86_64.whl",
+                    "archive_info": {"hash": "sha256=" + "a" * 64},
+                },
             }
-        }]
+        ]
     }
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
@@ -95,13 +104,15 @@ def test_provenance_rejects_wrong_version_in_filename():
 def test_provenance_rejects_wrong_python_tag():
     """Test that provenance verification rejects wrong Python tag."""
     report = {
-        "install": [{
-            "metadata": {"name": "torch", "version": "2.16.0+cpu"},
-            "download_info": {
-                "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu-cp314-cp314-manylinux_2_28_x86_64.whl",
-                "archive_info": {"hash": "sha256=" + "a"*64}
+        "install": [
+            {
+                "metadata": {"name": "torch", "version": "2.16.0+cpu"},
+                "download_info": {
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu-cp314-cp314-manylinux_2_28_x86_64.whl",
+                    "archive_info": {"hash": "sha256=" + "a" * 64},
+                },
             }
-        }]
+        ]
     }
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
@@ -111,13 +122,15 @@ def test_provenance_rejects_wrong_python_tag():
 def test_provenance_rejects_abi_python_mismatch():
     """Test that provenance verification rejects ABI/Python tag mismatch."""
     report = {
-        "install": [{
-            "metadata": {"name": "torch", "version": "2.16.0+cpu"},
-            "download_info": {
-                "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu-cp315-cp314-manylinux_2_28_x86_64.whl",
-                "archive_info": {"hash": "sha256=" + "a"*64}
+        "install": [
+            {
+                "metadata": {"name": "torch", "version": "2.16.0+cpu"},
+                "download_info": {
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu-cp315-cp314-manylinux_2_28_x86_64.whl",
+                    "archive_info": {"hash": "sha256=" + "a" * 64},
+                },
             }
-        }]
+        ]
     }
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
@@ -127,13 +140,15 @@ def test_provenance_rejects_abi_python_mismatch():
 def test_provenance_rejects_non_manylinux_platform():
     """Test that provenance verification rejects non-manylinux platform tags."""
     report = {
-        "install": [{
-            "metadata": {"name": "torch", "version": "2.16.0+cpu"},
-            "download_info": {
-                "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu-cp315-cp315-win_amd64.whl",
-                "archive_info": {"hash": "sha256=" + "a"*64}
+        "install": [
+            {
+                "metadata": {"name": "torch", "version": "2.16.0+cpu"},
+                "download_info": {
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu-cp315-cp315-win_amd64.whl",
+                    "archive_info": {"hash": "sha256=" + "a" * 64},
+                },
             }
-        }]
+        ]
     }
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
@@ -143,13 +158,15 @@ def test_provenance_rejects_non_manylinux_platform():
 def test_provenance_rejects_aarch64_wheel_for_amd64_target():
     """A manylinux ARM wheel must not be accepted for the linux/amd64 image."""
     report = {
-        "install": [{
-            "metadata": {"name": "torch", "version": "2.16.0+cpu"},
-            "download_info": {
-                "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu-cp315-cp315-manylinux_2_28_aarch64.whl",
-                "archive_info": {"hash": "sha256=" + "a"*64}
+        "install": [
+            {
+                "metadata": {"name": "torch", "version": "2.16.0+cpu"},
+                "download_info": {
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu-cp315-cp315-manylinux_2_28_aarch64.whl",
+                    "archive_info": {"hash": "sha256=" + "a" * 64},
+                },
             }
-        }]
+        ]
     }
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
@@ -160,18 +177,23 @@ def test_provenance_rejects_aarch64_wheel_for_amd64_target():
 def test_provenance_rejects_url_path_mismatch():
     """Test that provenance verification rejects URL path that doesn't match filename."""
     report = {
-        "install": [{
-            "metadata": {"name": "torch", "version": "2.16.0+cpu"},
-            "download_info": {
-                "url": "https://download.pytorch.org/whl/cpu/wrong-name.whl",
-                "archive_info": {"hash": "sha256=" + "a"*64}
+        "install": [
+            {
+                "metadata": {"name": "torch", "version": "2.16.0+cpu"},
+                "download_info": {
+                    "url": "https://download.pytorch.org/whl/cpu/wrong-name.whl",
+                    "archive_info": {"hash": "sha256=" + "a" * 64},
+                },
             }
-        }]
+        ]
     }
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
     # This will fail on wheel format validation first
-    assert "does not match expected format" in stderr or "does not match wheel filename" in stderr
+    assert (
+        "does not match expected format" in stderr
+        or "does not match wheel filename" in stderr
+    )
 
 
 @pytest.mark.parametrize(
@@ -187,13 +209,15 @@ def test_provenance_rejects_url_path_mismatch():
 )
 def test_provenance_rejection_never_leaks_url_secrets(url):
     report = {
-        "install": [{
-            "metadata": {"name": "torch", "version": "2.16.0+cpu"},
-            "download_info": {
-                "url": url,
-                "archive_info": {"hash": "sha256=" + "a" * 64},
-            },
-        }],
+        "install": [
+            {
+                "metadata": {"name": "torch", "version": "2.16.0+cpu"},
+                "download_info": {
+                    "url": url,
+                    "archive_info": {"hash": "sha256=" + "a" * 64},
+                },
+            }
+        ],
     }
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
@@ -214,30 +238,36 @@ def test_provenance_rejection_never_leaks_url_secrets(url):
 def test_provenance_rejects_cuda_wheel():
     """Test that provenance verification rejects CUDA wheels (non-CPU)."""
     report = {
-        "install": [{
-            "metadata": {"name": "torch", "version": "2.16.0"},  # No +cpu
-            "download_info": {
-                "url": "https://download.pytorch.org/whl/cu121/torch-2.16.0-cp315-cp315-linux_x86_64.whl",
-                "archive_info": {"hash": "sha256=" + "a"*64}
+        "install": [
+            {
+                "metadata": {"name": "torch", "version": "2.16.0"},  # No +cpu
+                "download_info": {
+                    "url": "https://download.pytorch.org/whl/cu121/torch-2.16.0-cp315-cp315-linux_x86_64.whl",
+                    "archive_info": {"hash": "sha256=" + "a" * 64},
+                },
             }
-        }]
+        ]
     }
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
     # Should fail on version check or path check
-    assert "Unexpected torch version" in stderr or "URL path outside /whl/cpu/" in stderr
+    assert (
+        "Unexpected torch version" in stderr or "URL path outside /whl/cpu/" in stderr
+    )
 
 
 def test_provenance_rejects_invalid_wheel_name_structure():
     """Test that provenance verification rejects wheels with invalid structure."""
     report = {
-        "install": [{
-            "metadata": {"name": "torch", "version": "2.16.0+cpu"},
-            "download_info": {
-                "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu.whl",  # Missing tags
-                "archive_info": {"hash": "sha256=" + "a"*64}
+        "install": [
+            {
+                "metadata": {"name": "torch", "version": "2.16.0+cpu"},
+                "download_info": {
+                    "url": "https://download.pytorch.org/whl/cpu/torch-2.16.0+cpu.whl",  # Missing tags
+                    "archive_info": {"hash": "sha256=" + "a" * 64},
+                },
             }
-        }]
+        ]
     }
     returncode, stdout, stderr = run_provenance_check(report)
     assert returncode != 0
