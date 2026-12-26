@@ -3,3 +3,4 @@
 .githooks/* text eol=lf
 scripts/install_git_hooks.sh text eol=lf
 scripts/uninstall_git_hooks.sh text eol=lf
+scripts/ci/verify_service_images.sh text eol=lf

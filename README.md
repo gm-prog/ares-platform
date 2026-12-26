@@ -25,6 +25,57 @@ docker compose up --build
 
 The anomaly detector listens on port `8001`; the payment target listens on port `8002`; the Phase 0.24 incident manager listens on port `8003`. All three provide `/healthz`. Use `/api/v1/detect` on the anomaly service, `/api/v1/pay` on the payment target, and `/api/v1/telemetry/observations`, `/api/v1/alerts`, and `/api/v1/incidents` on the incident manager.
 
+The anomaly image targets `linux/amd64` because its pinned CPU PyTorch wheel
+is the CPython 3.15 x86_64 (AMD64) build. Compose selects that platform for the
+anomaly service with `platform: linux/amd64`. The `scripts/setup_env.sh` setup
+path also requires Linux x86_64 with CPython 3.15 because it installs the same
+AMD64 CPU PyTorch wheel. ARM64 developer hosts require working x86_64 emulation
+(such as Docker Desktop's built-in emulation or QEMU) to use this setup path
+and the anomaly image; without emulation, use an x86_64 host.
+
+## Runtime support and container Python versions
+
+The project-wide Python support floor is `>=3.13` (declared in `pyproject.toml`;
+Ruff and Black target `py313`). CI runs the test suite on Python 3.13 and
+builds, inspects, and tests each service image inside the built image. This
+floor is separate from the stricter `scripts/setup_env.sh` requirement of Linux
+x86_64 with CPython 3.15 for the pinned AMD64 CPU PyTorch wheel.
+
+`scripts/ci/service_python_versions.json` is the CI expected-runtime
+configuration. It records the expected Python version for each service image.
+Service Dockerfiles retain their actual pinned base-image declarations. CI
+builds each image from its Dockerfile, inspects the resulting Python runtime in
+the built image, and checks that runtime against the expected versions in
+`service_python_versions.json`; CI does not generate Dockerfiles from that
+configuration file.
+
+Each service image uses an official Python base image pinned by its
+multi-arch manifest digest after per-service compatibility evaluation:
+
+| Service | Container Python | Digest-pinned base image |
+| --- | --- | --- |
+| `incident_service` | 3.15.3 | `python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a` |
+| `anomaly_service` | 3.15.3 | `python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a` |
+| `payment_service` | 3.15.3 | `python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a` |
+| `base_service` | 3.14.11 | `python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0` |
+
+The anomaly service installs CPU-only PyTorch from the pinned
+`services/anomaly_service/requirements-torch-cpu.txt`
+(`torch==2.16.0+cpu` from the official PyTorch CPU wheel index), not an
+unqualified `torch` requirement. Test-only dependencies are kept in each
+service's `requirements-test.txt` and installed into ephemeral CI test layers
+rather than production images.
+
+Base-image re-pins follow the owner-approved on-demand, per-image policy
+recorded in
+`review-artifacts/phase-0.28.2-implementation-authorization-proposal.md`
+(Section 3 Choice 6; approver `gm-prog`, approval dated 2026-12-25): there is no fixed
+calendar schedule; the owner may request a review at any time, and reviews are
+triggered by relevant Python/OS/dependency releases, security issues, or
+runtime-support changes, with each service image evaluated independently.
+Initial Phase 0b runtime evidence is recorded in
+`review-artifacts/phase-0.28.2-phase-0b-runtime-evidence.md`.
+
 ## Development status
 
 This is a recovered prototype baseline, not a production-ready resilience platform. The anomaly autoencoder has no trained weights, so anomaly accuracy has not been established. Its rolling threshold baseline is in-memory process-local state and resets when the service restarts. Fault injection is application-level simulation, and the React shell is not integrated with the APIs. See the service tests and individual `requirements.txt` files when developing locally.

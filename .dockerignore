@@ -34,7 +34,8 @@ __pycache__/
 .mypy_cache/
 ares-dashboard/node_modules/
 
-# Repository metadata and local logs
+# Repository metadata, governance/evidence artifacts, and local logs
 .git/
 .github/
+review-artifacts/
 *.log

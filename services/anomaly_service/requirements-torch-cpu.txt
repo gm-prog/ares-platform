@@ -1,0 +1,6 @@
+# CPU-only PyTorch runtime for the anomaly detector.
+# Pin the +cpu local version so pip can only satisfy it from the official
+# PyTorch CPU wheel index and cannot silently resolve the default CUDA build.
+# Using --index-url instead of --extra-index-url ensures source isolation.
+--index-url https://download.pytorch.org/whl/cpu
+torch==2.16.0+cpu

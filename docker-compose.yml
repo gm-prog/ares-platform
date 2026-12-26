@@ -2,6 +2,7 @@ version: '3.8'
 
 services:
   anomaly-detector:
+    platform: linux/amd64
     build:
       context: .
       dockerfile: services/anomaly_service/Dockerfile

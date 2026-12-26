@@ -1,0 +1,6 @@
+{
+  "incident_service": "3.15.3",
+  "anomaly_service": "3.15.3",
+  "payment_service": "3.15.3",
+  "base_service": "3.14.11"
+}
